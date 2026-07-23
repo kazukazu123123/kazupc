@@ -134,12 +134,15 @@ impl Cpu {
                 return self.read_reg(10) as i32; // a0
             }
             if self.trace {
-                // Snapshot before executing so we can report what changed.
                 let pc = self.pc;
                 let (word, _len) = self.fetch(pc);
                 let before = self.regs;
                 let before_f = self.fregs;
-                let trap = self.step();
+                // Step without re-fetching: advance pc and execute directly.
+                let raw_low = self.mem.load16(pc);
+                let len = if raw_low & 0x3 != 0x3 { 2 } else { 4 };
+                self.pc = pc.wrapping_add(len);
+                let trap = instruction::execute(self, word, pc, len);
                 self.print_trace(pc, word, &before, &before_f);
                 if let Trap::Halt(code) = trap {
                     return code;

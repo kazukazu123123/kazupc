@@ -168,6 +168,10 @@ impl eframe::App for App {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 let mut addr = self.cpu.pc;
                 for _ in 0..40 {
+                    if addr == RETURN_MAGIC {
+                        ui.monospace(format!("{addr:#010x}:  <end of program>"));
+                        break;
+                    }
                     let (word, len) = self.cpu.fetch(addr);
                     let text = format!("{addr:#010x}:  {}", disasm::disasm(word, addr));
                     if addr == self.cpu.pc {
