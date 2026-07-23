@@ -31,6 +31,11 @@ pub struct Cpu {
     pub mem: Memory,
     /// When true, print a disassembly trace line per instruction (to stderr).
     pub trace: bool,
+    /// When true, system-call output is appended to `out` instead of being
+    /// written to the host's stdout/stderr (used by the GUI to show a console).
+    pub capture: bool,
+    /// Captured output (only used when `capture` is true).
+    pub out: String,
 }
 
 impl Cpu {
@@ -41,6 +46,8 @@ impl Cpu {
             pc: entry,
             mem,
             trace: false,
+            capture: false,
+            out: String::new(),
         }
     }
 
@@ -88,12 +95,25 @@ impl Cpu {
     /// In RISC-V, if the lower 2 bits are `11` it is a 32-bit instruction,
     /// otherwise it is a 16-bit instruction (C extension). A 16-bit instruction
     /// is expanded into an equivalent 32-bit one before being passed to the executor.
-    fn fetch(&self, pc: u32) -> (u32, u32) {
+    pub fn fetch(&self, pc: u32) -> (u32, u32) {
         let low = self.mem.load16(pc);
         if low & 0x3 != 0x3 {
             (compressed::decompress(low, pc), 2) // compressed -> expand to 32-bit
         } else {
             (self.mem.load32(pc), 4)
+        }
+    }
+
+    /// Advance by one instruction, returning `Some(exit_code)` if the program
+    /// halted (via ecall exit, ebreak, or a return to the sentinel), else `None`.
+    /// This is the single-step primitive shared by `run` and the GUI.
+    pub fn step_once(&mut self) -> Option<i32> {
+        if self.pc == RETURN_MAGIC {
+            return Some(self.read_reg(10) as i32); // a0
+        }
+        match self.step() {
+            Trap::Halt(code) => Some(code),
+            Trap::Continue => None,
         }
     }
 

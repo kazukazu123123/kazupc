@@ -8,17 +8,9 @@
 //! the exit code and the emulator stops.
 //! See SYSCALL.md for the system call ABI.
 
-mod compressed;
-mod cpu;
-mod disasm;
-mod elf;
-mod fpu;
-mod instruction;
-mod memory;
-mod syscall;
-
-use cpu::{Cpu, RETURN_MAGIC};
-use memory::Memory;
+use kazucpu::cpu::{Cpu, RETURN_MAGIC};
+use kazucpu::elf;
+use kazucpu::memory::Memory;
 
 /// Memory size (16MB). Enough to hold the ELF load target and the stack.
 const MEM_SIZE: usize = 16 * 1024 * 1024;

@@ -20,14 +20,16 @@ pub fn handle_ecall(cpu: &mut Cpu) -> Trap {
     let which = cpu.read_reg(A7);
     match which {
         1 => {
-            // print a0 as a signed decimal
-            println!("{}", cpu.read_reg(A0) as i32);
+            // print a0 as a signed decimal, followed by a newline
+            let s = format!("{}\n", cpu.read_reg(A0) as i32);
+            emit(cpu, s.as_bytes());
             Trap::Continue
         }
         2 => sys_write(cpu),
         4 => {
             // print the lower 8 bits of a0 as a single character
-            print!("{}", (cpu.read_reg(A0) as u8) as char);
+            let byte = cpu.read_reg(A0) as u8;
+            emit(cpu, &[byte]);
             Trap::Continue
         }
         5 => Trap::Halt(cpu.read_reg(A0) as i32),
@@ -36,6 +38,18 @@ pub fn handle_ecall(cpu: &mut Cpu) -> Trap {
             eprintln!("[warn] unsupported ecall number: {other}");
             Trap::Continue
         }
+    }
+}
+
+/// Send bytes to output: append to the capture buffer when `capture` is set
+/// (GUI console), otherwise write straight to the host's stdout.
+fn emit(cpu: &mut Cpu, bytes: &[u8]) {
+    if cpu.capture {
+        cpu.out.push_str(&String::from_utf8_lossy(bytes));
+    } else {
+        let mut out = std::io::stdout();
+        let _ = out.write_all(bytes);
+        let _ = out.flush();
     }
 }
 
@@ -54,17 +68,9 @@ fn sys_write(cpu: &mut Cpu) -> Trap {
     }
 
     let written = match fd {
-        1 => {
-            let mut out = std::io::stdout();
-            let n = out.write(&buf).unwrap_or(0);
-            let _ = out.flush();
-            n
-        }
-        2 => {
-            let mut err = std::io::stderr();
-            let n = err.write(&buf).unwrap_or(0);
-            let _ = err.flush();
-            n
+        1 | 2 => {
+            emit(cpu, &buf);
+            buf.len()
         }
         _ => {
             eprintln!("[warn] write: unsupported fd={fd}");
