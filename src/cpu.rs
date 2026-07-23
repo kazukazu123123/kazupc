@@ -29,6 +29,8 @@ pub struct Cpu {
     pub pc: u32,
     /// Main memory.
     pub mem: Memory,
+    /// When true, print a disassembly trace line per instruction (to stderr).
+    pub trace: bool,
 }
 
 impl Cpu {
@@ -38,6 +40,7 @@ impl Cpu {
             fregs: [0; 32],
             pc: entry,
             mem,
+            trace: false,
         }
     }
 
@@ -78,19 +81,26 @@ impl Cpu {
         }
     }
 
-    /// Advance by exactly one instruction.
+    /// Fetch the instruction at `pc`, returning the (possibly expanded) 32-bit
+    /// word and its length in bytes (4 for full, 2 for compressed). Pure: no
+    /// state is changed, so it is also usable for tracing.
     ///
     /// In RISC-V, if the lower 2 bits are `11` it is a 32-bit instruction,
     /// otherwise it is a 16-bit instruction (C extension). A 16-bit instruction
-    /// is expanded into an equivalent 32-bit one before being passed to the same executor.
-    pub fn step(&mut self) -> Trap {
-        let pc = self.pc;
+    /// is expanded into an equivalent 32-bit one before being passed to the executor.
+    fn fetch(&self, pc: u32) -> (u32, u32) {
         let low = self.mem.load16(pc);
-        let (word, len) = if low & 0x3 != 0x3 {
-            (compressed::decompress(low, pc), 2) // compressed instruction -> expand to 32-bit
+        if low & 0x3 != 0x3 {
+            (compressed::decompress(low, pc), 2) // compressed -> expand to 32-bit
         } else {
             (self.mem.load32(pc), 4)
-        };
+        }
+    }
+
+    /// Advance by exactly one instruction.
+    pub fn step(&mut self) -> Trap {
+        let pc = self.pc;
+        let (word, len) = self.fetch(pc);
         // By default, move to the next instruction. Branch/jump instructions overwrite pc inside execute.
         self.pc = pc.wrapping_add(len);
         instruction::execute(self, word, pc, len)
@@ -103,9 +113,33 @@ impl Cpu {
             if self.pc == RETURN_MAGIC {
                 return self.read_reg(10) as i32; // a0
             }
-            if let Trap::Halt(code) = self.step() {
+            if self.trace {
+                // Snapshot before executing so we can report which register changed.
+                let pc = self.pc;
+                let (word, _len) = self.fetch(pc);
+                let before = self.regs;
+                let trap = self.step();
+                self.print_trace(pc, word, &before);
+                if let Trap::Halt(code) = trap {
+                    return code;
+                }
+            } else if let Trap::Halt(code) = self.step() {
                 return code;
             }
         }
+    }
+
+    /// Print one trace line to stderr: address, disassembly, and any integer
+    /// register change. Trace goes to stderr so program stdout stays clean.
+    fn print_trace(&self, pc: u32, word: u32, before: &[u32; 32]) {
+        // Find the first integer register whose value changed (x0 never does).
+        let mut change = String::new();
+        for i in 1..32 {
+            if self.regs[i] != before[i] {
+                change = format!("{}={:#x}", crate::disasm::reg_name(i as u32), self.regs[i]);
+                break;
+            }
+        }
+        eprintln!("{pc:#010x}: {:<24} {}", crate::disasm::disasm(word, pc), change);
     }
 }
