@@ -25,6 +25,7 @@ ecall           # make the call
 | 2 | `write` | a0 = fd<br>a1 = buffer address<br>a2 = length | a0 = number of bytes written | Output memory `[a1, a1+a2)` to fd. fd=1: standard output / fd=2: standard error |
 | 4 | `putchar` | a0 = character code | - | Print the lower 8 bits of a0 as a single character |
 | 5 | `exit` | a0 = exit code | (does not return) | Terminate the program |
+| 6 | `read` | a0 = fd<br>a1 = buffer address<br>a2 = length | a0 = number of bytes read | Read into memory `[a1, a1+a2)` from fd. fd=0: standard input. Returns 0 on EOF |
 
 Calling an undefined number prints a warning to standard error and is ignored (it does not halt).
 

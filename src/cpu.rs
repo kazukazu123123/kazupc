@@ -114,12 +114,13 @@ impl Cpu {
                 return self.read_reg(10) as i32; // a0
             }
             if self.trace {
-                // Snapshot before executing so we can report which register changed.
+                // Snapshot before executing so we can report what changed.
                 let pc = self.pc;
                 let (word, _len) = self.fetch(pc);
                 let before = self.regs;
+                let before_f = self.fregs;
                 let trap = self.step();
-                self.print_trace(pc, word, &before);
+                self.print_trace(pc, word, &before, &before_f);
                 if let Trap::Halt(code) = trap {
                     return code;
                 }
@@ -129,17 +130,59 @@ impl Cpu {
         }
     }
 
-    /// Print one trace line to stderr: address, disassembly, and any integer
-    /// register change. Trace goes to stderr so program stdout stays clean.
-    fn print_trace(&self, pc: u32, word: u32, before: &[u32; 32]) {
-        // Find the first integer register whose value changed (x0 never does).
-        let mut change = String::new();
+    /// Print one trace line to stderr: address, disassembly, and the effect
+    /// (integer or float register change, or a memory store). Trace goes to
+    /// stderr so program stdout stays clean.
+    fn print_trace(&self, pc: u32, word: u32, before: &[u32; 32], before_f: &[u64; 32]) {
+        let mut effect = String::new();
+
+        // Integer register change (x0 never changes).
         for i in 1..32 {
             if self.regs[i] != before[i] {
-                change = format!("{}={:#x}", crate::disasm::reg_name(i as u32), self.regs[i]);
+                effect = format!("{}={:#x}", crate::disasm::reg_name(i as u32), self.regs[i]);
                 break;
             }
         }
-        eprintln!("{pc:#010x}: {:<24} {}", crate::disasm::disasm(word, pc), change);
+        // Float register change (shown as f<N>, with the decoded double value).
+        if effect.is_empty() {
+            for i in 0..32 {
+                if self.fregs[i] != before_f[i] {
+                    effect = format!("f{i}={}", f64::from_bits(self.fregs[i]));
+                    break;
+                }
+            }
+        }
+        // Memory store: recompute the effective address and read back the value.
+        if effect.is_empty() {
+            effect = self.store_effect(word);
+        }
+
+        eprintln!("{pc:#010x}: {:<24} {}", crate::disasm::disasm(word, pc), effect);
+    }
+
+    /// If `word` is a store (integer SB/SH/SW or float FSW/FSD), return a
+    /// "[addr]=value" description; otherwise an empty string. Stores do not
+    /// modify registers, so the base register still holds the pre-store value.
+    fn store_effect(&self, word: u32) -> String {
+        let opcode = word & 0x7f;
+        let funct3 = (word >> 12) & 0x7;
+        let rs1 = (word >> 15) & 0x1f;
+        let imm = {
+            let raw = ((word >> 25) << 5) | ((word >> 7) & 0x1f);
+            ((raw << 20) as i32 >> 20) as u32 // sign-extend 12 bits
+        };
+        let addr = self.read_reg(rs1).wrapping_add(imm);
+        match (opcode, funct3) {
+            (0x23, 0x0) => format!("[{addr:#x}]={:#x}", self.mem.load8(addr)),
+            (0x23, 0x1) => format!("[{addr:#x}]={:#x}", self.mem.load16(addr)),
+            (0x23, 0x2) => format!("[{addr:#x}]={:#x}", self.mem.load32(addr)),
+            (0x27, 0x2) => format!("[{addr:#x}]={}", f32::from_bits(self.mem.load32(addr))),
+            (0x27, 0x3) => {
+                let lo = self.mem.load32(addr) as u64;
+                let hi = self.mem.load32(addr + 4) as u64;
+                format!("[{addr:#x}]={}", f64::from_bits(lo | (hi << 32)))
+            }
+            _ => String::new(),
+        }
     }
 }

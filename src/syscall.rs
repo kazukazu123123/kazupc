@@ -5,9 +5,10 @@
 //!   a7 = 2 : write(a0=fd, a1=buffer address, a2=length). Returns the number of bytes written in a0.
 //!   a7 = 4 : print a0 as a single character (ASCII)
 //!   a7 = 5 : exit the program with a0 as the exit code
+//!   a7 = 6 : read(a0=fd, a1=buffer address, a2=length). Returns the number of bytes read in a0.
 
 use crate::cpu::{Cpu, Trap};
-use std::io::Write;
+use std::io::{Read, Write};
 
 // Register ABI name -> number
 const A0: u32 = 10;
@@ -30,6 +31,7 @@ pub fn handle_ecall(cpu: &mut Cpu) -> Trap {
             Trap::Continue
         }
         5 => Trap::Halt(cpu.read_reg(A0) as i32),
+        6 => sys_read(cpu),
         other => {
             eprintln!("[warn] unsupported ecall number: {other}");
             Trap::Continue
@@ -72,5 +74,30 @@ fn sys_write(cpu: &mut Cpu) -> Trap {
 
     // Return value into a0 (number of bytes written)
     cpu.write_reg(A0, written as u32);
+    Trap::Continue
+}
+
+/// read(fd, buf, len): read bytes from the host's standard input (fd=0) into
+/// the guest range [buf, buf+len). Returns the number of bytes read in a0
+/// (0 on end-of-file).
+fn sys_read(cpu: &mut Cpu) -> Trap {
+    let fd = cpu.read_reg(A0);
+    let ptr = cpu.read_reg(A1);
+    let len = cpu.read_reg(A2);
+
+    let n = if fd == 0 {
+        let mut buf = vec![0u8; len as usize];
+        let got = std::io::stdin().read(&mut buf).unwrap_or(0);
+        for i in 0..got {
+            cpu.mem.store8(ptr.wrapping_add(i as u32), buf[i]);
+        }
+        got
+    } else {
+        eprintln!("[warn] read: unsupported fd={fd}");
+        0
+    };
+
+    // Return value into a0 (number of bytes read)
+    cpu.write_reg(A0, n as u32);
     Trap::Continue
 }
