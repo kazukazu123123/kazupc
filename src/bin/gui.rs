@@ -35,7 +35,6 @@ struct App {
     halted: Option<i32>,
     steps_per_frame: usize,
     executed: u64,
-    console_height: f32,
 }
 
 impl App {
@@ -50,7 +49,6 @@ impl App {
             halted: None,
             steps_per_frame: 2000,
             executed: 0,
-            console_height: 160.0,
         }
     }
 
@@ -78,6 +76,7 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // While running, execute a batch of instructions per frame.
         if self.running && self.halted.is_none() {
             for _ in 0..self.steps_per_frame {
                 if let Some(code) = self.cpu.step_once() {
@@ -87,16 +86,11 @@ impl eframe::App for App {
                 }
                 self.executed += 1;
             }
-            ui.ctx().request_repaint();
+            ui.ctx().request_repaint(); // keep animating
         }
 
-        let total = ui.available_height();
-        let controls_h = 52.0;
-        let separator_h = 6.0;
-        let console_h = self.console_height.clamp(60.0, total - controls_h - separator_h - 60.0);
-
         // --- Top: controls ---
-        ui.allocate_ui(egui::vec2(ui.available_width(), controls_h), |ui| {
+        egui::Panel::top("controls").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("kazucpu");
                 ui.separator();
@@ -126,100 +120,77 @@ impl eframe::App for App {
             });
         });
 
-        // --- Resize handle + Console ---
-        {
-            // Draw a resize handle between center and console.
-            let (_, response) = ui.allocate_exact_size(
-                egui::vec2(ui.available_width(), separator_h),
-                egui::Sense::click_and_drag(),
-            );
-            if response.dragged() {
-                self.console_height -= response.drag_delta().y;
-            }
+        // --- Bottom: console output ---
+        egui::Panel::bottom("console")
+            .resizable(true)
+            .default_size(160.0)
+            .show(ui, |ui| {
+                ui.label(format!("console  ({})", self.path));
+                let mut text = self.cpu.out.clone();
+                let available = ui.available_size();
+                ui.allocate_ui_with_layout(
+                    available,
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        egui::ScrollArea::vertical()
+                            .stick_to_bottom(true)
+                            .auto_shrink([false; 2])
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut text)
+                                        .font(egui::TextStyle::Monospace)
+                                        .desired_width(f32::INFINITY)
+                                        .interactive(false),
+                                );
+                            });
+                    },
+                );
+            });
 
-            // Console panel
-            ui.allocate_ui(egui::vec2(ui.available_width(), console_h), |ui| {
-                ui.group(|ui| {
-                    ui.set_min_height(console_h);
-                    ui.label(format!("console  ({})", self.path));
-                    let mut text = self.cpu.out.clone();
-                    egui::ScrollArea::vertical()
-                        .stick_to_bottom(true)
-                        .auto_shrink([false; 2])
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::multiline(&mut text)
-                                    .font(egui::TextStyle::Monospace)
-                                    .desired_width(f32::INFINITY)
-                                    .interactive(false),
-                            );
-                        });
+        // --- Left: registers ---
+        egui::Panel::left("registers").default_size(300.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.strong("Integer registers");
+                egui::Grid::new("int_regs").num_columns(3).striped(true).show(ui, |ui| {
+                    for i in 0..32u32 {
+                        let v = self.cpu.read_reg(i);
+                        ui.monospace(format!("x{i}"));
+                        ui.monospace(disasm::reg_name(i));
+                        ui.monospace(format!("{v:#010x}"));
+                        ui.end_row();
+                    }
+                });
+                ui.separator();
+                ui.strong("Float registers (as f64)");
+                egui::Grid::new("float_regs").num_columns(2).striped(true).show(ui, |ui| {
+                    for i in 0..32u32 {
+                        ui.monospace(format!("f{i}"));
+                        ui.monospace(format!("{}", self.cpu.read_f64(i)));
+                        ui.end_row();
+                    }
                 });
             });
-        }
+        });
 
-        // --- Remaining space: left (registers) + center (disassembly) ---
-        ui.allocate_ui(egui::vec2(ui.available_width(), ui.available_height()), |ui| {
-            let left_w = 300.0;
-            let avail_w = ui.available_width();
-            let center_w = (avail_w - left_w - separator_h).max(100.0);
-
-            ui.horizontal(|ui| {
-                // Left: registers
-                ui.allocate_ui(egui::vec2(left_w, ui.available_height()), |ui| {
-                    ui.group(|ui| {
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            ui.strong("Integer registers");
-                            egui::Grid::new("int_regs").num_columns(3).striped(true).show(ui, |ui| {
-                                for i in 0..32u32 {
-                                    let v = self.cpu.read_reg(i);
-                                    ui.monospace(format!("x{i}"));
-                                    ui.monospace(disasm::reg_name(i));
-                                    ui.monospace(format!("{v:#010x}"));
-                                    ui.end_row();
-                                }
-                            });
-                            ui.separator();
-                            ui.strong("Float registers (as f64)");
-                            egui::Grid::new("float_regs").num_columns(2).striped(true).show(ui, |ui| {
-                                for i in 0..32u32 {
-                                    ui.monospace(format!("f{i}"));
-                                    ui.monospace(format!("{}", self.cpu.read_f64(i)));
-                                    ui.end_row();
-                                }
-                            });
-                        });
-                    });
-                });
-
-                // Separator
-                ui.allocate_ui(egui::vec2(separator_h, ui.available_height()), |ui| {
-                    ui.separator();
-                });
-
-                // Center: disassembly
-                ui.allocate_ui(egui::vec2(center_w, ui.available_height()), |ui| {
-                    ui.group(|ui| {
-                        ui.strong("Disassembly");
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            let mut addr = self.cpu.pc;
-                            for _ in 0..40 {
-                                if addr == RETURN_MAGIC {
-                                    ui.monospace(format!("{addr:#010x}:  <end of program>"));
-                                    break;
-                                }
-                                let (word, len) = self.cpu.fetch(addr);
-                                let text = format!("{addr:#010x}:  {}", disasm::disasm(word, addr));
-                                if addr == self.cpu.pc {
-                                    ui.colored_label(egui::Color32::YELLOW, egui::RichText::new(format!("\u{25b6} {text}")).monospace());
-                                } else {
-                                    ui.monospace(format!("  {text}"));
-                                }
-                                addr = addr.wrapping_add(len);
-                            }
-                        });
-                    });
-                });
+        // --- Center: disassembly around pc ---
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.strong("Disassembly");
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                let mut addr = self.cpu.pc;
+                for _ in 0..40 {
+                    if addr == RETURN_MAGIC {
+                        ui.monospace(format!("{addr:#010x}:  <end of program>"));
+                        break;
+                    }
+                    let (word, len) = self.cpu.fetch(addr);
+                    let text = format!("{addr:#010x}:  {}", disasm::disasm(word, addr));
+                    if addr == self.cpu.pc {
+                        ui.colored_label(egui::Color32::YELLOW, egui::RichText::new(format!("▶ {text}")).monospace());
+                    } else {
+                        ui.monospace(format!("  {text}"));
+                    }
+                    addr = addr.wrapping_add(len);
+                }
             });
         });
     }
