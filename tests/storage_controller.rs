@@ -96,3 +96,32 @@ fn disk_changes_apply_only_on_reset() {
     drop(pc);
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn host_and_guest_reset_apply_staged_disks() {
+    use std::sync::{Arc, Mutex};
+    let path = std::env::temp_dir().join(format!("kazupc-reset-{}.kvd", std::process::id()));
+    VirtualDisk::create(&path, 1024 * 1024).unwrap();
+    let mut pc = KazuPC::default();
+    let controller = pc.enable_storage(BASE).unwrap();
+    pc.add_system_controller(0x3_0000_8000).unwrap();
+    let manager = Arc::new(Mutex::new(DiskManager::new()));
+    let m = manager.clone();
+    pc.on_reset(move |_| m.lock().unwrap().apply(&controller).unwrap());
+    manager.lock().unwrap().stage(0, Some(&path)).unwrap();
+    assert_eq!(get(&pc, 12), 0);
+    pc.reset();
+    assert_eq!(get(&pc, 12), 1);
+    manager
+        .lock()
+        .unwrap()
+        .stage(0, None::<&std::path::Path>)
+        .unwrap();
+    pc.load_program(&[0x0000006f]).unwrap();
+    pc.start();
+    pc.write_memory(0x3_0000_8000, &1u32.to_le_bytes()).unwrap();
+    pc.tick(1);
+    assert_eq!(get(&pc, 12), 0);
+    drop(pc);
+    std::fs::remove_file(path).unwrap();
+}

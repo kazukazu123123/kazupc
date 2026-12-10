@@ -481,6 +481,11 @@ fn main() -> Result<(), String> {
         cpu.add_system_controller(0x3_0000_8000)?;
         let controller = cpu.enable_storage(0x3_0000_a000)?;
         worker_disks.lock().unwrap().apply(&controller)?;
+        cpu.on_reset(move |_| {
+            if let Err(e) = worker_disks.lock().unwrap().apply(&controller) {
+                *worker_errors.lock().unwrap() = Some(format!("Disk reset failed: {e}"));
+            }
+        });
 
         cpu.set_speed(speed);
         let metrics = Arc::new(kazupc::Metrics::default());
@@ -527,10 +532,7 @@ fn main() -> Result<(), String> {
                     MachineCommand::Run(false) => cpu.pause(),
                     MachineCommand::Reset => {
                         cpu.reset();
-                        if let Err(e) = worker_disks.lock().unwrap().apply(&controller) {
-                            *worker_errors.lock().unwrap() =
-                                Some(format!("Disk reset failed: {e}"));
-                        }
+
                         cpu.start();
                     }
                 }

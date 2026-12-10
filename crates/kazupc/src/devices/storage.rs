@@ -7,7 +7,8 @@ use std::{
     path::Path,
 };
 
-const MAGIC: &[u8; 8] = b"KAZUKVD2";
+const MAGIC: &[u8; 4] = b"KVD\0";
+const VERSION: u32 = 2;
 const BLOCK_MAGIC: &[u8; 8] = b"KZBLOCK2";
 const HEADER: u64 = 4096;
 const SECTOR: u64 = 512;
@@ -36,6 +37,7 @@ impl VirtualDisk {
             .create_new(true)
             .open(path)?;
         file.write_all(MAGIC)?;
+        file.write_all(&VERSION.to_le_bytes())?;
         file.write_all(&(bytes / SECTOR).to_le_bytes())?;
         file.write_all(&BLOCK.to_le_bytes())?;
         file.set_len(HEADER)?;
@@ -54,7 +56,8 @@ impl VirtualDisk {
         let sectors = u64::from_le_bytes(header[8..16].try_into().unwrap());
         let block_size = u64::from_le_bytes(header[16..24].try_into().unwrap());
         let len = file.metadata()?.len();
-        if &header[..8] != MAGIC
+        if &header[..4] != MAGIC
+            || u32::from_le_bytes(header[4..8].try_into().unwrap()) != VERSION
             || sectors == 0
             || sectors.checked_mul(SECTOR).is_none()
             || block_size != BLOCK

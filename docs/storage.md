@@ -2,7 +2,7 @@
 
 ## KVD v2 binary disk image
 
-The native disk format uses `KAZUKVD2` (8 bytes), followed at offsets 8 and 16 by little-endian 64-bit sector count and block size (65536). The file header is 4096 bytes. Blocks are allocated only when written: each physical record is an 8-byte `KZBLOCK2` marker, a 64-bit logical block index and a 65536-byte data block. A record maps 128 consecutive 512-byte sectors. Missing records read as zero. The disk is a grow-only file; no discard, compaction, snapshots, write-protect or crash transactions yet. Incomplete, duplicate and corrupt records are rejected on open. KVD v1 images are not accepted by the v2 backend.
+The native disk format uses `KVD\0` (4 bytes) and a little-endian u32 version (2) at offset 4, followed at offsets 8 and 16 by little-endian 64-bit sector count and block size (65536). The file header is 4096 bytes. Blocks are allocated only when written: each physical record is an 8-byte `KZBLOCK2` marker, a 64-bit logical block index and a 65536-byte data block. A record maps 128 consecutive 512-byte sectors. Missing records read as zero. The disk is a grow-only file; no discard, compaction, snapshots, write-protect or crash transactions yet. Incomplete, duplicate and corrupt records are rejected on open. Legacy KAZUKVD headers are not accepted.
 
 `VirtualDisk::create(path, capacity_bytes)` requires a nonzero capacity divisible by 512 and refuses to overwrite an existing file. `VirtualDisk::open`, `read(lba,buffer)`, `write(lba,buffer)`, `flush`, `sectors` and `allocated_blocks` are available from Rust. The backing file grows by 65552 bytes for each newly allocated block, regardless of logical disk size.
 
@@ -37,7 +37,7 @@ DMA targets are restricted to RAM (not VRAM or device MMIO), with 4-byte aligned
 
 `kazupc --disk system.kvd --disk data.kvd` assigns disks to slots 0 and 1, in command-line order, with a maximum of 32 disks.
 
-The Windows **Disk** menu offers **Create Disk...** (size in MiB), **Disk 0 / Disk 1 → Insert... / Eject...**, and **Manage Disks...** (show assignments and type `insert N` or `eject N` for any slot up to 31). Create only writes an image; it doesn't attach it. Insertions and ejections are queued; the active machine continues to see its existing disks until **Machine → Reset...** is confirmed. Reset reopens and validates the selected images, flushes previous disks and applies all pending slot changes. Failed opens preserve the prior configuration and are reported in a host dialog. Disk paths cannot be assigned to more than one slot.
+The Windows **Disk** menu offers **Create Disk...** (size in MiB), **Disk 0 / Disk 1 → Insert... / Eject...**, and **Manage Disks...** (show assignments and type `insert N` or `eject N` for any slot up to 31). Create only writes an image; it doesn't attach it. Insertions and ejections are queued; the active machine continues to see its existing disks until a machine reset (host menu or guest firmware/OS). Reset reopens and validates the selected images, flushes previous disks and applies all pending slot changes. Failed opens preserve the prior configuration and are reported in a host dialog. Disk paths cannot be assigned to more than one slot.
 
 ## KCCIOI disk boot
 

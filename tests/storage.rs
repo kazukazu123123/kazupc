@@ -4,6 +4,7 @@ fn virtual_disk_roundtrip() {
     let path = std::env::temp_dir().join(format!("kazupc-storage-{}.kvd", std::process::id()));
     let mut d = VirtualDisk::create(&path, 1024 * 1024).unwrap();
     assert_eq!(d.sectors(), 2048);
+    assert_eq!(&std::fs::read(&path).unwrap()[..8], b"KVD\0\x02\0\0\0");
     assert_eq!(std::fs::metadata(&path).unwrap().len(), 4096);
     let mut b = [1; 512];
     d.read(100, &mut b).unwrap();
