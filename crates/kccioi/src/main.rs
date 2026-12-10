@@ -97,7 +97,9 @@ fn setup(ui: &Ui, mut d: u32, mut l: bool) -> ! {
     let mut dirty = true;
     let mut animation = kccioi_ui::Animation::new();
     let mut progress = 0;
+    let mut damage = None;
     loop {
+        ui.set_clip(damage);
         if dirty && !backdrop_ready {
             ui.rect(0, 0, w, hh, 0xffeeeeea);
             ui.rect(0, 0, w, 42, 0xff333333);
@@ -160,6 +162,7 @@ fn setup(ui: &Ui, mut d: u32, mut l: bool) -> ! {
         if dirty && page == 0 && !backdrop_ready {
             combo.popup_animated(ui, hover.and_then(|i| i.checked_sub(6)), progress);
         }
+        ui.set_clip(None);
         if let Some(ref modal) = dialog {
             if !backdrop_ready {
                 kccioi_ui::effects::backdrop(ui);
@@ -192,6 +195,7 @@ fn setup(ui: &Ui, mut d: u32, mut l: bool) -> ! {
                 DialogResult::Pending => {}
             }
             dirty = true;
+            damage = None;
             continue;
         }
         let old = (page, focus, d, l, combo.open, combo.highlight);
@@ -268,6 +272,55 @@ fn setup(ui: &Ui, mut d: u32, mut l: bool) -> ! {
             || old != (page, focus, d, l, combo.open, combo.highlight)
             || hover != next_hover
             || progress != next_progress;
+        damage = None;
+        if dirty && dialog.is_none() && old.0 == page {
+            let mut region = Rect::new(0, 0, 0, 0);
+            if page == 0
+                && (progress != next_progress
+                    || old.4 != combo.open
+                    || old.5 != combo.highlight
+                    || hover != next_hover)
+            {
+                region = region
+                    .union(combo.visible_bounds(progress))
+                    .union(combo.visible_bounds(next_progress));
+            }
+            if old.2 != d {
+                region = region.union(combo.bounds);
+            }
+            if old.3 != l {
+                region = region.union(check.bounds);
+            }
+            if old.1 != focus {
+                for f in [old.1.current(), focus.current()] {
+                    let r = match f {
+                        0 => sidebar.bounds,
+                        1 => combo.bounds,
+                        2 => check.bounds,
+                        3 | 4 => buttons[f - 3].bounds,
+                        _ => Rect::new(0, 0, 0, 0),
+                    };
+                    region = region.union(r);
+                }
+            }
+            if hover != next_hover {
+                for item in [hover, next_hover].into_iter().flatten() {
+                    let r = match item {
+                        0 | 1 => sidebar.bounds,
+                        2 => combo.bounds,
+                        3 => check.bounds,
+                        4 | 5 => buttons[item - 4].bounds,
+                        _ => Rect::new(0, 0, 0, 0),
+                    };
+                    region = region.union(r);
+                }
+            }
+            if region.w > 0 && region.h > 0 {
+                damage = Some(region);
+            } else {
+                dirty = false;
+            }
+        }
         progress = next_progress;
         hover = next_hover;
     }

@@ -9,19 +9,28 @@ pub use cursor::Cursor;
 pub struct Ui {
     pub display: kazupc_hal::Display,
     gpu: usize,
+    clip: core::cell::Cell<Option<Rect>>,
 }
 impl Ui {
     pub fn new() -> Self {
         Self {
             display: kazupc_hal::Display::get(),
             gpu: kazupc_hal::gpu(),
+            clip: core::cell::Cell::new(None),
         }
     }
+    pub fn set_clip(&self, clip: Option<Rect>) {
+        self.clip.set(clip);
+    }
     pub fn rect(&self, x: i32, y: i32, w: i32, hh: i32, c: u32) {
-        let x0 = x.max(0);
-        let y0 = y.max(0);
-        let x1 = (x + w).min(self.display.width);
-        let y1 = (y + hh).min(self.display.height);
+        let clip =
+            self.clip
+                .get()
+                .unwrap_or(Rect::new(0, 0, self.display.width, self.display.height));
+        let x0 = x.max(0).max(clip.x);
+        let y0 = y.max(0).max(clip.y);
+        let x1 = (x + w).min(self.display.width).min(clip.x + clip.w);
+        let y1 = (y + hh).min(self.display.height).min(clip.y + clip.h);
         if x1 <= x0 || y1 <= y0 {
             return;
         }
@@ -107,8 +116,12 @@ impl Ui {
         } else {
             (18, 20, &include_bytes!("font14.bin")[..])
         };
-        let y0 = y.max(top);
-        let y1 = y.saturating_add(hh as i32).min(bottom);
+        let clip =
+            self.clip
+                .get()
+                .unwrap_or(Rect::new(0, 0, self.display.width, self.display.height));
+        let y0 = y.max(top).max(clip.y);
+        let y1 = y.saturating_add(hh as i32).min(bottom).min(clip.y + clip.h);
         if y1 <= y0 {
             return;
         }
@@ -117,17 +130,37 @@ impl Ui {
         for b in s.bytes() {
             let start = (if (32..=126).contains(&b) { b - 32 } else { 31 }) as usize * (3 + w * hh);
             let px = ((pen + 32).div_euclid(64)) as i32 + data[start + 2] as i8 as i32;
-            let src = data[start + 3 + skip..].as_ptr() as usize as u64;
-            kazupc_hal::write(self.gpu, px as u32);
-            kazupc_hal::write(self.gpu + 4, y0 as u32);
-            kazupc_hal::write(self.gpu + 8, w as u32);
-            kazupc_hal::write(self.gpu + 12, (y1 - y0) as u32);
-            kazupc_hal::write(self.gpu + 16, c);
-            kazupc_hal::write(self.gpu + 52, src as u32);
-            kazupc_hal::write(self.gpu + 56, (src >> 32) as u32);
-            kazupc_hal::write(self.gpu + 20, 3);
+            let x0 = px.max(clip.x);
+            let x1 = (px + w as i32).min(clip.x + clip.w);
+            if x1 > x0 {
+                let src = data[start + 3 + skip..].as_ptr() as usize as u64;
+                if x0 == px && x1 == px + w as i32 {
+                    self.mask(px, y0, w as u32, (y1 - y0) as u32, c, src);
+                } else {
+                    for row in 0..(y1 - y0) {
+                        self.mask(
+                            x0,
+                            y0 + row,
+                            (x1 - x0) as u32,
+                            1,
+                            c,
+                            src + (row as usize * w + (x0 - px) as usize) as u64,
+                        );
+                    }
+                }
+            }
             pen += u16::from_le_bytes([data[start], data[start + 1]]) as i64;
         }
+    }
+    fn mask(&self, x: i32, y: i32, w: u32, h: u32, c: u32, src: u64) {
+        kazupc_hal::write(self.gpu, x as u32);
+        kazupc_hal::write(self.gpu + 4, y as u32);
+        kazupc_hal::write(self.gpu + 8, w);
+        kazupc_hal::write(self.gpu + 12, h);
+        kazupc_hal::write(self.gpu + 16, c);
+        kazupc_hal::write(self.gpu + 52, src as u32);
+        kazupc_hal::write(self.gpu + 56, (src >> 32) as u32);
+        kazupc_hal::write(self.gpu + 20, 3);
     }
     pub fn number(&self, x: i32, y: i32, mut n: u64, c: u32) {
         let mut b = [0u8; 20];

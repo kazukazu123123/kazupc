@@ -22,3 +22,5 @@ ConfirmDialog provides a modal confirmation overlay with Cancel as the initial f
 The effects module draws a single ARGB rectangle (0x33000000) for 20 percent modal dimming. No guest per-pixel loop or blur is used.
 
 ComboBox popup opens and closes with a 150 ms fixed-point smoothstep animation, anchored to the field. GPU rectangles and vertically clipped Alpha8 glyph rows render each frame. Input waits on a timer only during animation; hidden rows cannot be selected by mouse.
+
+Setup uses a dirty rectangle covering previous and current popup bounds and changed controls. Rectangle and glyph drawing are clipped to that region; page changes and modal transitions still redraw the full scene. Present still transfers the full framebuffer.

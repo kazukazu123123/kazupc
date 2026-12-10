@@ -218,3 +218,13 @@ fn popup_animation_anchors_to_field() {
     assert_eq!((r.y, r.h), (54, 26));
     assert_eq!(c.visible_bounds(0).h, 0);
 }
+
+#[test]
+fn damage_union_covers_old_and_new_popup() {
+    let old = Rect::new(426, 134, 194, 104);
+    let new = Rect::new(426, 134, 194, 26);
+    let r = old.union(new);
+    assert_eq!((r.x, r.y, r.w, r.h), (426, 134, 194, 104));
+    let r = Rect::new(0, 0, 0, 0).union(new);
+    assert_eq!((r.x, r.y, r.w, r.h), (426, 134, 194, 26));
+}
