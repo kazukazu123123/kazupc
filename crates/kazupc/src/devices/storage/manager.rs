@@ -39,7 +39,7 @@ impl DiskManager {
     /// Validate and queue a KVD mount, or queue an ejection when path is None.
     pub fn stage(&mut self, slot: usize, path: Option<impl AsRef<Path>>) -> Result<(), String> {
         if slot >= MAX_DISKS {
-            return Err("Disk slot must be 0..31".into());
+            return Err(format!("Disk slot must be 0..{}", MAX_DISKS - 1));
         }
         let path = match path {
             Some(path) => {

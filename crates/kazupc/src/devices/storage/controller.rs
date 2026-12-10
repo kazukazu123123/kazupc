@@ -3,7 +3,7 @@ use crate::{BusError, InterruptSignal, MemAttrs, MemOps, MemResult};
 use rsemu_core::space::AddressSpace;
 use std::sync::{Arc, Mutex, Weak};
 
-pub const MAX_DISKS: usize = 32;
+pub const MAX_DISKS: usize = 8;
 pub const STORAGE_IRQ: u32 = 4;
 pub const STORAGE_MMIO_SIZE: u64 = 0x1000;
 pub const MAX_TRANSFER_SECTORS: u32 = 128;

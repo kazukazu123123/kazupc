@@ -423,7 +423,7 @@ fn main() -> Result<(), String> {
             speed = 0;
         } else if v == "--disk" {
             if disk_paths.len() >= MAX_DISKS {
-                return Err("At most 32 disks".into());
+                return Err(format!("At most {MAX_DISKS} disks"));
             }
             disk_paths.push(PathBuf::from(args.next().ok_or("Missing --disk path")?));
         } else if v == "--cores" {

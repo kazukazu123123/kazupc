@@ -19,13 +19,6 @@ impl HostDiskUi {
             None,
         ))
         .map_err(|e| e.to_string())?;
-        for slot in 0..2 {
-            let insert = MenuItem::with_id(format!("disk.{slot}.insert"), "Insert...", true, None);
-            let eject = MenuItem::with_id(format!("disk.{slot}.eject"), "Eject...", true, None);
-            let sub = Submenu::with_items(format!("Disk {slot}"), true, &[&insert, &eject])
-                .map_err(|e| e.to_string())?;
-            menu.append(&sub).map_err(|e| e.to_string())?;
-        }
         let manage = Submenu::new("Manage Disks", true);
         for slot in 0..MAX_DISKS {
             let insert = MenuItem::with_id(format!("disk.{slot}.insert"), "Insert...", true, None);

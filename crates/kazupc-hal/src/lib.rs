@@ -159,7 +159,7 @@ pub fn storage_capacity(slot: u32) -> u64 {
     let Some(a) = find(11) else {
         return 0;
     };
-    if slot >= 32 {
+    if slot >= STORAGE_MAX_DISKS {
         return 0;
     }
     write(a + 16, slot);
@@ -170,7 +170,7 @@ pub fn storage_ram_bytes() -> u64 {
 }
 /// Issue one asynchronous KPSC READ and poll for completion.
 pub fn storage_read(slot: u32, lba: u64, count: u32, dma: usize) -> bool {
-    if slot >= 32 || count == 0 || count > 128 || dma % 4 != 0 {
+    if slot >= STORAGE_MAX_DISKS || count == 0 || count > 128 || dma % 4 != 0 {
         return false;
     }
     let Some(a) = find(11) else {
@@ -196,3 +196,5 @@ pub fn storage_read(slot: u32, lba: u64, count: u32, dma: usize) -> bool {
         core::hint::spin_loop();
     }
 }
+
+pub const STORAGE_MAX_DISKS: u32 = 8;

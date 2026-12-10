@@ -12,7 +12,7 @@ pub fn find_boot_entry() -> Option<usize> {
     // permitted destination range. Read via volatile loads after completion.
     let mut header = [0u32; 128];
     let dma = header.as_mut_ptr() as usize;
-    for slot in 0..32 {
+    for slot in 0..kazupc_hal::STORAGE_MAX_DISKS {
         let capacity = kazupc_hal::storage_capacity(slot);
         if capacity < 2 || !kazupc_hal::storage_read(slot, 0, 1, dma) {
             continue;

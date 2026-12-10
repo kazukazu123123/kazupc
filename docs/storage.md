@@ -8,7 +8,7 @@ The native disk format uses `KVD\0` (4 bytes) and a little-endian u32 version (2
 
 ## KPSC hardware
 
-The KazuPC Storage Controller is a bus-discoverable MMIO device, class 11, default address `0x3_0000_a000`, size `0x1000`. Up to 32 KVD v2 disks can be mounted. Each disk has 512-byte logical sectors. All controller registers use **aligned little-endian 32-bit accesses**, including the low and high halves of 64-bit fields.
+The KazuPC Storage Controller is a bus-discoverable MMIO device, class 11, default address `0x3_0000_a000`, size `0x1000`. Up to 8 KVD v2 disks can be mounted. Each disk has 512-byte logical sectors. All controller registers use **aligned little-endian 32-bit accesses**, including the low and high halves of 64-bit fields.
 
 | MMIO offset | Register | Details |
 |---|---|---|
@@ -16,7 +16,7 @@ The KazuPC Storage Controller is a bus-discoverable MMIO device, class 11, defau
 | 0x04 | FEATURES | 3 (DMA and IRQ) |
 | 0x08 | STATUS | 0 idle, 1 queued, 2 completed, 3 error |
 | 0x0C | DISK_COUNT | Number of mounted disks |
-| 0x10 | DISK_SELECT | Slot 0–31 |
+| 0x10 | DISK_SELECT | Slot 0–7 |
 | 0x14 | COMMAND | Write command number |
 | 0x18, 0x1C | LBA | Low and high 32 bits |
 | 0x20 | SECTOR_COUNT | 1–128 per READ/WRITE |
@@ -35,13 +35,13 @@ DMA targets are restricted to RAM (not VRAM or device MMIO), with 4-byte aligned
 
 ## Host disk management
 
-`kazupc --disk system.kvd --disk data.kvd` assigns disks to slots 0 and 1, in command-line order, with a maximum of 32 disks.
+`kazupc --disk system.kvd --disk data.kvd` assigns disks to slots 0 and 1, in command-line order, with a maximum of 8 disks.
 
-The Windows **Disk** menu offers **Create Disk...** (size in MiB), **Disk 0 / Disk 1 → Insert... / Eject...**, and **Manage Disks** (native submenus with Insert and Eject for slots 0 through 31). Create only writes an image; it doesn't attach it. Insertions and ejections are queued; the active machine continues to see its existing disks until a machine reset (host menu or guest firmware/OS). Reset reopens and validates the selected images, flushes previous disks and applies all pending slot changes. Failed opens preserve the prior configuration and are reported in a host dialog. Disk paths cannot be assigned to more than one slot.
+The Windows **Disk** menu offers **Create Disk...** (size in MiB) and **Manage Disks** (native submenus with Insert and Eject for slots 0 through 7). Create only writes an image; it doesn't attach it. Insertions and ejections are queued; the active machine continues to see its existing disks until a machine reset (host menu or guest firmware/OS). Reset reopens and validates the selected images, flushes previous disks and applies all pending slot changes. Failed opens preserve the prior configuration and are reported in a host dialog. Disk paths cannot be assigned to more than one slot.
 
 ## KCCIOI disk boot
 
-After its boot splash (with F2 to enter setup), KCCIOI first respects any raw host-loaded guest program, then scans mounted KPSC disk slots 0–31. It reads sector 0 and checks for an 8-byte `KZBOOT01` record. If found and valid, it uses KPSC DMA to load the payload and jumps to the entry address. If no valid bootable image is found, it shows the No bootable device screen and the count of mounted disks. The Setup System page also reports mounted disks.
+After its boot splash (with F2 to enter setup), KCCIOI first respects any raw host-loaded guest program, then scans mounted KPSC disk slots 0–7. It reads sector 0 and checks for an 8-byte `KZBOOT01` record. If found and valid, it uses KPSC DMA to load the payload and jumps to the entry address. If no valid bootable image is found, it shows the No bootable device screen and the count of mounted disks. The Setup System page also reports mounted disks.
 
 Sector 0 boot record (all integer fields are little-endian u64):
 
