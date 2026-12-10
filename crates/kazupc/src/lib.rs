@@ -12,3 +12,5 @@ pub use machine::*;
 pub use rsemu_core::BusError;
 pub use rsemu_core::space::{MemAttrs, MemOps, MemResult, Region};
 pub use smp::{CoreState, SMP_BASE, SMP_SIZE};
+
+pub use devices::storage::VirtualDisk;

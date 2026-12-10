@@ -49,3 +49,7 @@ path = "../../tests/widgets.rs"
 [[test]]
 name = "mouse"
 path = "../../tests/mouse.rs"
+
+[[test]]
+name = "storage"
+path = "../../tests/storage.rs"

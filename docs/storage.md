@@ -36,3 +36,5 @@ Proposed commands: READ (1), WRITE (2), FLUSH (3), IDENTIFY (4), DISCARD (5, fut
 Start with raw image files and a functional Rust BlockDevice trait. A future KazuPC Virtual Disk format may support dynamic allocation and snapshots. The controller does not interpret partitions or filesystems. Disk boot, GPT, FAT32 and ELF loading belong to firmware or guest software and are future work. No bundled OS is required.
 
 Proposed CLI: kazupc --disk system.img --disk data.img. A future KCCIOI Storage page can list detected media and capacity. Neither is implemented yet.
+
+KVD v1 backend implemented: 4096-byte header (KAZUKVD1 magic, little-endian u64 sector count at offset 8), followed by linear 512-byte sectors. Unwritten EOF reads return zero; file grows on writes. This is not yet a block allocation table or a sparse-file guarantee. Controller and GUI remain pending.
