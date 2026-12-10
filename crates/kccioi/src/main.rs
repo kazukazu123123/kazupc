@@ -98,6 +98,7 @@ fn setup(ui: &Ui, mut d: u32, mut l: bool) -> ! {
     let mut animation = kccioi_ui::Animation::new();
     let mut progress = 0;
     let mut damage = None;
+    let mut old_cursor = Rect::new(0, 0, 0, 0);
     loop {
         ui.set_clip(damage);
         if dirty && !backdrop_ready {

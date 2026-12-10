@@ -132,3 +132,22 @@ pub fn mouse_delta() -> (i32, i32) {
 pub fn mouse_captured() -> bool {
     find(1).is_some_and(|a| read(a + 32) != 0)
 }
+
+pub fn present_rect(x: i32, y: i32, w: i32, h: i32) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    if let Some(a) = find(5) {
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let w = x.saturating_add(w).saturating_sub(x0);
+        let h = y.saturating_add(h).saturating_sub(y0);
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        for (i, v) in [x0, y0, w, h].into_iter().enumerate() {
+            write(a + 4 + i * 4, v as u32);
+        }
+        write(a, 2);
+    }
+}

@@ -538,14 +538,16 @@ impl KazuPC {
             &self.space,
             d.info.vram_addr,
             d.len,
+            d.info.width,
+            d.info.height,
         ));
         let mapping = self
             .space
             .topology()
-            .map(Region::io("display-present", 4, p.clone()), address)
+            .map(Region::io("display-present", 20, p.clone()), address)
             .map_err(|e| format!("{e:?}"))?;
         self.bus
-            .add(mapping, crate::DeviceClass::Present, address, 4, 0);
+            .add(mapping, crate::DeviceClass::Present, address, 20, 0);
         d.present = Some((mapping, p, 0));
         Ok(())
     }

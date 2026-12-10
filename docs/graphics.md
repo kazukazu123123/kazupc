@@ -10,3 +10,5 @@ The KazuPC GPU and firmware text path build successfully. Focused Alpha Blit and
 
 
 GPU color register (offset 16) uses straight ARGB8888 for rectangle, glyph and Alpha8 mask commands. Alpha 0 skips drawing, alpha 255 is opaque; mask coverage multiplies color alpha. VRAM remains XRGB8888. Rectangle blending clips to the display and uses a fast opaque fill path.
+
+Present MMIO: command 1 at offset 0 copies full VRAM; command 2 copies a clipped rectangle from registers x/y/w/h at offsets 4/8/12/16. Setup submits the union of UI damage and old/new cursor bounds. Host frame callbacks and window uploads still use full frames.

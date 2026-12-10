@@ -54,13 +54,25 @@ pub(crate) fn allocate(c: DisplayConfig) -> Result<(Region, usize), String> {
 pub(crate) struct Present {
     space: std::sync::Weak<rsemu_core::space::AddressSpace>,
     address: u64,
+    width: u32,
+    height: u32,
+    rect: std::sync::Mutex<[u32; 4]>,
     pub front: std::sync::Mutex<(u64, Vec<u8>)>,
 }
 impl Present {
-    pub fn new(space: &Arc<rsemu_core::space::AddressSpace>, address: u64, len: usize) -> Self {
+    pub fn new(
+        space: &Arc<rsemu_core::space::AddressSpace>,
+        address: u64,
+        len: usize,
+        width: u32,
+        height: u32,
+    ) -> Self {
         Self {
             space: Arc::downgrade(space),
             address,
+            width,
+            height,
+            rect: std::sync::Mutex::new([0; 4]),
             front: std::sync::Mutex::new((0, vec![0; len])),
         }
     }
@@ -74,15 +86,40 @@ impl crate::MemOps for Present {
         Ok(())
     }
     fn write(&self, o: u64, d: &[u8], _: crate::MemAttrs) -> crate::MemResult {
-        if o != 0 || d.len() != 4 {
+        if d.len() != 4 {
             return Err(crate::BusError::BadAccess);
         }
-        if u32::from_le_bytes(d.try_into().unwrap()) == 0 {
+        let v = u32::from_le_bytes(d.try_into().unwrap());
+        if (4..=16).contains(&o) && o % 4 == 0 {
+            self.rect.lock().unwrap()[(o / 4 - 1) as usize] = v;
+            return Ok(());
+        }
+        if o != 0 || v > 2 {
+            return Err(crate::BusError::BadAccess);
+        }
+        if v == 0 {
             return Ok(());
         }
         let space = self.space.upgrade().ok_or(crate::BusError::BadAccess)?;
         let mut f = self.front.lock().unwrap();
-        space.read_bytes(self.address, &mut f.1, crate::MemAttrs::DEBUG)?;
+        if v == 1 {
+            space.read_bytes(self.address, &mut f.1, crate::MemAttrs::DEBUG)?;
+        } else {
+            let [x, y, w, h] = *self.rect.lock().unwrap();
+            let w = w.min(self.width.saturating_sub(x));
+            let h = h.min(self.height.saturating_sub(y));
+            if w == 0 || h == 0 {
+                return Ok(());
+            }
+            for row in y..y + h {
+                let start = ((row as usize * self.width as usize) + x as usize) * 4;
+                space.read_bytes(
+                    self.address + start as u64,
+                    &mut f.1[start..start + w as usize * 4],
+                    crate::MemAttrs::DEBUG,
+                )?;
+            }
+        }
         f.0 = f.0.wrapping_add(1);
         Ok(())
     }

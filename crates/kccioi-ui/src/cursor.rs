@@ -66,6 +66,9 @@ impl Cursor {
             visible: false,
         }
     }
+    pub fn bounds(&self) -> crate::Rect {
+        crate::Rect::new(self.x, self.y, 16, 24)
+    }
     pub fn hide(&mut self, ui: &Ui) {
         if !self.visible {
             return;
