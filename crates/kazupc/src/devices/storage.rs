@@ -1,3 +1,5 @@
+pub mod controller;
+pub mod manager;
 use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
@@ -17,6 +19,7 @@ const RECORD: u64 = 16 + BLOCK;
 /// Each allocated 64 KiB block occupies one record in the backing file.
 /// Unallocated blocks read as zero. The in-memory index is rebuilt from
 /// validated record headers when a disk is opened.
+#[derive(Debug)]
 pub struct VirtualDisk {
     file: File,
     sectors: u64,

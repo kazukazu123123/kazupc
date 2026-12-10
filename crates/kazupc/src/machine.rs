@@ -71,6 +71,7 @@ pub struct KazuPC {
     device_resets: Vec<Box<dyn Fn()>>,
     input_irq: Arc<crate::InterruptSignal>,
     timer: Option<Arc<crate::devices::timer::Timer>>,
+    storage: Option<Arc<crate::StorageController>>,
     space: Arc<AddressSpace>,
     _ram: Ram,
     state: State,
@@ -146,6 +147,7 @@ impl KazuPC {
             config,
             input_irq: Arc::default(),
             timer: None,
+            storage: None,
             cpu: Cpu::new(space.clone(), RAM_BASE),
             reset_vector: RAM_BASE,
             system: None,
@@ -381,6 +383,24 @@ impl KazuPC {
         self.timer = Some(timer);
         Ok(())
     }
+    pub fn enable_storage(
+        &mut self,
+        address: u64,
+    ) -> Result<Arc<crate::StorageController>, String> {
+        if self.storage.is_some() {
+            return Err("Storage controller already enabled".into());
+        }
+        let c = Arc::new(crate::StorageController::new(
+            &self.space,
+            self.config.ram_size,
+            self.input_irq.clone(),
+        ));
+        self.add_device("storage", address, crate::STORAGE_MMIO_SIZE, c.clone())?;
+        self.storage = Some(c.clone());
+        let reset = c.clone();
+        self.device_resets.push(Box::new(move || reset.reset()));
+        Ok(c)
+    }
     pub fn wait_for_work(&self, limit: Duration) {
         let timeout = self
             .timer
@@ -393,6 +413,9 @@ impl KazuPC {
     pub fn tick(&mut self, max_steps: usize) {
         if self.state != State::Running {
             return;
+        }
+        if let Some(storage) = &self.storage {
+            storage.service();
         }
         let input = self.input_irq.pending();
         let timer = self.timer.as_ref().is_some_and(|t| t.remaining() == 0);
@@ -681,6 +704,7 @@ impl KazuPC {
             "metrics" => (crate::DeviceClass::Metrics, 0),
             "nvram" => (crate::DeviceClass::Nvram, 0),
             "system" => (crate::DeviceClass::System, 0),
+            "storage" => (crate::DeviceClass::Storage, crate::STORAGE_IRQ),
             _ => (crate::DeviceClass::Other, 0),
         };
         let m = self

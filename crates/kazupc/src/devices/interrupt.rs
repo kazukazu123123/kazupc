@@ -13,6 +13,9 @@ impl InterruptSignal {
         *self.pending.lock().unwrap() |= bit;
         self.wake.notify_all();
     }
+    pub(crate) fn clear(&self, bit: u32) {
+        *self.pending.lock().unwrap() &= !bit;
+    }
     pub(crate) fn pending(&self) -> bool {
         *self.pending.lock().unwrap() != 0
     }

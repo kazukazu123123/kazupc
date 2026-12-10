@@ -19,6 +19,7 @@ pub enum DeviceClass {
     Nvram = 8,
     System = 9,
     Smp = 10,
+    Storage = 11,
 }
 #[derive(Debug, Clone, Copy)]
 pub struct DeviceInfo {

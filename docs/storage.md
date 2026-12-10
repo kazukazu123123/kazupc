@@ -1,42 +1,44 @@
-# KazuPC Storage Controller (KPSC)
+# KazuPC Storage
 
-Status: proposed, not implemented. Register assignments and limits below are design candidates, not a stable ABI.
+## KVD v2 binary disk image
 
-## Scope
+The native disk format uses `KAZUKVD2` (8 bytes), followed at offsets 8 and 16 by little-endian 64-bit sector count and block size (65536). The file header is 4096 bytes. Blocks are allocated only when written: each physical record is an 8-byte `KZBLOCK2` marker, a 64-bit logical block index and a 65536-byte data block. A record maps 128 consecutive 512-byte sectors. Missing records read as zero. The disk is a grow-only file; no discard, compaction, snapshots, write-protect or crash transactions yet. Incomplete, duplicate and corrupt records are rejected on open. KVD v1 images are not accepted by the v2 backend.
 
-A KazuPC Bus-discoverable MMIO controller with multiple block devices, 64-bit LBA, 512- or 4096-byte logical sectors, read-only media support, asynchronous bus-master DMA and completion interrupts. Start with one outstanding command and up to 32 disks. DMA must be restricted to validated guest RAM ranges, with checked arithmetic and bounded transfer sizes.
+`VirtualDisk::create(path, capacity_bytes)` requires a nonzero capacity divisible by 512 and refuses to overwrite an existing file. `VirtualDisk::open`, `read(lba,buffer)`, `write(lba,buffer)`, `flush`, `sectors` and `allocated_blocks` are available from Rust. The backing file grows by 65552 bytes for each newly allocated block, regardless of logical disk size.
 
-## Proposed registers
+## KPSC hardware
 
-All values are little-endian; accesses use the listed natural widths.
+The KazuPC Storage Controller is a bus-discoverable MMIO device, class 11, default address `0x3_0000_a000`, size `0x1000`. Up to 32 KVD v2 disks can be mounted. Each disk has 512-byte logical sectors. All controller registers use **aligned little-endian 32-bit accesses**, including the low and high halves of 64-bit fields.
 
-| Offset (hex) | Register | Width |
+| MMIO offset | Register | Details |
 |---|---|---|
-| 00 | VERSION | 32 |
-| 04 | FEATURES | 32 |
-| 08 | STATUS | 32 |
-| 0C | DISK_COUNT | 32 |
-| 10 | DISK_SELECT | 32 |
-| 14 | COMMAND | 32 |
-| 18 | LBA | 64 |
-| 20 | SECTOR_COUNT | 32 |
-| 24 | ERROR | 32 |
-| 28 | DMA_ADDRESS | 64 |
-| 30 | CAPACITY (sectors) | 64 |
-| 38 | SECTOR_SIZE | 32 |
-| 3C | DISK_FLAGS | 32 |
-| 40 | IRQ_STATUS | 32 |
-| 44 | IRQ_ENABLE | 32 |
-| 48 | IRQ_ACK | 32 |
+| 0x00 | VERSION | 1 |
+| 0x04 | FEATURES | 3 (DMA and IRQ) |
+| 0x08 | STATUS | 0 idle, 1 queued, 2 completed, 3 error |
+| 0x0C | DISK_COUNT | Number of mounted disks |
+| 0x10 | DISK_SELECT | Slot 0–31 |
+| 0x14 | COMMAND | Write command number |
+| 0x18, 0x1C | LBA | Low and high 32 bits |
+| 0x20 | SECTOR_COUNT | 1–128 per READ/WRITE |
+| 0x24 | ERROR | 0 none, 1 no disk, 2 invalid range/count, 3 invalid DMA, 4 I/O, 5 bad command |
+| 0x28, 0x2C | DMA_ADDRESS | Low and high 32 bits |
+| 0x30, 0x34 | CAPACITY | Selected disk's sector count |
+| 0x38 | SECTOR_SIZE | 512 if mounted, otherwise 0 |
+| 0x3C | DISK_FLAGS | 3 if present+writable, otherwise 0 |
+| 0x40 | IRQ_STATUS | Bit 0 completion |
+| 0x44 | IRQ_ENABLE | Bit 0 enables completion IRQ |
+| 0x48 | IRQ_ACK | Write bit 0 to clear |
 
-Proposed commands: READ (1), WRITE (2), FLUSH (3), IDENTIFY (4), DISCARD (5, future). Define status bits, error codes, IRQ routing, reset and cancellation semantics before implementation.
+Commands: READ (1), WRITE (2), FLUSH (3), IDENTIFY (4). A command is queued by its MMIO write and serviced later on the CPU emulation thread (`KazuPC::tick` or `StorageController::service`), not inside MMIO; one command may be outstanding. The completion interrupt uses bit 4 of the shared interrupt controller (also reported in the Bus device record). The controller and general interrupt controller can both be acknowledged; writing KPSC IRQ_ACK clears its bit from both.
 
-## Backends and boot
+DMA targets are restricted to RAM (not VRAM or device MMIO), with 4-byte aligned addresses, checked ranges and at most 64 KiB per READ/WRITE. Interrupts are delivered when a queued command completes or fails. Reset clears controller state but retains mounted disks. The emulation thread performs host file I/O when servicing a command: it is queued/asynchronous from the guest's view, but does not run on a separate host I/O thread.
 
-Start with raw image files and a functional Rust BlockDevice trait. A future KazuPC Virtual Disk format may support dynamic allocation and snapshots. The controller does not interpret partitions or filesystems. Disk boot, GPT, FAT32 and ELF loading belong to firmware or guest software and are future work. No bundled OS is required.
+## Host disk management
 
-Proposed CLI: kazupc --disk system.img --disk data.img. A future KCCIOI Storage page can list detected media and capacity. Neither is implemented yet.
+`kazupc --disk system.kvd --disk data.kvd` assigns disks to slots 0 and 1, in command-line order, with a maximum of 32 disks.
 
-KVD v1 backend implemented: 4096-byte header (KAZUKVD1 magic, little-endian u64 sector count at offset 8), followed by linear 512-byte sectors. Unwritten EOF reads return zero; file grows on writes. This is not yet a block allocation table or a sparse-file guarantee. Controller and GUI remain pending.
+The Windows **Disk** menu offers **Create Disk...** (size in MiB), **Disk 0 / Disk 1 → Insert... / Eject...**, and **Manage Disks...** (show assignments and type `insert N` or `eject N` for any slot up to 31). Create only writes an image; it doesn't attach it. Insertions and ejections are queued; the active machine continues to see its existing disks until **Machine → Reset...** is confirmed. Reset reopens and validates the selected images, flushes previous disks and applies all pending slot changes. Failed opens preserve the prior configuration and are reported in a host dialog. Disk paths cannot be assigned to more than one slot.
 
-KVD v2 is the current native disk format (magic KAZUKVD2); v1 images are rejected, not silently reinterpreted. The 4096-byte header stores the 64-bit sector count and 64 KiB block size. A grow-only stream of 16-byte block headers plus 64 KiB payloads holds only written blocks; unallocated sectors read as zero. Record headers are indexed on open. Partial or corrupt records are rejected; this format does not yet support snapshots or crash-transactional writes.
+## Boot
+
+The controller does not itself parse filesystems, GPT or ELF. Firmware disk boot is a separate feature.

@@ -55,3 +55,7 @@ path = "../../tests/mouse.rs"
 [[test]]
 name = "storage"
 path = "../../tests/storage.rs"
+
+[[test]]
+name = "storage_controller"
+path = "../../tests/storage_controller.rs"

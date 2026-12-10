@@ -1,7 +1,10 @@
-use kazupc::{DisplayConfig, KazuPC, KazuPCConfig, Keyboard, Mouse};
+mod host_disk;
+use host_disk::HostDiskUi;
+use kazupc::{DiskManager, DisplayConfig, KazuPC, KazuPCConfig, Keyboard, MAX_DISKS, Mouse};
 use muda::{CheckMenuItem, Menu, MenuEvent, MenuItem, Submenu};
 use std::{
     num::NonZeroU32,
+    path::PathBuf,
     sync::mpsc::{self, Sender},
     sync::{
         Arc, Mutex,
@@ -26,6 +29,8 @@ struct App {
     running_item: Option<CheckMenuItem>,
     running_state: Arc<AtomicBool>,
     commands: Sender<MachineCommand>,
+    disks: HostDiskUi,
+    worker_error: Arc<Mutex<Option<String>>>,
     display: kazupc::DisplayInfo,
     frame: Arc<Mutex<Option<kazupc::Frame>>>,
     mouse: Arc<Mouse>,
@@ -194,6 +199,7 @@ impl App {
                     el.exit();
                 }
             }
+            other if other.starts_with("disk.") => self.disks.dispatch(other),
             _ => {}
         }
     }
@@ -267,6 +273,8 @@ impl ApplicationHandler for App {
                 let machine = Submenu::with_items("Machine", true, &[&running, &reset, &exit])
                     .map_err(|e| e.to_string())?;
                 menu.append(&machine).map_err(|e| e.to_string())?;
+                menu.append(&HostDiskUi::menu()?)
+                    .map_err(|e| e.to_string())?;
                 // SAFETY: h.hwnd belongs to the live Win32 window retained by App.
                 unsafe { menu.init_for_hwnd(h.hwnd.get()) }.map_err(|e| e.to_string())?;
                 self.menu = Some(menu);
@@ -376,6 +384,10 @@ impl ApplicationHandler for App {
         }
     }
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        let message = self.worker_error.lock().unwrap().take();
+        if let Some(message) = message {
+            tinyfiledialogs::message_box_ok("KazuPC Disk", &message, MessageBoxIcon::Error);
+        }
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             self.menu_event(&event.id.0, el);
         }
@@ -398,9 +410,15 @@ fn main() -> Result<(), String> {
     let mut path = None;
     let mut speed = 0;
     let mut cores = 1;
+    let mut disk_paths: Vec<PathBuf> = Vec::new();
     while let Some(v) = args.next() {
         if v == "--max" {
             speed = 0;
+        } else if v == "--disk" {
+            if disk_paths.len() >= MAX_DISKS {
+                return Err("At most 32 disks".into());
+            }
+            disk_paths.push(PathBuf::from(args.next().ok_or("Missing --disk path")?));
         } else if v == "--cores" {
             cores = args
                 .next()
@@ -416,7 +434,7 @@ fn main() -> Result<(), String> {
                 .parse::<u64>()
                 .map_err(|_| "Invalid speed")?;
         } else if v.to_string_lossy().starts_with('-') || path.is_some() {
-            return Err("Usage: kazupc [program.kazupc] [--cores N] [--max | --speed N]".into());
+            return Err("Usage: kazupc [program.kazupc] [--disk image.kvd]... [--cores N] [--max | --speed N]".into());
         } else {
             path = Some(v);
         }
@@ -424,6 +442,13 @@ fn main() -> Result<(), String> {
     let program = path
         .map(|p| std::fs::read(&p).map_err(|e| format!("{p:?}: {e}")))
         .transpose()?;
+    let disks = Arc::new(Mutex::new(DiskManager::new()));
+    for (slot, path) in disk_paths.iter().enumerate() {
+        disks.lock().unwrap().stage(slot, Some(path.as_path()))?;
+    }
+    let worker_disks = disks.clone();
+    let worker_error = Arc::new(Mutex::new(None::<String>));
+    let worker_errors = worker_error.clone();
     let frame = Arc::new(Mutex::new(None));
     let shutdown = Arc::new(AtomicBool::new(false));
     let (command_tx, command_rx) = mpsc::channel::<MachineCommand>();
@@ -451,6 +476,8 @@ fn main() -> Result<(), String> {
         cpu.add_timer(0x3_0000_2000)?;
         cpu.add_interrupt_controller(0x3_0000_3000)?;
         cpu.add_system_controller(0x3_0000_8000)?;
+        let controller = cpu.enable_storage(0x3_0000_a000)?;
+        worker_disks.lock().unwrap().apply(&controller)?;
 
         cpu.set_speed(speed);
         let metrics = Arc::new(kazupc::Metrics::default());
@@ -497,6 +524,10 @@ fn main() -> Result<(), String> {
                     MachineCommand::Run(false) => cpu.pause(),
                     MachineCommand::Reset => {
                         cpu.reset();
+                        if let Err(e) = worker_disks.lock().unwrap().apply(&controller) {
+                            *worker_errors.lock().unwrap() =
+                                Some(format!("Disk reset failed: {e}"));
+                        }
                         cpu.start();
                     }
                 }
@@ -539,6 +570,8 @@ fn main() -> Result<(), String> {
         running_item: None,
         running_state,
         commands: command_tx,
+        disks: HostDiskUi { manager: disks },
+        worker_error,
         display,
         frame,
         mouse,

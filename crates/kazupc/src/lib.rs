@@ -13,4 +13,7 @@ pub use rsemu_core::BusError;
 pub use rsemu_core::space::{MemAttrs, MemOps, MemResult, Region};
 pub use smp::{CoreState, SMP_BASE, SMP_SIZE};
 
-pub use devices::storage::VirtualDisk;
+pub use devices::storage::controller::{
+    MAX_DISKS, MAX_TRANSFER_SECTORS, STORAGE_IRQ, STORAGE_MMIO_SIZE, StorageController,
+};
+pub use devices::storage::{VirtualDisk, manager::DiskManager};
