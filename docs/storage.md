@@ -37,7 +37,7 @@ DMA targets are restricted to RAM (not VRAM or device MMIO), with 4-byte aligned
 
 `kazupc --disk system.kvd --disk data.kvd` assigns disks to slots 0 and 1, in command-line order, with a maximum of 32 disks.
 
-The Windows **Disk** menu offers **Create Disk...** (size in MiB), **Disk 0 / Disk 1 → Insert... / Eject...**, and **Manage Disks...** (show assignments and type `insert N` or `eject N` for any slot up to 31). Create only writes an image; it doesn't attach it. Insertions and ejections are queued; the active machine continues to see its existing disks until a machine reset (host menu or guest firmware/OS). Reset reopens and validates the selected images, flushes previous disks and applies all pending slot changes. Failed opens preserve the prior configuration and are reported in a host dialog. Disk paths cannot be assigned to more than one slot.
+The Windows **Disk** menu offers **Create Disk...** (size in MiB), **Disk 0 / Disk 1 → Insert... / Eject...**, and **Manage Disks** (native submenus with Insert and Eject for slots 0 through 31). Create only writes an image; it doesn't attach it. Insertions and ejections are queued; the active machine continues to see its existing disks until a machine reset (host menu or guest firmware/OS). Reset reopens and validates the selected images, flushes previous disks and applies all pending slot changes. Failed opens preserve the prior configuration and are reported in a host dialog. Disk paths cannot be assigned to more than one slot.
 
 ## KCCIOI disk boot
 

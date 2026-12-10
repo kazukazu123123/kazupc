@@ -26,13 +26,15 @@ impl HostDiskUi {
                 .map_err(|e| e.to_string())?;
             menu.append(&sub).map_err(|e| e.to_string())?;
         }
-        menu.append(&MenuItem::with_id(
-            "disk.manage",
-            "Manage Disks...",
-            true,
-            None,
-        ))
-        .map_err(|e| e.to_string())?;
+        let manage = Submenu::new("Manage Disks", true);
+        for slot in 0..MAX_DISKS {
+            let insert = MenuItem::with_id(format!("disk.{slot}.insert"), "Insert...", true, None);
+            let eject = MenuItem::with_id(format!("disk.{slot}.eject"), "Eject...", true, None);
+            let sub = Submenu::with_items(format!("Disk {slot}"), true, &[&insert, &eject])
+                .map_err(|e| e.to_string())?;
+            manage.append(&sub).map_err(|e| e.to_string())?;
+        }
+        menu.append(&manage).map_err(|e| e.to_string())?;
         Ok(menu)
     }
     fn message(text: &str, error: bool) {
@@ -164,61 +166,9 @@ impl HostDiskUi {
             Err(e) => Self::message(&e, true),
         }
     }
-    fn manage(&self) {
-        let snapshot = {
-            let m = self.manager.lock().unwrap();
-            let mut lines = String::from("Current disk assignments:\n");
-            for slot in 0..MAX_DISKS {
-                let active = m.active(slot);
-                let staged = m.staged(slot);
-                if active.is_none() && staged.is_none() && slot >= 2 {
-                    continue;
-                }
-                lines.push_str(&format!(
-                    "Disk {slot}: {}",
-                    active.map_or_else(|| "(empty)".into(), |p| p.display().to_string())
-                ));
-                if let Some(pending) = staged {
-                    lines.push_str(&format!(
-                        " -> {} (after Reset)",
-                        pending.map_or_else(|| "(eject)".into(), |p| p.display().to_string())
-                    ));
-                }
-                lines.push('\n');
-            }
-            lines
-        };
-        let prompt =
-            format!("{snapshot}\nEnter: insert <0..31> or eject <0..31> (Cancel to close)");
-        let Some(request) = tinyfiledialogs::input_box("Manage Disks", &prompt, "") else {
-            return;
-        };
-        let parts = request.split_whitespace().collect::<Vec<_>>();
-        if parts.len() != 2 {
-            Self::message("Expected: insert 2 or eject 2", true);
-            return;
-        }
-        let Ok(slot) = parts[1].parse::<usize>() else {
-            Self::message("Invalid slot number", true);
-            return;
-        };
-        if slot >= MAX_DISKS {
-            Self::message("Disk slot must be 0..31", true);
-            return;
-        }
-        match parts[0].to_ascii_lowercase().as_str() {
-            "insert" => self.insert(slot),
-            "eject" => self.eject(slot),
-            _ => Self::message("Expected insert or eject", true),
-        }
-    }
     pub fn dispatch(&self, id: &str) {
         if id == "disk.create" {
             self.create();
-            return;
-        }
-        if id == "disk.manage" {
-            self.manage();
             return;
         }
         let parts = id.split('.').collect::<Vec<_>>();

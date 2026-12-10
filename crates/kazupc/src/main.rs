@@ -199,7 +199,11 @@ impl App {
                     el.exit();
                 }
             }
-            other if other.starts_with("disk.") => self.disks.dispatch(other),
+            other if other.starts_with("disk.") => {
+                self.uncapture();
+                self.keyboard.release();
+                self.disks.dispatch(other);
+            }
             _ => {}
         }
     }
