@@ -1,0 +1,28 @@
+# Hardware and KazuPC Bus
+
+Default desktop addresses (hexadecimal):
+
+| Base | Device |
+|---|---|
+| 0 | RAM (128 MiB desktop; 64 KiB library default) |
+| 10000000 | Console |
+| 100000000 | Firmware ROM |
+| 200000000 | VRAM |
+| 300000000 | Mouse |
+| 300001000 | Keyboard |
+| 300002000 | Timer |
+| 300003000 | Input IRQ |
+| 300004000 | Present |
+| 300005000 | GPU |
+| 300006000 | Metrics |
+| 300007000 | NVRAM |
+| 300008000 | System |
+| 300009000 | KazuPC Bus |
+| 30001A000 | SMP |
+
+KazuPC Bus uses aligned read-only little-endian u32 registers. Header offsets 0,4,8,12,16: magic 0x4B425553, version 1, count, record size 32, boot-image flag. Records start at 32; offsets 0,4,8,12,16/20,24/28: ID, class, placeholder identifier, IRQ metadata, base low/high, size low/high. Classes 0 Other, 1 Mouse, 2 Keyboard, 3 Timer, 4 Interrupt, 5 Present, 6 GPU, 7 Metrics, 8 NVRAM, 9 System, 10 SMP. IRQ metadata is not a uniform routing ABI. IDs are not persistent. Discover by class.
+
+Mouse u32 offsets 0/4/8/12/16: x/y/buttons/signed wheel/display ID. Non-debug wheel reads consume delta. Keyboard: 256 HID bits. Input IRQ pending at 0, W1C at 4 (mouse bit 0, keyboard bit 1). Timer u64 elapsed microseconds at 0, compare at 8. Metrics u64 busy basis points at 0, RAM bytes at 8. System u32 command at 0: 1 reset, 2 stop. NVRAM payload 4096 bytes, host file adds CRC32; no legacy migration.
+
+
+Mouse MMIO size is 36 bytes. Offset 0x14 is RW mode (0 absolute, 1 relative; other values rejected). Offsets 0x18 and 0x1C are signed saturating relative X/Y accumulators, independently consumed by non-debug reads. Offset 0x20 is RO capture state. Reset selects absolute mode. Mode changes clear deltas and buttons. Relative motion is accepted only while captured; absolute coordinates retain their last value in relative mode.

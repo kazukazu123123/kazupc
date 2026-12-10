@@ -1,0 +1,51 @@
+[package]
+name = "kazupc"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+rsemu-core = { version = "0.1.1", features = ["std"] }
+rsemu-cpu-riscv = { version = "0.1.0", features = ["std"] }
+softbuffer = "0.4"
+winit = "0.30.13"
+
+
+[[test]]
+name = "api"
+path = "../../tests/api.rs"
+
+[[test]]
+name = "gpu"
+path = "../../tests/gpu.rs"
+
+[[test]]
+name = "interrupts"
+path = "../../tests/interrupts.rs"
+
+[[test]]
+name = "nvram"
+path = "../../tests/nvram.rs"
+
+[[test]]
+name = "present"
+path = "../../tests/present.rs"
+
+[[test]]
+name = "system"
+path = "../../tests/system.rs"
+
+[[test]]
+name = "smp"
+path = "../../tests/smp.rs"
+
+[dev-dependencies]
+kccioi-ui = { path = "../kccioi-ui" }
+
+[[test]]
+name = "widgets"
+path = "../../tests/widgets.rs"
+
+[[test]]
+name = "mouse"
+path = "../../tests/mouse.rs"

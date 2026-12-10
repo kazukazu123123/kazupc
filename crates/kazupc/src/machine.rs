@@ -1,0 +1,694 @@
+use crate::devices::display::{Display, DisplayConfig, DisplayId, DisplayInfo, Frame};
+use crate::{
+    cpu::Cpu,
+    devices::{console::Console, ram::Ram},
+};
+use rsemu_core::{
+    exec::Exit,
+    space::{AddressSpace, MappingId, MemAttrs, MemOps, MemResult, Region},
+};
+use std::collections::BTreeMap;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+pub const RAM_SIZE: u64 = 0x10000;
+pub const RAM_BASE: u64 = 0;
+pub const CONSOLE_ADDR: u64 = 0x1000_0000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Stopped,
+    Running,
+    Paused,
+}
+#[derive(Debug)]
+pub enum StopReason {
+    CpuExit(Exit),
+    StepBudget,
+    Requested,
+}
+#[derive(Debug)]
+pub struct StoppedEvent {
+    pub steps: usize,
+    pub cycles: u64,
+    pub reason: StopReason,
+}
+type Handler<T> = Box<dyn FnMut(&T)>;
+
+#[derive(Debug, Clone, Copy)]
+pub struct KazuPCConfig {
+    pub cores: u32,
+    pub ram_size: u64,
+    pub speed: u64,
+    pub console_addr: u64,
+}
+impl Default for KazuPCConfig {
+    fn default() -> Self {
+        Self {
+            cores: 1,
+            ram_size: RAM_SIZE,
+            speed: 0,
+            console_addr: CONSOLE_ADDR,
+        }
+    }
+}
+
+pub struct KazuPC {
+    secondary: Vec<crate::smp::Secondary>,
+    smp: Arc<crate::smp::Smp>,
+    displays: BTreeMap<DisplayId, Display>,
+    next_generation: u64,
+    display_added: Vec<Handler<DisplayInfo>>,
+    display_removed: Vec<Handler<DisplayInfo>>,
+    frame_handlers: Vec<Handler<Frame>>,
+    config: KazuPCConfig,
+    cpu: Cpu,
+    reset_vector: u64,
+    system: Option<Arc<crate::devices::system::SystemController>>,
+    bus: Arc<crate::devices::bus::Bus>,
+    device_resets: Vec<Box<dyn Fn()>>,
+    input_irq: Arc<crate::InterruptSignal>,
+    timer: Option<Arc<crate::devices::timer::Timer>>,
+    space: Arc<AddressSpace>,
+    _ram: Ram,
+    state: State,
+    steps: usize,
+    cycles: u64,
+    speed: u64,
+    started: Vec<Handler<()>>,
+    stopped: Vec<Handler<StoppedEvent>>,
+    paused: Vec<Handler<()>>,
+    resumed: Vec<Handler<()>>,
+    reset_handlers: Vec<Handler<()>>,
+    exceptions: Vec<Handler<Exit>>,
+}
+impl Default for KazuPC {
+    fn default() -> Self {
+        Self::new(KazuPCConfig::default()).expect("default configuration")
+    }
+}
+impl KazuPC {
+    pub fn new(config: KazuPCConfig) -> Result<Self, String> {
+        if config.ram_size == 0
+            || config.ram_size > config.console_addr
+            || config.console_addr == u64::MAX
+        {
+            return Err("Invalid RAM size or overlapping console address".into());
+        }
+        if !(1..=64).contains(&config.cores) {
+            return Err("Core count must be 1..=64".into());
+        }
+        let ram = Ram::new(config.ram_size)?;
+        let space = Arc::new(AddressSpace::new("mem", 64));
+        {
+            let mut t = space.topology();
+            t.map(ram.region(), RAM_BASE)
+                .map_err(|e| format!("{e:?}"))?;
+            t.map(Console::region(), config.console_addr)
+                .map_err(|e| format!("{e:?}"))?;
+        }
+        let bus = Arc::new(crate::devices::bus::Bus::default());
+        space
+            .topology()
+            .map(
+                Region::io("kazupc-bus", crate::BUS_SIZE, bus.clone()),
+                crate::BUS_BASE,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+        let secondary = (1..config.cores)
+            .map(|id| crate::smp::Secondary::new(id, space.clone()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let smp = Arc::new(crate::smp::Smp::new(&secondary));
+        let mapping = space
+            .topology()
+            .map(
+                Region::io("smp", crate::SMP_SIZE, smp.clone()),
+                crate::SMP_BASE,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+        bus.add(
+            mapping,
+            crate::DeviceClass::Smp,
+            crate::SMP_BASE,
+            crate::SMP_SIZE,
+            0,
+        );
+        Ok(Self {
+            smp,
+            secondary,
+            displays: BTreeMap::new(),
+            next_generation: 0,
+            display_added: vec![],
+            display_removed: vec![],
+            frame_handlers: vec![],
+            config,
+            input_irq: Arc::default(),
+            timer: None,
+            cpu: Cpu::new(space.clone(), RAM_BASE),
+            reset_vector: RAM_BASE,
+            system: None,
+            bus,
+            device_resets: vec![],
+            space,
+            _ram: ram,
+            state: State::Stopped,
+            steps: 0,
+            cycles: 0,
+            speed: config.speed,
+            started: vec![],
+            stopped: vec![],
+            paused: vec![],
+            resumed: vec![],
+            reset_handlers: vec![],
+            exceptions: vec![],
+        })
+    }
+    pub fn install_firmware(&mut self, address: u64, bytes: &[u8]) -> Result<(), String> {
+        if self.state != State::Stopped || bytes.is_empty() {
+            return Err("Invalid firmware or running PC".into());
+        }
+        use rsemu_core::space::{RomStore, RomWrite};
+        self.space
+            .topology()
+            .map(
+                Region::rom(
+                    "firmware",
+                    Arc::new(RomStore::new(bytes.to_vec())),
+                    RomWrite::Fault,
+                ),
+                address,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+        self.reset_vector = address;
+        self.cpu = Cpu::new(self.space.clone(), address);
+        Ok(())
+    }
+    pub fn core_count(&self) -> u32 {
+        self.config.cores
+    }
+    pub fn core_state(&self, id: u32) -> Option<crate::CoreState> {
+        if id == 0 {
+            return Some(match self.state {
+                State::Stopped => crate::CoreState::Parked,
+                State::Running => crate::CoreState::Running,
+                State::Paused => crate::CoreState::Paused,
+            });
+        }
+        self.secondary.get((id - 1) as usize).map(|c| c.state())
+    }
+    pub fn start_core(&self, id: u32, entry: u64) -> Result<(), String> {
+        if self.state != State::Running || id == 0 || entry % 2 != 0 {
+            return Err("Invalid core start".into());
+        }
+        self.secondary
+            .get((id - 1) as usize)
+            .ok_or("Invalid core ID")?
+            .start(entry)
+    }
+    pub fn park_core(&self, id: u32) -> Result<(), String> {
+        if id == 0 {
+            return Err("Cannot park boot core".into());
+        }
+        self.secondary
+            .get((id - 1) as usize)
+            .ok_or("Invalid core ID")?
+            .park();
+        Ok(())
+    }
+    pub fn ram_size(&self) -> u64 {
+        self.config.ram_size
+    }
+    pub fn console_addr(&self) -> u64 {
+        self.config.console_addr
+    }
+    pub fn state(&self) -> State {
+        self.state
+    }
+    pub fn on_started(&mut self, f: impl FnMut(&()) + 'static) {
+        self.started.push(Box::new(f));
+    }
+    pub fn on_stopped(&mut self, f: impl FnMut(&StoppedEvent) + 'static) {
+        self.stopped.push(Box::new(f));
+    }
+    pub fn on_paused(&mut self, f: impl FnMut(&()) + 'static) {
+        self.paused.push(Box::new(f));
+    }
+    pub fn on_resumed(&mut self, f: impl FnMut(&()) + 'static) {
+        self.resumed.push(Box::new(f));
+    }
+    pub fn on_reset(&mut self, f: impl FnMut(&()) + 'static) {
+        self.reset_handlers.push(Box::new(f));
+    }
+    pub fn on_exception(&mut self, f: impl FnMut(&Exit) + 'static) {
+        self.exceptions.push(Box::new(f));
+    }
+    pub fn start(&mut self) {
+        if self.state != State::Stopped {
+            return;
+        }
+        self.steps = 0;
+        self.cycles = 0;
+        self.state = State::Running;
+        self.smp.enable(true);
+        for f in &mut self.started {
+            f(&());
+        }
+    }
+    pub fn pause(&mut self) {
+        if self.state == State::Running {
+            for c in &self.secondary {
+                c.pause();
+            }
+            self.state = State::Paused;
+            self.smp.enable(false);
+            for f in &mut self.paused {
+                f(&());
+            }
+        }
+    }
+    pub fn resume(&mut self) {
+        if self.state == State::Paused {
+            for c in &self.secondary {
+                c.resume();
+            }
+            self.state = State::Running;
+            self.smp.enable(true);
+            for f in &mut self.resumed {
+                f(&());
+            }
+        }
+    }
+    fn finish(&mut self, reason: StopReason) {
+        self.smp.enable(false);
+        for c in &self.secondary {
+            c.park();
+        }
+        self.state = State::Stopped;
+        let event = StoppedEvent {
+            steps: self.steps,
+            cycles: self.cycles,
+            reason,
+        };
+        for f in &mut self.stopped {
+            f(&event);
+        }
+    }
+    pub fn stop(&mut self) {
+        if self.state != State::Stopped {
+            self.finish(StopReason::Requested);
+        }
+    }
+    /// Warm reset: retain RAM, ROM and NVRAM; reset built-in devices.
+    pub fn reset(&mut self) {
+        self.stop();
+        self.smp.reset();
+        self.cpu = Cpu::new(self.space.clone(), self.reset_vector);
+        for reset in &self.device_resets {
+            reset();
+        }
+        if let Some(t) = &self.timer {
+            t.reset();
+        }
+        self.input_irq.reset();
+        if let Some(s) = &self.system {
+            s.take();
+        }
+        for d in self.displays.values_mut() {
+            let pixels = vec![0; d.len];
+            self.space
+                .write_bytes(d.info.vram_addr, &pixels, MemAttrs::DEBUG)
+                .expect("mapped VRAM");
+            if let Some((_, p, last)) = &mut d.present {
+                let mut f = p.front.lock().unwrap();
+                f.0 = f.0.wrapping_add(1);
+                f.1.fill(0);
+                *last = f.0;
+            }
+            d.last_frame = Some(Instant::now());
+            let frame = Frame {
+                display_id: d.info.id,
+                generation: d.info.generation,
+                width: d.info.width,
+                height: d.info.height,
+                pixels,
+            };
+            for f in &mut self.frame_handlers {
+                f(&frame);
+            }
+        }
+        self.steps = 0;
+        self.cycles = 0;
+        for f in &mut self.reset_handlers {
+            f(&());
+        }
+    }
+    /// Target steps per second; zero means unlimited.
+    pub fn set_speed(&mut self, steps_per_second: u64) {
+        self.speed = steps_per_second;
+    }
+    pub fn speed(&self) -> u64 {
+        self.speed
+    }
+    /// Execute a cooperative slice; does not stop on slice exhaustion.
+    pub fn is_waiting(&self) -> bool {
+        self.cpu.is_waiting()
+    }
+    pub(crate) fn set_interrupt(&self, mask: u64, asserted: bool) {
+        self.cpu.set_interrupt(mask, asserted);
+    }
+    pub fn add_system_controller(&mut self, address: u64) -> Result<(), String> {
+        if self.system.is_some() {
+            return Err("System controller already mapped".into());
+        }
+        let s = Arc::new(crate::devices::system::SystemController::default());
+        self.add_device("system", address, 4, s.clone())?;
+        self.system = Some(s);
+        Ok(())
+    }
+    pub fn add_interrupt_controller(&mut self, address: u64) -> Result<(), String> {
+        self.add_device("interrupt-controller", address, 8, self.input_irq.clone())?;
+        Ok(())
+    }
+    pub fn add_timer(&mut self, address: u64) -> Result<(), String> {
+        if self.timer.is_some() {
+            return Err("Timer already mapped".into());
+        }
+        let timer = Arc::new(crate::devices::timer::Timer::default());
+        self.add_device("timer", address, 16, timer.clone())?;
+        self.timer = Some(timer);
+        Ok(())
+    }
+    pub fn wait_for_work(&self, limit: Duration) {
+        let timeout = self
+            .timer
+            .as_ref()
+            .map(|t| Duration::from_micros(t.remaining()))
+            .unwrap_or(limit)
+            .min(limit);
+        self.input_irq.wait(timeout);
+    }
+    pub fn tick(&mut self, max_steps: usize) {
+        if self.state != State::Running {
+            return;
+        }
+        let input = self.input_irq.pending();
+        let timer = self.timer.as_ref().is_some_and(|t| t.remaining() == 0);
+        self.set_interrupt(1 << 11, input);
+        let local = self.smp.pending(0);
+        self.set_interrupt(8, local & 8 != 0);
+        self.set_interrupt(1 << 7, timer || local & 128 != 0);
+        if self.is_waiting() && !input && !timer && local == 0 {
+            return;
+        }
+        let begin = Instant::now();
+        let result = self.cpu.run(max_steps);
+        match self.system.as_ref().map_or(0, |s| s.take()) {
+            1 => {
+                self.reset();
+                self.start();
+                return;
+            }
+            2 => {
+                self.reset();
+                return;
+            }
+            _ => {}
+        }
+        self.steps = self.steps.saturating_add(result.steps);
+        self.cycles = self.cycles.saturating_add(result.cycles);
+        if self.speed != 0 {
+            let target = Duration::from_secs_f64(result.steps as f64 / self.speed as f64);
+            if let Some(wait) = target.checked_sub(begin.elapsed()) {
+                std::thread::sleep(wait);
+            }
+        }
+        if let Some(exit) = result.exit {
+            for f in &mut self.exceptions {
+                f(&exit);
+            }
+            self.finish(StopReason::CpuExit(exit));
+        }
+    }
+    pub fn run(&mut self) {
+        self.run_for(10_000);
+    }
+    pub fn run_for(&mut self, max_steps: usize) {
+        self.start();
+        if self.state != State::Running {
+            return;
+        }
+        let mut left = max_steps;
+        while left > 0 && self.state == State::Running {
+            let chunk = left.min(1024);
+            self.tick(chunk);
+            left -= chunk;
+        }
+        if self.state == State::Running {
+            self.finish(StopReason::StepBudget);
+        }
+    }
+    pub fn read_memory(&self, address: u64, size: usize) -> MemResult<Vec<u8>> {
+        let mut data = vec![0; size];
+        self.space.read_bytes(address, &mut data, MemAttrs::DEBUG)?;
+        Ok(data)
+    }
+    pub fn write_memory(&self, address: u64, data: &[u8]) -> MemResult {
+        self.space.write_bytes(address, data, MemAttrs::DEBUG)
+    }
+    pub fn load_binary(&self, data: &[u8]) -> Result<(), String> {
+        if self.state != State::Stopped {
+            return Err("Stop CPU before loading".into());
+        }
+        if data.is_empty() || data.len() as u64 > self.config.ram_size {
+            return Err("Invalid binary size".into());
+        }
+        self.write_memory(RAM_BASE, data)
+            .map_err(|e| format!("{e:?}"))?;
+        self.bus
+            .bootable
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+    pub fn load_program(&self, program: &[u32]) -> MemResult {
+        let data: Vec<u8> = program.iter().flat_map(|w| w.to_le_bytes()).collect();
+        self.write_memory(RAM_BASE, &data)
+    }
+    pub fn add_display(&mut self, config: DisplayConfig) -> Result<DisplayId, String> {
+        if self.state != State::Stopped {
+            return Err("Stop CPU before adding display".into());
+        }
+        let id = (0..=u32::MAX)
+            .find(|id| !self.displays.contains_key(id))
+            .ok_or("No free display ID")?;
+        let generation = self
+            .next_generation
+            .checked_add(1)
+            .ok_or("Generation exhausted")?;
+        let (region, len) = crate::devices::display::allocate(config)?;
+        let mapping = self
+            .space
+            .topology()
+            .map(region, config.vram_addr)
+            .map_err(|e| format!("{e:?}"))?;
+        let info = DisplayInfo {
+            id,
+            generation,
+            width: config.width,
+            height: config.height,
+            vram_addr: config.vram_addr,
+            refresh_rate: config.refresh_rate,
+        };
+        self.next_generation = generation;
+        self.displays.insert(
+            id,
+            Display {
+                info,
+                mapping,
+                len,
+                last_frame: None,
+                present: None,
+            },
+        );
+        for f in &mut self.display_added {
+            f(&info);
+        }
+        Ok(id)
+    }
+    pub fn enable_gpu(&mut self, id: DisplayId, address: u64) -> Result<(), String> {
+        let info = self.get_display(id).ok_or("Unknown display")?;
+        if info.width > u32::MAX / 4 {
+            return Err("GPU pitch overflow".into());
+        }
+        let gpu = Arc::new(crate::devices::gpu::Gpu::new(&self.space, info));
+        self.add_device("gpu", address, 60, gpu.clone())?;
+        self.device_resets.push(Box::new(move || gpu.reset()));
+        Ok(())
+    }
+    pub fn enable_present(&mut self, id: DisplayId, address: u64) -> Result<(), String> {
+        if self.state != State::Stopped {
+            return Err("Stop CPU first".into());
+        }
+        let d = self.displays.get_mut(&id).ok_or("Unknown display")?;
+        if d.present.is_some() {
+            return Err("Present already enabled".into());
+        }
+        let p = Arc::new(crate::devices::display::Present::new(
+            &self.space,
+            d.info.vram_addr,
+            d.len,
+        ));
+        let mapping = self
+            .space
+            .topology()
+            .map(Region::io("display-present", 4, p.clone()), address)
+            .map_err(|e| format!("{e:?}"))?;
+        self.bus
+            .add(mapping, crate::DeviceClass::Present, address, 4, 0);
+        d.present = Some((mapping, p, 0));
+        Ok(())
+    }
+    pub fn remove_display(&mut self, id: DisplayId) -> Result<(), String> {
+        if self.state != State::Stopped {
+            return Err("Stop CPU before removing display".into());
+        }
+        let d = self.displays.get(&id).ok_or("Unknown display")?;
+        self.space
+            .topology()
+            .unmap(d.mapping)
+            .map_err(|e| format!("{e:?}"))?;
+        if let Some((mapping, _, _)) = &d.present {
+            self.space
+                .topology()
+                .unmap(*mapping)
+                .map_err(|e| format!("{e:?}"))?;
+        }
+        if let Some((mapping, _, _)) = &d.present {
+            self.bus.remove(*mapping);
+        }
+        let info = self.displays.remove(&id).unwrap().info;
+        for f in &mut self.display_removed {
+            f(&info);
+        }
+        Ok(())
+    }
+    pub fn list_displays(&self) -> Vec<DisplayInfo> {
+        self.displays.values().map(|d| d.info).collect()
+    }
+    pub fn get_display(&self, id: DisplayId) -> Option<DisplayInfo> {
+        self.displays.get(&id).map(|d| d.info)
+    }
+    pub fn display_count(&self) -> usize {
+        self.displays.len()
+    }
+    pub fn has_display(&self, id: DisplayId) -> bool {
+        self.displays.contains_key(&id)
+    }
+    pub fn on_display_added(&mut self, f: impl FnMut(&DisplayInfo) + 'static) {
+        self.display_added.push(Box::new(f));
+    }
+    pub fn on_display_removed(&mut self, f: impl FnMut(&DisplayInfo) + 'static) {
+        self.display_removed.push(Box::new(f));
+    }
+    pub fn on_frame(&mut self, f: impl FnMut(&Frame) + 'static) {
+        self.frame_handlers.push(Box::new(f));
+    }
+    pub fn capture_frame(&self, id: DisplayId) -> Result<Frame, String> {
+        let d = self.displays.get(&id).ok_or("Unknown display")?;
+        let pixels = if let Some((_, p, _)) = &d.present {
+            p.front.lock().unwrap().1.clone()
+        } else {
+            self.read_memory(d.info.vram_addr, d.len)
+                .map_err(|e| format!("{e:?}"))?
+        };
+        Ok(Frame {
+            display_id: id,
+            generation: d.info.generation,
+            width: d.info.width,
+            height: d.info.height,
+            pixels,
+        })
+    }
+    pub fn poll_displays(&mut self) -> Result<(), String> {
+        if self.frame_handlers.is_empty() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let ids: Vec<_> = self
+            .displays
+            .iter()
+            .filter(|(_, d)| {
+                d.present
+                    .as_ref()
+                    .is_none_or(|(_, p, last)| p.front.lock().unwrap().0 != *last)
+                    && d.last_frame.is_none_or(|last| {
+                        now.duration_since(last)
+                            >= Duration::from_secs_f64(1.0 / f64::from(d.info.refresh_rate))
+                    })
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for id in ids {
+            let frame = self.capture_frame(id)?;
+            let d = self.displays.get_mut(&id).unwrap();
+            d.last_frame = Some(now);
+            if let Some((_, p, last)) = &mut d.present {
+                *last = p.front.lock().unwrap().0;
+            }
+            for f in &mut self.frame_handlers {
+                f(&frame);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn add_mouse(&mut self, address: u64) -> Result<Arc<crate::Mouse>, String> {
+        let device = Arc::new(crate::Mouse::default());
+        device.connect_interrupt(self.input_irq.clone());
+        self.add_device("mouse", address, 36, device.clone())?;
+        let reset = device.clone();
+        self.device_resets.push(Box::new(move || reset.reset()));
+        Ok(device)
+    }
+    pub fn add_keyboard(&mut self, address: u64) -> Result<Arc<crate::Keyboard>, String> {
+        let device = Arc::new(crate::Keyboard::default());
+        device.connect_interrupt(self.input_irq.clone());
+        self.add_device("keyboard", address, 32, device.clone())?;
+        let reset = device.clone();
+        self.device_resets.push(Box::new(move || reset.reset()));
+        Ok(device)
+    }
+    pub fn add_device(
+        &mut self,
+        name: &str,
+        address: u64,
+        size: u64,
+        device: Arc<dyn MemOps>,
+    ) -> Result<MappingId, String> {
+        if self.state != State::Stopped {
+            return Err("Stop CPU before mapping devices".into());
+        }
+        let (class, irq) = match name {
+            "mouse" => (crate::DeviceClass::Mouse, 1),
+            "keyboard" => (crate::DeviceClass::Keyboard, 2),
+            "timer" => (crate::DeviceClass::Timer, 128),
+            "interrupt-controller" => (crate::DeviceClass::Interrupt, 2048),
+            "gpu" => (crate::DeviceClass::Gpu, 0),
+            "metrics" => (crate::DeviceClass::Metrics, 0),
+            "nvram" => (crate::DeviceClass::Nvram, 0),
+            "system" => (crate::DeviceClass::System, 0),
+            _ => (crate::DeviceClass::Other, 0),
+        };
+        let m = self
+            .space
+            .topology()
+            .map(Region::io(name, size, device), address)
+            .map_err(|e| format!("{e:?}"))?;
+        self.bus.add(m, class, address, size, irq);
+        Ok(m)
+    }
+    pub fn list_devices(&self) -> Vec<crate::DeviceInfo> {
+        self.bus.list()
+    }
+}
