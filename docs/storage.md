@@ -68,3 +68,5 @@ cargo run -p kazupc --release -- --disk system.kvd
 The `kvd install-boot` command also accepts optional decimal or `0x` hexadecimal LOAD_ADDR and ENTRY_ADDR arguments. For example: `kazupc kvd install-boot system.kvd guest.kazupc 0x10000 0x10000`. Do not modify a KVD image from the CLI while it is mounted by a running virtual machine.
 
 Raw disk boot does not add a bundled operating system. Disk filesystems, partition tables, ELF loading, snapshots, write protection and transactional storage remain out of scope.
+
+The host Create Disk dialog explicitly confirms replacement of existing files (default No). Mounted or pending disk paths in this machine cannot be overwritten. CLI create still refuses existing files.

@@ -81,7 +81,42 @@ impl HostDiskUi {
         } else {
             path.with_extension("kvd")
         };
-        match VirtualDisk::create(&path, bytes) {
+        let result = if path.exists() {
+            let canonical = match std::fs::canonicalize(&path) {
+                Ok(p) => p,
+                Err(e) => {
+                    Self::message(&e.to_string(), true);
+                    return;
+                }
+            };
+            if tinyfiledialogs::message_box_yes_no(
+                "Overwrite Disk",
+                &format!(
+                    "Replace {}? All existing disk data will be lost.",
+                    path.display()
+                ),
+                MessageBoxIcon::Warning,
+                YesNo::No,
+            ) != YesNo::Yes
+            {
+                return;
+            }
+            let manager = self.manager.lock().unwrap();
+            if (0..MAX_DISKS).any(|slot| {
+                manager.active(slot) == Some(canonical.as_path())
+                    || manager.effective(slot) == Some(canonical.as_path())
+            }) {
+                Self::message(
+                    "Cannot overwrite a mounted or pending disk. Eject it and reset first.",
+                    true,
+                );
+                return;
+            }
+            VirtualDisk::overwrite(&canonical, bytes)
+        } else {
+            VirtualDisk::create(&path, bytes)
+        };
+        match result {
             Ok(_) => Self::message(
                 "Disk created. Use Disk > Insert to mount it; Reset applies the mount.",
                 false,

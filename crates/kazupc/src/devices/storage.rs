@@ -28,13 +28,23 @@ pub struct VirtualDisk {
 }
 impl VirtualDisk {
     pub fn create(path: impl AsRef<Path>, bytes: u64) -> io::Result<Self> {
+        Self::create_inner(path.as_ref(), bytes, false)
+    }
+
+    /// Explicitly replace an existing image. Caller must ensure it is not mounted.
+    pub fn overwrite(path: impl AsRef<Path>, bytes: u64) -> io::Result<Self> {
+        Self::create_inner(path.as_ref(), bytes, true)
+    }
+
+    fn create_inner(path: &Path, bytes: u64, overwrite: bool) -> io::Result<Self> {
         if bytes == 0 || bytes % SECTOR != 0 || bytes.checked_add(HEADER).is_none() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
-            .create_new(true)
+            .create_new(!overwrite)
+            .truncate(overwrite)
             .open(path)?;
         file.write_all(MAGIC)?;
         file.write_all(&VERSION.to_le_bytes())?;

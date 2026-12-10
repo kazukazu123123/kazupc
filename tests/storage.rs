@@ -60,3 +60,25 @@ fn invalid_kvd_header_is_rejected() {
     assert!(VirtualDisk::open(&path).is_err());
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn overwrite_requires_explicit_request_and_clears_data() {
+    let path = std::env::temp_dir().join(format!("kazupc-overwrite-{}.kvd", std::process::id()));
+    let mut disk = VirtualDisk::create(&path, 1024 * 1024).unwrap();
+    disk.write(0, &[42; 512]).unwrap();
+    drop(disk);
+    assert!(VirtualDisk::create(&path, 512).is_err());
+    assert!(VirtualDisk::overwrite(&path, 0).is_err());
+    let mut disk = VirtualDisk::open(&path).unwrap();
+    let mut data = [0; 512];
+    disk.read(0, &mut data).unwrap();
+    assert_eq!(data, [42; 512]);
+    drop(disk);
+    let mut disk = VirtualDisk::overwrite(&path, 2 * 1024 * 1024).unwrap();
+    assert_eq!(disk.sectors(), 4096);
+    assert_eq!(disk.allocated_blocks(), 0);
+    disk.read(0, &mut data).unwrap();
+    assert_eq!(data, [0; 512]);
+    drop(disk);
+    std::fs::remove_file(path).unwrap();
+}
