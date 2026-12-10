@@ -203,3 +203,78 @@ impl HostDiskUi {
         }
     }
 }
+
+pub fn command(args: &[std::ffi::OsString]) -> Result<(), String> {
+    let usage = "Usage: kazupc kvd create disk.kvd SIZE_MIB | install-boot disk.kvd program.kazupc [LOAD_ADDR ENTRY_ADDR] | info disk.kvd";
+    let Some(op) = args.first() else {
+        return Err(usage.into());
+    };
+    match op.to_string_lossy().as_ref() {
+        "create" if args.len() == 3 => {
+            let size = args[2]
+                .to_string_lossy()
+                .parse::<u64>()
+                .map_err(|_| "Invalid size")?
+                .checked_mul(1024 * 1024)
+                .ok_or("Disk size overflow")?;
+            let disk = VirtualDisk::create(&args[1], size).map_err(|e| e.to_string())?;
+            println!(
+                "Created KVD v2: {} MiB, {} sectors",
+                size / 1048576,
+                disk.sectors()
+            );
+            Ok(())
+        }
+        "install-boot" if args.len() == 3 || args.len() == 5 => {
+            let (load, entry) = if args.len() == 5 {
+                (address(&args[3])?, address(&args[4])?)
+            } else {
+                (0, 0)
+            };
+            let metadata = std::fs::metadata(&args[2]).map_err(|e| e.to_string())?;
+            if metadata.len() > 32 * 1024 * 1024 {
+                return Err("Boot payload exceeds 32 MiB".into());
+            }
+            let payload = std::fs::read(&args[2]).map_err(|e| e.to_string())?;
+            let mut disk = VirtualDisk::open(&args[1]).map_err(|e| e.to_string())?;
+            disk.install_boot(&payload, load, entry)
+                .map_err(|e| e.to_string())?;
+            println!(
+                "Installed boot payload ({} bytes, load {load:#x}, entry {entry:#x})",
+                payload.len()
+            );
+            Ok(())
+        }
+        "info" if args.len() == 2 => {
+            let mut disk = VirtualDisk::open(&args[1]).map_err(|e| e.to_string())?;
+            let mut sector = [0; 512];
+            disk.read(0, &mut sector).map_err(|e| e.to_string())?;
+            println!(
+                "KVD v2: {} sectors ({} bytes virtual), {} allocated blocks",
+                disk.sectors(),
+                disk.sectors() * 512,
+                disk.allocated_blocks()
+            );
+            if &sector[..8] == b"KZBOOT01" {
+                println!(
+                    "Boot payload: {} bytes; load {:#x}; entry {:#x}",
+                    u64::from_le_bytes(sector[8..16].try_into().unwrap()),
+                    u64::from_le_bytes(sector[16..24].try_into().unwrap()),
+                    u64::from_le_bytes(sector[24..32].try_into().unwrap())
+                );
+            } else {
+                println!("No KCCIOI boot record");
+            }
+            Ok(())
+        }
+        _ => Err(usage.into()),
+    }
+}
+fn address(value: &std::ffi::OsStr) -> Result<u64, String> {
+    let value = value.to_string_lossy();
+    if let Some(hex) = value.strip_prefix("0x") {
+        u64::from_str_radix(hex, 16).map_err(|e| e.to_string())
+    } else {
+        value.parse::<u64>().map_err(|e| e.to_string())
+    }
+}

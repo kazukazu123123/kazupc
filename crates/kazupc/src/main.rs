@@ -406,6 +406,9 @@ impl ApplicationHandler for App {
     }
 }
 fn main() -> Result<(), String> {
+    if std::env::args_os().nth(1) == Some(std::ffi::OsString::from("kvd")) {
+        return host_disk::command(&std::env::args_os().skip(2).collect::<Vec<_>>());
+    }
     let mut args = std::env::args_os().skip(1);
     let mut path = None;
     let mut speed = 0;

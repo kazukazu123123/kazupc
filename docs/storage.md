@@ -39,6 +39,32 @@ DMA targets are restricted to RAM (not VRAM or device MMIO), with 4-byte aligned
 
 The Windows **Disk** menu offers **Create Disk...** (size in MiB), **Disk 0 / Disk 1 → Insert... / Eject...**, and **Manage Disks...** (show assignments and type `insert N` or `eject N` for any slot up to 31). Create only writes an image; it doesn't attach it. Insertions and ejections are queued; the active machine continues to see its existing disks until **Machine → Reset...** is confirmed. Reset reopens and validates the selected images, flushes previous disks and applies all pending slot changes. Failed opens preserve the prior configuration and are reported in a host dialog. Disk paths cannot be assigned to more than one slot.
 
-## Boot
+## KCCIOI disk boot
 
-The controller does not itself parse filesystems, GPT or ELF. Firmware disk boot is a separate feature.
+After its boot splash (with F2 to enter setup), KCCIOI first respects any raw host-loaded guest program, then scans mounted KPSC disk slots 0–31. It reads sector 0 and checks for an 8-byte `KZBOOT01` record. If found and valid, it uses KPSC DMA to load the payload and jumps to the entry address. If no valid bootable image is found, it shows the No bootable device screen and the count of mounted disks. The Setup System page also reports mounted disks.
+
+Sector 0 boot record (all integer fields are little-endian u64):
+
+| Byte offset | Field |
+|---|---|
+| 0 | Magic `KZBOOT01` (8 bytes) |
+| 8 | Raw payload length in bytes |
+| 16 | RAM load address |
+| 24 | RISC-V entry address |
+| 32 | First payload LBA (normally 1) |
+| 40–511 | Reserved, zero |
+
+The firmware validates nonzero image length (at most 32 MiB), 4-byte aligned load address, 2-byte aligned entry within the payload, sector range on the selected disk, and that the rounded transfer fits installed RAM and is entirely below 64 MiB. Payload bytes are copied from consecutive 512-byte sectors directly into RAM (up to 128 sectors per controller command). This is a **raw RV64 binary boot protocol**, not an ELF, GPT or FAT32 loader. The guest's entry address must match the code's linked RAM address; for ordinary guests linked at 0, use the default load/entry values.
+
+To make and boot a disk image:
+
+```powershell
+cargo run -p kazupc --release -- kvd create system.kvd 64
+cargo run -p kazupc --release -- kvd install-boot system.kvd guest.kazupc
+cargo run -p kazupc --release -- kvd info system.kvd
+cargo run -p kazupc --release -- --disk system.kvd
+```
+
+The `kvd install-boot` command also accepts optional decimal or `0x` hexadecimal LOAD_ADDR and ENTRY_ADDR arguments. For example: `kazupc kvd install-boot system.kvd guest.kazupc 0x10000 0x10000`. Do not modify a KVD image from the CLI while it is mounted by a running virtual machine.
+
+Raw disk boot does not add a bundled operating system. Disk filesystems, partition tables, ELF loading, snapshots, write protection and transactional storage remain out of scope.

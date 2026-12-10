@@ -1,5 +1,6 @@
 #![no_std]
 #![no_main]
+mod disk_boot;
 use kccioi_ui::{Ui, release};
 core::arch::global_asm!(
     ".section .text.start",
@@ -7,8 +8,7 @@ core::arch::global_asm!(
     "_start:",
     "li sp, 0x08000000",
     "call boot",
-    "li t0, 0",
-    "jr t0"
+    "jr a0"
 );
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
@@ -128,9 +128,15 @@ fn setup(ui: &Ui, mut d: u32, mut l: bool) -> ! {
                     }
                 }
             } else {
-                for (i, label) in ["Processor", "CPU cores", "Memory (MiB)", "Detected devices"]
-                    .iter()
-                    .enumerate()
+                for (i, label) in [
+                    "Processor",
+                    "CPU cores",
+                    "Memory (MiB)",
+                    "Detected devices",
+                    "Mounted disks",
+                ]
+                .iter()
+                .enumerate()
                 {
                     let y = 108 + i as i32 * 36;
                     ui.text_fit(left, y, label, 0xff242424, vx - left - 8);
@@ -143,7 +149,8 @@ fn setup(ui: &Ui, mut d: u32, mut l: bool) -> ! {
                             0xff444444,
                         ),
                         2 => ui.number(vx, y, kazupc_hal::metric(1) / 1048576, 0xff444444),
-                        _ => ui.number(vx, y, kazupc_hal::device_count() as u64, 0xff444444),
+                        3 => ui.number(vx, y, kazupc_hal::device_count() as u64, 0xff444444),
+                        _ => ui.number(vx, y, kazupc_hal::storage_count() as u64, 0xff444444),
                     }
                     ui.rect(left, y + 24, right - left, 1, 0xffd5d5d0);
                 }
@@ -192,7 +199,7 @@ fn setup(ui: &Ui, mut d: u32, mut l: bool) -> ! {
         } else {
             input.wait()
         };
-        cursor.hide(ui);
+        // Hardware cursor is a separate plane: redraw underneath it without hiding.
         if let Some(ref mut modal) = dialog {
             match modal.update(&e, input.x, input.y) {
                 DialogResult::Confirm => kazupc_hal::reboot(),
@@ -365,9 +372,9 @@ fn wait(ui: &Ui, d: u32, l: bool, duration: u64) {
     kazupc_hal::deadline(u64::MAX)
 }
 #[unsafe(no_mangle)]
-extern "C" fn boot() {
+extern "C" fn boot() -> usize {
     if kazupc_hal::find(6).is_none() || kazupc_hal::find(3).is_none() {
-        return;
+        return 0;
     }
     kazupc_hal::interrupts(true);
     kazupc_hal::write(kazupc_hal::gpu() + 24, 1);
@@ -391,9 +398,13 @@ extern "C" fn boot() {
     wait(&ui, d, l, d as u64 * 1000000);
     kazupc_hal::ack();
     kazupc_hal::interrupts(false);
-    if kazupc_hal::read(kazupc_hal::BUS + 16) == 0 {
-        no_boot(&ui);
+    if kazupc_hal::read(kazupc_hal::BUS + 16) != 0 {
+        return 0;
     }
+    if let Some(entry) = disk_boot::find_boot_entry() {
+        return entry;
+    }
+    no_boot(&ui);
 }
 
 fn no_boot(ui: &Ui) -> ! {
@@ -406,6 +417,8 @@ fn no_boot(ui: &Ui) -> ! {
         0xffcccccc,
     );
     ui.text(24, 80, "F2: Setup", 0xffaaaaaa);
+    ui.text(24, 108, "Mounted disks:", 0xffaaaaaa);
+    ui.number(210, 108, kazupc_hal::storage_count() as u64, 0xffffffff);
     kazupc_hal::present();
     kazupc_hal::interrupts(true);
     loop {

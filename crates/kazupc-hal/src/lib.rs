@@ -151,3 +151,48 @@ pub fn present_rect(x: i32, y: i32, w: i32, h: i32) {
         write(a, 2);
     }
 }
+
+pub fn storage_count() -> u32 {
+    find(11).map_or(0, |a| read(a + 12))
+}
+pub fn storage_capacity(slot: u32) -> u64 {
+    let Some(a) = find(11) else {
+        return 0;
+    };
+    if slot >= 32 {
+        return 0;
+    }
+    write(a + 16, slot);
+    (read(a + 48) as u64) | ((read(a + 52) as u64) << 32)
+}
+pub fn storage_ram_bytes() -> u64 {
+    find(11).map_or(0, |a| (read(a + 80) as u64) | ((read(a + 84) as u64) << 32))
+}
+/// Issue one asynchronous KPSC READ and poll for completion.
+pub fn storage_read(slot: u32, lba: u64, count: u32, dma: usize) -> bool {
+    if slot >= 32 || count == 0 || count > 128 || dma % 4 != 0 {
+        return false;
+    }
+    let Some(a) = find(11) else {
+        return false;
+    };
+    write(a + 16, slot);
+    write(a + 24, lba as u32);
+    write(a + 28, (lba >> 32) as u32);
+    write(a + 32, count);
+    write(a + 40, dma as u32);
+    write(a + 44, ((dma as u64) >> 32) as u32);
+    write(a + 20, 1);
+    let start = timer();
+    loop {
+        match read(a + 8) {
+            2 => return true,
+            3 => return false,
+            _ => {}
+        }
+        if timer().wrapping_sub(start) > 2_000_000 {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+}

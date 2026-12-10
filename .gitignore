@@ -2,3 +2,4 @@
 *.elf
 *.nvram
 *.nvram.tmp
+*.kvd

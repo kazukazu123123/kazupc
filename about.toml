@@ -6,6 +6,8 @@ accepted = [
     "ISC",
     "Unicode-3.0",
     "Zlib",
+    "zlib-acknowledgement",
+    "Apache-2.0 WITH LLVM-exception",
 ]
 
 private = { ignore = true }

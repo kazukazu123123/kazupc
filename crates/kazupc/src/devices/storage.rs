@@ -154,6 +154,46 @@ impl VirtualDisk {
         Ok(())
     }
 
+    /// Install a raw RV64 boot payload using the KCCIOI sector-0 boot record.
+    /// The guest entry address must lie inside the loaded payload.
+    pub fn install_boot(&mut self, image: &[u8], load: u64, entry: u64) -> io::Result<()> {
+        const LIMIT: u64 = 32 * 1024 * 1024;
+        const RAM_CEILING: u64 = 64 * 1024 * 1024;
+        let len = image.len() as u64;
+        let padded = len
+            .checked_add(511)
+            .map(|n| n / 512 * 512)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let end = load
+            .checked_add(padded)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        if image.is_empty()
+            || len > LIMIT
+            || load % 4 != 0
+            || entry % 2 != 0
+            || end > RAM_CEILING
+            || entry < load
+            || entry >= load + len
+            || 1 + padded / 512 > self.sectors
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut payload = vec![0; padded as usize];
+        payload[..image.len()].copy_from_slice(image);
+        // Write data before committing the boot record, so a failed write
+        // cannot create a new bootable header pointing to missing payload.
+        self.write(1, &payload)?;
+        self.flush()?;
+        let mut header = [0u8; 512];
+        header[..8].copy_from_slice(b"KZBOOT01");
+        header[8..16].copy_from_slice(&len.to_le_bytes());
+        header[16..24].copy_from_slice(&load.to_le_bytes());
+        header[24..32].copy_from_slice(&entry.to_le_bytes());
+        header[32..40].copy_from_slice(&1u64.to_le_bytes());
+        self.write(0, &header)?;
+        self.flush()
+    }
+
     pub fn flush(&mut self) -> io::Result<()> {
         self.file.sync_all()
     }

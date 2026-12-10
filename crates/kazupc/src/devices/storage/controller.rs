@@ -190,6 +190,8 @@ impl MemOps for StorageController {
             64 => r.irq_status,
             68 => r.irq_enable,
             72 => 0,
+            80 => self.ram_size as u32,
+            84 => (self.ram_size >> 32) as u32,
             _ => return Err(BusError::BadAccess),
         };
         d.copy_from_slice(&value.to_le_bytes());
