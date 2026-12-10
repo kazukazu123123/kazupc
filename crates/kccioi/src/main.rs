@@ -177,7 +177,14 @@ fn setup(ui: &Ui, mut d: u32, mut l: bool) -> ! {
             .as_ref()
             .map_or(hover.is_some(), |m| m.hover(input.x, input.y));
         cursor.show(ui, input.x, input.y, hand);
-        kazupc_hal::present();
+        if dirty && damage.is_none() {
+            kazupc_hal::present();
+        } else {
+            let r = old_cursor.union(cursor.bounds());
+            let r = if dirty { r.union(damage.unwrap()) } else { r };
+            kazupc_hal::present_rect(r.x, r.y, r.w, r.h);
+        }
+        old_cursor = cursor.bounds();
         let e = if animation.active(kazupc_hal::timer())
             || progress != animation.value(kazupc_hal::timer())
         {
