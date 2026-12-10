@@ -11,7 +11,9 @@ pub struct ConfirmDialog {
 }
 impl ConfirmDialog {
     pub fn new(viewport: Rect) -> Self {
-        let w = 360.min(viewport.w);
+        let w = 400
+            .max(2 * (Ui::text_width("Discard changes", false) + 16) + 36)
+            .min(viewport.w);
         let h = 148.min(viewport.h);
         Self {
             bounds: Rect::new(
