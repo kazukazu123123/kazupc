@@ -57,6 +57,7 @@ pub(crate) struct Present {
     width: u32,
     height: u32,
     rect: std::sync::Mutex<[u32; 4]>,
+    cursor: std::sync::Mutex<[u32; 387]>,
     pub front: std::sync::Mutex<(u64, Vec<u8>)>,
 }
 impl Present {
@@ -73,8 +74,39 @@ impl Present {
             width,
             height,
             rect: std::sync::Mutex::new([0; 4]),
+            cursor: std::sync::Mutex::new([0; 387]),
             front: std::sync::Mutex::new((0, vec![0; len])),
         }
+    }
+}
+impl Present {
+    pub fn reset_cursor(&self) {
+        self.cursor.lock().unwrap().fill(0);
+    }
+    pub fn pixels(&self) -> Vec<u8> {
+        let mut pixels = self.front.lock().unwrap().1.clone();
+        let c = self.cursor.lock().unwrap();
+        if c[2] == 0 {
+            return pixels;
+        }
+        for j in 0..24 {
+            for i in 0..16 {
+                let x = i64::from(c[0] as i32) + i;
+                let y = i64::from(c[1] as i32) + j;
+                let color = c[3 + (j * 16 + i) as usize];
+                if color >> 24 == 0
+                    || x < 0
+                    || y < 0
+                    || x >= i64::from(self.width)
+                    || y >= i64::from(self.height)
+                {
+                    continue;
+                }
+                let k = (y as usize * self.width as usize + x as usize) * 4;
+                pixels[k..k + 4].copy_from_slice(&(color & 0xffffff).to_le_bytes());
+            }
+        }
+        pixels
     }
 }
 impl crate::MemOps for Present {
@@ -90,6 +122,12 @@ impl crate::MemOps for Present {
             return Err(crate::BusError::BadAccess);
         }
         let v = u32::from_le_bytes(d.try_into().unwrap());
+        if (20..1568).contains(&o) && o % 4 == 0 {
+            self.cursor.lock().unwrap()[((o - 20) / 4) as usize] = v;
+            let mut f = self.front.lock().unwrap();
+            f.0 = f.0.wrapping_add(1);
+            return Ok(());
+        }
         if (4..=16).contains(&o) && o % 4 == 0 {
             self.rect.lock().unwrap()[(o / 4 - 1) as usize] = v;
             return Ok(());

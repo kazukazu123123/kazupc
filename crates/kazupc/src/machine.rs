@@ -321,6 +321,7 @@ impl KazuPC {
                 .write_bytes(d.info.vram_addr, &pixels, MemAttrs::DEBUG)
                 .expect("mapped VRAM");
             if let Some((_, p, last)) = &mut d.present {
+                p.reset_cursor();
                 let mut f = p.front.lock().unwrap();
                 f.0 = f.0.wrapping_add(1);
                 f.1.fill(0);
@@ -544,10 +545,10 @@ impl KazuPC {
         let mapping = self
             .space
             .topology()
-            .map(Region::io("display-present", 20, p.clone()), address)
+            .map(Region::io("display-present", 1568, p.clone()), address)
             .map_err(|e| format!("{e:?}"))?;
         self.bus
-            .add(mapping, crate::DeviceClass::Present, address, 20, 0);
+            .add(mapping, crate::DeviceClass::Present, address, 1568, 0);
         d.present = Some((mapping, p, 0));
         Ok(())
     }
@@ -599,7 +600,7 @@ impl KazuPC {
     pub fn capture_frame(&self, id: DisplayId) -> Result<Frame, String> {
         let d = self.displays.get(&id).ok_or("Unknown display")?;
         let pixels = if let Some((_, p, _)) = &d.present {
-            p.front.lock().unwrap().1.clone()
+            p.pixels()
         } else {
             self.read_memory(d.info.vram_addr, d.len)
                 .map_err(|e| format!("{e:?}"))?

@@ -52,56 +52,50 @@ const HAND: [&[u8; 16]; 24] = [
     b"................",
 ];
 pub struct Cursor {
-    saved: [u32; 384],
     x: i32,
     y: i32,
-    visible: bool,
+    shape: Option<bool>,
 }
 impl Cursor {
     pub const fn new() -> Self {
         Self {
-            saved: [0; 384],
             x: 0,
             y: 0,
-            visible: false,
+            shape: None,
         }
     }
     pub fn bounds(&self) -> crate::Rect {
-        crate::Rect::new(self.x, self.y, 16, 24)
+        crate::Rect::new(self.x, self.y, 0, 0)
     }
-    pub fn hide(&mut self, ui: &Ui) {
-        if !self.visible {
+    pub fn hide(&mut self, _: &Ui) {
+        if let Some(a) = kazupc_hal::find(5) {
+            kazupc_hal::write(a + 28, 0);
+        }
+    }
+    pub fn show(&mut self, _: &Ui, x: i32, y: i32, hand: bool) {
+        let Some(a) = kazupc_hal::find(5) else {
             return;
-        }
-        for j in 0..24 {
-            for i in 0..16 {
-                ui.display
-                    .pixel(self.x + i, self.y + j, self.saved[(j * 16 + i) as usize])
-            }
-        }
-        self.visible = false;
-    }
-    pub fn show(&mut self, ui: &Ui, x: i32, y: i32, hand: bool) {
-        self.hide(ui);
+        };
         self.x = x - if hand { 5 } else { 0 };
         self.y = y;
-        let shape = if hand { &HAND } else { &ARROW };
-        for j in 0..24 {
-            for i in 0..16 {
-                let px = self.x + i;
-                let py = self.y + j;
-                if px < 0 || py < 0 || px >= ui.display.width || py >= ui.display.height {
-                    continue;
-                }
-                let a = ui.display.base + 4 * (py as usize * ui.display.pitch + px as usize);
-                self.saved[(j * 16 + i) as usize] = kazupc_hal::read(a);
-                let c = shape[j as usize][i as usize];
-                if c != b'.' {
-                    ui.display
-                        .pixel(px, py, if c == b'W' { 0xffffff } else { 0x080c14 })
+        if self.shape != Some(hand) {
+            let shape = if hand { &HAND } else { &ARROW };
+            for (j, row) in shape.iter().enumerate() {
+                for (i, c) in row.iter().enumerate() {
+                    kazupc_hal::write(
+                        a + 32 + (j * 16 + i) * 4,
+                        match c {
+                            b'W' => 0xffffffff,
+                            b'X' => 0xff080c14,
+                            _ => 0,
+                        },
+                    );
                 }
             }
+            self.shape = Some(hand);
         }
-        self.visible = true;
+        kazupc_hal::write(a + 20, self.x as u32);
+        kazupc_hal::write(a + 24, self.y as u32);
+        kazupc_hal::write(a + 28, 1);
     }
 }
