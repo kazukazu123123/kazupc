@@ -15,3 +15,5 @@ The desktop window uses the configured GPU display dimensions as its fixed physi
 The initial fixed window size uses physical pixels matching the GPU resolution rather than DPI-scaled logical units.
 
 The guest selects mouse mode through MMIO. Relative mode captures the focused window, hides the host cursor, and uses raw mouse motion. Ctrl+Alt+G or focus loss releases capture without changing mode. Click to recapture; the capture click is consumed. Absolute mode releases capture. The window title indicates active capture.
+
+Windows host: the Machine menu has a Running checkbox (pause/resume), Reset with confirmation, and Exit with confirmation. Closing the window also asks for confirmation. CPU control messages are applied on the worker thread.

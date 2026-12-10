@@ -1,12 +1,15 @@
 use kazupc::{DisplayConfig, KazuPC, KazuPCConfig, Keyboard, Mouse};
+use muda::{CheckMenuItem, Menu, MenuEvent, MenuItem, Submenu};
 use std::{
     num::NonZeroU32,
+    sync::mpsc::{self, Sender},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
+use tinyfiledialogs::{MessageBoxIcon, YesNo};
 use winit::{
     application::ApplicationHandler,
     event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent},
@@ -14,7 +17,15 @@ use winit::{
     keyboard::{KeyCode, PhysicalKey},
     window::{CursorGrabMode, Window, WindowId},
 };
+enum MachineCommand {
+    Run(bool),
+    Reset,
+}
 struct App {
+    menu: Option<Menu>,
+    running_item: Option<CheckMenuItem>,
+    running_state: Arc<AtomicBool>,
+    commands: Sender<MachineCommand>,
     display: kazupc::DisplayInfo,
     frame: Arc<Mutex<Option<kazupc::Frame>>>,
     mouse: Arc<Mouse>,
@@ -160,6 +171,32 @@ impl App {
         }
         self.last_relative = relative;
     }
+    fn confirm(message: &str) -> bool {
+        tinyfiledialogs::message_box_yes_no("KazuPC", message, MessageBoxIcon::Question, YesNo::No)
+            == YesNo::Yes
+    }
+    fn menu_event(&mut self, id: &str, el: &ActiveEventLoop) {
+        match id {
+            "machine.running" => {
+                if let Some(item) = &self.running_item {
+                    let _ = self.commands.send(MachineCommand::Run(item.is_checked()));
+                }
+            }
+            "machine.reset" => {
+                if Self::confirm("Reset the machine? Unsaved guest work will be lost.") {
+                    self.uncapture();
+                    let _ = self.commands.send(MachineCommand::Reset);
+                }
+            }
+            "machine.exit" => {
+                if Self::confirm("Exit KazuPC? Unsaved guest work will be lost.") {
+                    self.uncapture();
+                    el.exit();
+                }
+            }
+            _ => {}
+        }
+    }
     fn draw(&mut self) -> Result<(), String> {
         let w = self.window.as_ref().unwrap();
         let size = w.inner_size();
@@ -215,6 +252,26 @@ impl ApplicationHandler for App {
             let c = softbuffer::Context::new(w.clone()).map_err(|e| e.to_string())?;
             self.surface =
                 Some(softbuffer::Surface::new(&c, w.clone()).map_err(|e| e.to_string())?);
+            #[cfg(target_os = "windows")]
+            {
+                use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                let handle = w.window_handle().map_err(|e| e.to_string())?;
+                let RawWindowHandle::Win32(h) = handle.as_raw() else {
+                    return Err("Win32 window handle required".into());
+                };
+                let menu = Menu::new();
+                let running =
+                    CheckMenuItem::with_id("machine.running", "Running", true, true, None);
+                let reset = MenuItem::with_id("machine.reset", "Reset...", true, None);
+                let exit = MenuItem::with_id("machine.exit", "Exit...", true, None);
+                let machine = Submenu::with_items("Machine", true, &[&running, &reset, &exit])
+                    .map_err(|e| e.to_string())?;
+                menu.append(&machine).map_err(|e| e.to_string())?;
+                // SAFETY: h.hwnd belongs to the live Win32 window retained by App.
+                unsafe { menu.init_for_hwnd(h.hwnd.get()) }.map_err(|e| e.to_string())?;
+                self.menu = Some(menu);
+                self.running_item = Some(running);
+            }
             self.window = Some(w);
             Ok(())
         })();
@@ -225,7 +282,7 @@ impl ApplicationHandler for App {
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         self.sync_mouse();
         match event {
-            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::CloseRequested => self.menu_event("machine.exit", el),
             WindowEvent::RedrawRequested => {
                 if let Err(e) = self.draw() {
                     self.fail(e, el);
@@ -319,6 +376,12 @@ impl ApplicationHandler for App {
         }
     }
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        while let Ok(event) = MenuEvent::receiver().try_recv() {
+            self.menu_event(&event.id.0, el);
+        }
+        if let Some(item) = &self.running_item {
+            item.set_checked(self.running_state.load(Ordering::Acquire));
+        }
         self.sync_mouse();
         let now = Instant::now();
         if now >= self.next {
@@ -363,6 +426,9 @@ fn main() -> Result<(), String> {
         .transpose()?;
     let frame = Arc::new(Mutex::new(None));
     let shutdown = Arc::new(AtomicBool::new(false));
+    let (command_tx, command_rx) = mpsc::channel::<MachineCommand>();
+    let running_state = Arc::new(AtomicBool::new(true));
+    let worker_running_state = running_state.clone();
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let worker_frame = frame.clone();
     let worker_shutdown = shutdown.clone();
@@ -421,6 +487,21 @@ fn main() -> Result<(), String> {
         let mut sample = Instant::now();
         let mut busy = Duration::ZERO;
         while !worker_shutdown.load(Ordering::Acquire) {
+            while let Ok(command) = command_rx.try_recv() {
+                match command {
+                    MachineCommand::Run(true) => {
+                        if cpu.state() == kazupc::State::Paused {
+                            cpu.resume();
+                        }
+                    }
+                    MachineCommand::Run(false) => cpu.pause(),
+                    MachineCommand::Reset => {
+                        cpu.reset();
+                        cpu.start();
+                    }
+                }
+            }
+            worker_running_state.store(cpu.state() == kazupc::State::Running, Ordering::Release);
             if cpu.state() == kazupc::State::Running {
                 if cpu.is_waiting() {
                     cpu.wait_for_work(Duration::from_millis(16));
@@ -454,6 +535,10 @@ fn main() -> Result<(), String> {
         }
     };
     let mut app = App {
+        menu: None,
+        running_item: None,
+        running_state,
+        commands: command_tx,
         display,
         frame,
         mouse,
