@@ -38,3 +38,5 @@ Start with raw image files and a functional Rust BlockDevice trait. A future Kaz
 Proposed CLI: kazupc --disk system.img --disk data.img. A future KCCIOI Storage page can list detected media and capacity. Neither is implemented yet.
 
 KVD v1 backend implemented: 4096-byte header (KAZUKVD1 magic, little-endian u64 sector count at offset 8), followed by linear 512-byte sectors. Unwritten EOF reads return zero; file grows on writes. This is not yet a block allocation table or a sparse-file guarantee. Controller and GUI remain pending.
+
+KVD v2 is the current native disk format (magic KAZUKVD2); v1 images are rejected, not silently reinterpreted. The 4096-byte header stores the 64-bit sector count and 64 KiB block size. A grow-only stream of 16-byte block headers plus 64 KiB payloads holds only written blocks; unallocated sectors read as zero. Record headers are indexed on open. Partial or corrupt records are rejected; this format does not yet support snapshots or crash-transactional writes.

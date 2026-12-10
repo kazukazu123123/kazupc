@@ -18,3 +18,44 @@ fn virtual_disk_roundtrip() {
     drop(d);
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn sparse_blocks_and_cross_boundary_io() {
+    let path = std::env::temp_dir().join(format!("kazupc-sparse-{}.kvd", std::process::id()));
+    let mut disk = VirtualDisk::create(&path, 128 * 1024 * 1024).unwrap();
+    let data = vec![0x5au8; 1536];
+    disk.write(127, &data).unwrap();
+    assert_eq!(disk.allocated_blocks(), 2);
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().len(),
+        4096 + 2 * (16 + 65536)
+    );
+    let mut untouched = [9; 512];
+    disk.read(1024, &mut untouched).unwrap();
+    assert_eq!(untouched, [0; 512]);
+    disk.flush().unwrap();
+    drop(disk);
+    let mut disk = VirtualDisk::open(&path).unwrap();
+    assert_eq!(disk.allocated_blocks(), 2);
+    let mut result = vec![0; 1536];
+    disk.read(127, &mut result).unwrap();
+    assert_eq!(result, data);
+    disk.write(127, &[3; 512]).unwrap();
+    assert_eq!(disk.allocated_blocks(), 2);
+    drop(disk);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn invalid_kvd_header_is_rejected() {
+    let path = std::env::temp_dir().join(format!("kazupc-invalid-{}.kvd", std::process::id()));
+    let disk = VirtualDisk::create(&path, 1024 * 1024).unwrap();
+    drop(disk);
+    use std::io::{Seek, Write};
+    let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.seek(std::io::SeekFrom::Start(0)).unwrap();
+    file.write_all(b"KAZUKVD1").unwrap();
+    drop(file);
+    assert!(VirtualDisk::open(&path).is_err());
+    std::fs::remove_file(path).unwrap();
+}
