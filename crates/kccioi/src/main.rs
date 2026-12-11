@@ -57,8 +57,9 @@ type BootOrder = [u32; 8];
 
 const DEFAULT_BOOT_ORDER: BootOrder = [0, 1, 2, 3, 4, 5, 6, 7];
 
-/// Height of one two-column device-list row.
-const DEVICE_ROW_H_PX: u64 = 20;
+/// Height of one device-list row block: name and address on
+/// the first line, description below.
+const DEVICE_ROW_H_PX: u64 = 38;
 
 /// System-page content height with the device list closed,
 /// measured from the content viewport top (288 - 42).
@@ -467,11 +468,10 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
         } else {
             rows_moving = false;
         }
-        // Fixed two columns; rows grow downward in content
-        // coordinates, pushing the Mounted disks row down; the
-        // page scroll reaches it.
-        let device_cols = 2usize;
-        let device_rows = device_count.max(1).div_ceil(device_cols);
+        // One device per row block; rows grow downward in
+        // content coordinates, pushing the Mounted disks row
+        // down; the page scroll reaches it.
+        let device_rows = device_count.max(1);
         // Full height of the open list, before animation. The
         // layout below reserves this much room even while the
         // accordion is still expanding toward it, so the
@@ -791,7 +791,6 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                                 None => list_rect,
                             }));
                             list_rect.fill(ui, 0xffdddddd);
-                            let col_w = (right - left) / device_cols as i32;
                             if device_count == 0 {
                                 ui.text_fit_clipped(
                                     left + 8,
@@ -809,22 +808,25 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                             {
                                 ((scroll[1].saturating_add(content_top as u64)
                                     - device_list_top as u64)
-                                    / 20) as usize
+                                    / DEVICE_ROW_H_PX) as usize
                             } else {
                                 0
                             };
-                            let visible_rows =
-                                ((content_bottom - content_top) / 20 + 2).max(0) as usize;
+                            let visible_rows = ((content_bottom - content_top)
+                                / DEVICE_ROW_H_PX as i32
+                                + 2)
+                            .max(0) as usize;
                             for row in first_row..first_row.saturating_add(visible_rows) {
                                 if row >= device_rows {
                                     break;
                                 }
-                                let entry_y =
-                                    device_list_top as i128 + row as i128 * 20 - scroll[1] as i128;
+                                let entry_y = device_list_top as i128
+                                    + row as i128 * DEVICE_ROW_H_PX as i128
+                                    - scroll[1] as i128;
                                 if entry_y >= list_bottom || entry_y >= i128::from(content_bottom) {
                                     break;
                                 }
-                                if entry_y + 20 <= i128::from(content_top) {
+                                if entry_y + DEVICE_ROW_H_PX as i128 <= i128::from(content_top) {
                                     continue;
                                 }
                                 let entry_y = entry_y as i32;
@@ -834,54 +836,53 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                                 // page-background pixels left in
                                 // VRAM or the scanned-out frame by
                                 // an earlier partial redraw.
-                                Rect::new(left, entry_y, right - left, 20).fill(ui, 0xffdddddd);
-                                for col in 0..device_cols {
-                                    let index = row.saturating_mul(device_cols).saturating_add(col);
-                                    if index >= device_count {
-                                        break;
+                                Rect::new(left, entry_y, right - left, DEVICE_ROW_H_PX as i32)
+                                    .fill(ui, 0xffdddddd);
+                                if row < device_count {
+                                    if let Some(device) = kazupc_hal::device(row) {
+                                        // Prefer the name from the bus
+                                        // record; fall back to the class
+                                        // name for unnamed devices.
+                                        let name = match device.name_str() {
+                                            "" => device_class_name(device.class),
+                                            name => name,
+                                        };
+                                        // Name left, base address
+                                        // right-aligned on the same
+                                        // line, description muted and
+                                        // indented below.
+                                        let mut buffer = [0u8; 18];
+                                        let address = hex_text(device.base, &mut buffer);
+                                        let address_w = Ui::text_width(address, false);
+                                        let address_x = right - 8 - address_w;
+                                        ui.text_fit_clipped(
+                                            left + 8,
+                                            entry_y,
+                                            name,
+                                            0xff242424,
+                                            (address_x - left - 16).max(0),
+                                            view_top as i32,
+                                            view_bottom as i32,
+                                        );
+                                        ui.text_fit_clipped(
+                                            address_x,
+                                            entry_y,
+                                            address,
+                                            0xff666666,
+                                            address_w,
+                                            view_top as i32,
+                                            view_bottom as i32,
+                                        );
+                                        ui.text_fit_clipped(
+                                            left + 16,
+                                            entry_y + 18,
+                                            device.description_str(),
+                                            0xff777777,
+                                            (right - left - 24).max(0),
+                                            view_top as i32,
+                                            view_bottom as i32,
+                                        );
                                     }
-                                    let Some(device) = kazupc_hal::device(index) else {
-                                        continue;
-                                    };
-                                    // Prefer the name from the bus
-                                    // record; fall back to the class
-                                    // name for unnamed devices.
-                                    let name = match device.name_str() {
-                                        "" => device_class_name(device.class),
-                                        name => name,
-                                    };
-                                    let base = device.base;
-                                    // Two columns inside the content
-                                    // width; name and address get
-                                    // disjoint shares of the column
-                                    // so they cannot overlap.
-                                    let x = left + col as i32 * col_w;
-                                    let this_col_w = if col + 1 == device_cols {
-                                        right - x
-                                    } else {
-                                        col_w
-                                    };
-                                    let name_w = ((this_col_w - 16) * 46 / 100).max(0);
-                                    let addr_x = x + 6 + name_w + 6;
-                                    ui.text_fit_clipped(
-                                        x + 6,
-                                        entry_y,
-                                        name,
-                                        0xff242424,
-                                        name_w,
-                                        view_top as i32,
-                                        view_bottom as i32,
-                                    );
-                                    let mut buffer = [0u8; 18];
-                                    ui.text_fit_clipped(
-                                        addr_x,
-                                        entry_y,
-                                        hex_text(base, &mut buffer),
-                                        0xff666666,
-                                        (x + this_col_w - 4 - addr_x).max(0),
-                                        view_top as i32,
-                                        view_bottom as i32,
-                                    );
                                 }
                             }
                         }
