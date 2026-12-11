@@ -16,12 +16,78 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
         kazupc_hal::idle()
     }
 }
-fn save(d: u32, l: bool) {
-    if let Some(a) = kazupc_hal::find(8) {
-        kazupc_hal::write(a, 0x4b430100 | d | ((l as u32) << 3))
+type BootOrder = [u32; 8];
+const DEFAULT_BOOT_ORDER: BootOrder = [0, 1, 2, 3, 4, 5, 6, 7];
+
+#[derive(Clone, Copy)]
+struct Settings {
+    delay: u32,
+    logo: bool,
+    order: BootOrder,
+}
+
+/// NVRAM word 0 keeps its original format (magic, delay, logo).
+/// Word 1 stores the boot order: eight 3-bit slot numbers in
+/// priority order in bits 0-23, with 0x4B in bits 24-31. A missing
+/// magic byte or a non-permutation falls back to slot order, so
+/// NVRAM written before boot order existed still loads.
+fn load_boot_order() -> BootOrder {
+    let Some(a) = kazupc_hal::find(8) else {
+        return DEFAULT_BOOT_ORDER;
+    };
+    let word = kazupc_hal::read(a + 4);
+    if word >> 24 != 0x4b {
+        return DEFAULT_BOOT_ORDER;
+    }
+    let mut order = [0; 8];
+    let mut seen = 0u32;
+    for (i, slot) in order.iter_mut().enumerate() {
+        *slot = (word >> (i * 3)) & 7;
+        seen |= 1 << *slot;
+    }
+    if seen == 0xff {
+        order
+    } else {
+        DEFAULT_BOOT_ORDER
     }
 }
-fn setup(ui: &Ui, mut d: u32, mut l: bool) -> ! {
+
+fn load_settings() -> (Settings, bool) {
+    let cfg = kazupc_hal::find(8).map_or(0, kazupc_hal::read);
+    let valid = cfg & 0xfffffff0 == 0x4b430100 && (2..=5).contains(&(cfg & 7));
+    let settings = Settings {
+        delay: if valid { cfg & 7 } else { 2 },
+        logo: !valid || cfg & 8 != 0,
+        order: load_boot_order(),
+    };
+    (settings, valid || cfg == 0)
+}
+
+fn save(d: u32, l: bool, order: BootOrder) {
+    if let Some(a) = kazupc_hal::find(8) {
+        kazupc_hal::write(a, 0x4b430100 | d | ((l as u32) << 3));
+        let mut word = 0x4b00_0000u32;
+        for (i, slot) in order.iter().enumerate() {
+            word |= (slot & 7) << (i * 3);
+        }
+        kazupc_hal::write(a + 4, word);
+    }
+}
+
+fn slot_label(slot: u32) -> &'static str {
+    match slot {
+        0 => "Internal Disk",
+        1 => "Disk 1",
+        2 => "Disk 2",
+        3 => "Disk 3",
+        4 => "Disk 4",
+        5 => "Disk 5",
+        6 => "Disk 6",
+        _ => "Disk 7",
+    }
+}
+fn setup(ui: &Ui, settings: Settings) -> ! {
+    let (mut d, mut l, mut order) = (settings.delay, settings.logo, settings.order);
     use kccioi_ui::{
         Focus, Input, Rect,
         widgets::{Button, CheckBox, ComboBox, ConfirmDialog, DialogResult, Sidebar},
@@ -40,7 +106,7 @@ fn setup(ui: &Ui, mut d: u32, mut l: bool) -> ! {
     let by = hh - 70;
     let bw = ((right - left - 12) / 2).min(180);
     let mut page = 0usize;
-    // Focus: 0 sidebar, 1/2 settings, 3 save, 4 discard.
+    // Focus: 0 sidebar, 1/2 settings, 3 save, 4 discard, 5 boot order.
     let mut focus = Focus::new(0);
     let sidebar = Sidebar {
         bounds: Rect::new(0, 42, nav, hh - 70),
@@ -58,6 +124,9 @@ fn setup(ui: &Ui, mut d: u32, mut l: bool) -> ! {
         bounds: Rect::new(vx, 148, right - vx, 28),
         checked: l,
     };
+    let boot_list = Rect::new(left, 214, right - left, 8 * 23);
+    let boot_row = |i: usize| Rect::new(boot_list.x, boot_list.y + i as i32 * 23, boot_list.w, 23);
+    let mut boot_sel = 0usize;
     let buttons = [
         Button {
             bounds: Rect::new(left, by, bw, 30),
@@ -85,13 +154,18 @@ fn setup(ui: &Ui, mut d: u32, mut l: bool) -> ! {
         if page == 0 && check.bounds.contains(x, y) {
             return Some(3);
         }
+        if page == 0 {
+            if let Some(i) = (0..8).find(|&i| boot_row(i).contains(x, y)) {
+                return Some(i + 10);
+            }
+        }
         buttons
             .iter()
             .position(|b| b.bounds.contains(x, y))
             .map(|i| i + 4)
     };
     let mut hover = hit(input.x, input.y, page, &combo, &check, 0);
-    let original = (d, l);
+    let original = (d, l, order);
     let mut dialog: Option<ConfirmDialog> = None;
     let mut backdrop_ready = false;
     let mut dirty = true;
@@ -126,6 +200,38 @@ fn setup(ui: &Ui, mut d: u32, mut l: bool) -> ! {
                     } else {
                         check.draw(ui, hover == Some(3), focus.current() == 2);
                     }
+                }
+                ui.text(left, 190, "Boot order", 0xff242424);
+                ui.text_fit(
+                    left + 110,
+                    190,
+                    "Arrows: select  Left/Right: move",
+                    0xff666666,
+                    right - left - 110,
+                );
+                boot_list.fill(ui, 0xffdddddd);
+                for (i, slot) in order.iter().enumerate() {
+                    let r = boot_row(i);
+                    let selected = i == boot_sel;
+                    if selected || hover == Some(i + 10) {
+                        r.fill(
+                            ui,
+                            if selected && focus.current() == 5 {
+                                0xff454545
+                            } else if selected {
+                                0xffbebeb9
+                            } else {
+                                0xffcccccc
+                            },
+                        );
+                    }
+                    let color = if selected && focus.current() == 5 {
+                        0xffffffff
+                    } else {
+                        0xff242424
+                    };
+                    ui.number(r.x + 8, r.y + 2, i as u64 + 1, color);
+                    ui.text_fit(r.x + 36, r.y + 2, slot_label(*slot), color, r.w - 44);
                 }
             } else {
                 for (i, label) in [
@@ -214,7 +320,16 @@ fn setup(ui: &Ui, mut d: u32, mut l: bool) -> ! {
             damage = None;
             continue;
         }
-        let old = (page, focus, d, l, combo.open, combo.highlight);
+        let old = (
+            page,
+            focus,
+            d,
+            l,
+            combo.open,
+            combo.highlight,
+            order,
+            boot_sel,
+        );
         let (x, y) = (input.x, input.y);
         if page == 0 && (combo.open || focus.current() == 1 || e.click) && {
             let (cx, cy) =
@@ -231,10 +346,10 @@ fn setup(ui: &Ui, mut d: u32, mut l: bool) -> ! {
             focus.set(2);
             l = check.checked;
         } else if buttons[0].activated(&e, x, y, focus.current() == 3) {
-            save(d, l);
+            save(d, l, order);
             kazupc_hal::reboot();
         } else if buttons[1].activated(&e, x, y, focus.current() == 4) {
-            if (d, l) == original {
+            if (d, l, order) == original {
                 kazupc_hal::reboot();
             } else {
                 dialog = Some(ConfirmDialog::new(Rect::new(0, 0, w, hh)));
@@ -244,11 +359,16 @@ fn setup(ui: &Ui, mut d: u32, mut l: bool) -> ! {
                 if let Some(i) = sidebar.hit(x, y) {
                     page = i;
                     focus.set(0);
+                } else if page == 0 {
+                    if let Some(i) = (0..8).find(|&i| boot_row(i).contains(x, y)) {
+                        boot_sel = i;
+                        focus.set(5);
+                    }
                 }
             }
             match e.key {
                 41 => {
-                    if (d, l) == original {
+                    if (d, l, order) == original {
                         kazupc_hal::reboot();
                     } else {
                         dialog = Some(ConfirmDialog::new(Rect::new(0, 0, w, hh)));
@@ -256,16 +376,26 @@ fn setup(ui: &Ui, mut d: u32, mut l: bool) -> ! {
                 }
                 43 => focus.advance(
                     if page == 0 {
-                        &[0, 1, 2, 3, 4]
+                        &[0, 1, 2, 5, 3, 4]
                     } else {
                         &[0, 3, 4]
                     },
                     false,
                 ),
+                82 if page == 0 && focus.current() == 5 => boot_sel = (boot_sel + 7) % 8,
+                81 if page == 0 && focus.current() == 5 => boot_sel = (boot_sel + 1) % 8,
+                80 if page == 0 && focus.current() == 5 && boot_sel > 0 => {
+                    order.swap(boot_sel, boot_sel - 1);
+                    boot_sel -= 1;
+                }
+                79 if page == 0 && focus.current() == 5 && boot_sel < 7 => {
+                    order.swap(boot_sel, boot_sel + 1);
+                    boot_sel += 1;
+                }
                 82 | 81 if focus.current() == 0 => page = 1 - page,
                 82 | 81 => focus.advance(
                     if page == 0 {
-                        &[0, 1, 2, 3, 4]
+                        &[0, 1, 2, 5, 3, 4]
                     } else {
                         &[0, 3, 4]
                     },
@@ -285,7 +415,17 @@ fn setup(ui: &Ui, mut d: u32, mut l: bool) -> ! {
         let next_progress = animation.value(now);
         let next_hover = hit(x, y, page, &combo, &check, next_progress);
         dirty = dialog.is_some()
-            || old != (page, focus, d, l, combo.open, combo.highlight)
+            || old
+                != (
+                    page,
+                    focus,
+                    d,
+                    l,
+                    combo.open,
+                    combo.highlight,
+                    order,
+                    boot_sel,
+                )
             || hover != next_hover
             || progress != next_progress;
         damage = None;
@@ -307,6 +447,9 @@ fn setup(ui: &Ui, mut d: u32, mut l: bool) -> ! {
             if old.3 != l {
                 region = region.union(check.bounds);
             }
+            if page == 0 && (old.6 != order || old.7 != boot_sel) {
+                region = region.union(boot_list);
+            }
             if old.1 != focus {
                 for f in [old.1.current(), focus.current()] {
                     let r = match f {
@@ -314,6 +457,7 @@ fn setup(ui: &Ui, mut d: u32, mut l: bool) -> ! {
                         1 => combo.bounds,
                         2 => check.bounds,
                         3 | 4 => buttons[f - 3].bounds,
+                        5 => boot_list,
                         _ => Rect::new(0, 0, 0, 0),
                     };
                     region = region.union(r);
@@ -326,6 +470,7 @@ fn setup(ui: &Ui, mut d: u32, mut l: bool) -> ! {
                         2 => combo.bounds,
                         3 => check.bounds,
                         4 | 5 => buttons[item - 4].bounds,
+                        10..=17 => boot_row(item - 10),
                         _ => Rect::new(0, 0, 0, 0),
                     };
                     region = region.union(r);
@@ -354,24 +499,205 @@ fn splash(ui: &Ui, l: bool) {
             0xffffffff,
         );
     }
-    ui.text(20, ui.display.height - 30, "F2: Setup", 0xffaaaaaa);
+    ui.text(
+        20,
+        ui.display.height - 30,
+        "F2: Setup  F12: Boot Menu",
+        0xffaaaaaa,
+    );
     kazupc_hal::present()
 }
-fn wait(ui: &Ui, d: u32, l: bool, duration: u64) {
+
+enum SplashAction {
+    Normal,
+    Setup,
+    Menu,
+}
+
+fn wait(duration: u64) -> SplashAction {
     let end = kazupc_hal::timer() + duration;
     kazupc_hal::deadline(end);
-    loop {
+    let action = loop {
         kazupc_hal::ack();
-        if kazupc_hal::find(9).is_some() && kazupc_hal::find(4).is_some() && kazupc_hal::key(59) {
-            setup(ui, d, l)
+        if kazupc_hal::find(9).is_some() && kazupc_hal::find(4).is_some() {
+            if kazupc_hal::key(59) {
+                break SplashAction::Setup;
+            }
+            if kazupc_hal::key(69) {
+                break SplashAction::Menu;
+            }
         }
         if kazupc_hal::timer() >= end {
-            break;
+            break SplashAction::Normal;
         }
         kazupc_hal::idle()
-    }
-    kazupc_hal::deadline(u64::MAX)
+    };
+    kazupc_hal::deadline(u64::MAX);
+    action
 }
+
+/// F12 boot menu: pick one slot to boot once, ignoring the saved
+/// boot order. Returns the entry address, or None on Esc.
+fn boot_menu(ui: &Ui) -> Option<usize> {
+    use kccioi_ui::{Input, Rect};
+    kazupc_hal::deadline(u64::MAX);
+    release(69);
+    let mut input = Input::new();
+    let mut cursor = kccioi_ui::Cursor::new();
+    let w = ui.display.width;
+    let hh = ui.display.height;
+    let panel_w = (w - 48).min(560);
+    let panel = Rect::new((w - panel_w) / 2, ((hh - 378) / 2).max(12), panel_w, 378);
+    let row = |i: usize| Rect::new(panel.x + 16, panel.y + 62 + i as i32 * 36, panel.w - 32, 32);
+    let probe_all = || {
+        let mut entries: [Option<disk_boot::BootEntry>; 8] =
+            [None, None, None, None, None, None, None, None];
+        let mut capacities = [0u64; 8];
+        for slot in 0..8u32 {
+            capacities[slot as usize] = kazupc_hal::storage_capacity(slot);
+            entries[slot as usize] =
+                disk_boot::probe(slot).map(|bytes| disk_boot::BootEntry { slot, bytes });
+        }
+        (entries, capacities)
+    };
+    let (mut entries, mut capacities) = probe_all();
+    let mut selected = entries
+        .iter()
+        .position(|entry| entry.is_some())
+        .unwrap_or(0);
+    let mut hover = (0..8).find(|&i| row(i).contains(input.x, input.y));
+    let mut failed = false;
+    let mut dirty = true;
+    loop {
+        if dirty {
+            ui.rect(0, 0, w, hh, 0xff101820);
+            panel.fill(ui, 0xffeeeeea);
+            ui.rect(panel.x, panel.y, panel.w, 42, 0xff333333);
+            ui.text(panel.x + 16, panel.y + 13, "Boot Menu", 0xffffffff);
+            for i in 0..8usize {
+                let r = row(i);
+                let active = i == selected;
+                r.fill(
+                    ui,
+                    if active {
+                        0xff454545
+                    } else if hover == Some(i) {
+                        0xffbebeb9
+                    } else {
+                        0xffdddddd
+                    },
+                );
+                let color = if active { 0xffffffff } else { 0xff242424 };
+                ui.text_fit(r.x + 12, r.y + 8, slot_label(i as u32), color, 220);
+                let status_x = r.x + 240;
+                match &entries[i] {
+                    Some(entry) => {
+                        ui.text(status_x, r.y + 8, "bootable,", color);
+                        let bytes_x = status_x + Ui::text_width("bootable, ", false);
+                        ui.number(bytes_x, r.y + 8, entry.bytes, color);
+                        let digits = match entry.bytes {
+                            0..=9 => "0",
+                            10..=99 => "00",
+                            100..=999 => "000",
+                            1_000..=9_999 => "0000",
+                            10_000..=99_999 => "00000",
+                            100_000..=999_999 => "000000",
+                            1_000_000..=9_999_999 => "0000000",
+                            _ => "00000000",
+                        };
+                        ui.text(
+                            bytes_x + Ui::text_width(digits, false) + 4,
+                            r.y + 8,
+                            "bytes",
+                            color,
+                        );
+                    }
+                    None => {
+                        ui.text(
+                            status_x,
+                            r.y + 8,
+                            if capacities[i] == 0 {
+                                "empty"
+                            } else {
+                                "not bootable"
+                            },
+                            if active { 0xffcccccc } else { 0xff888888 },
+                        );
+                    }
+                }
+            }
+            if failed {
+                ui.text_fit(
+                    panel.x + 16,
+                    panel.y + 352,
+                    "Boot failed. Choose another disk.",
+                    0xff9b2020,
+                    panel.w - 32,
+                );
+            } else {
+                ui.text_fit(
+                    panel.x + 16,
+                    panel.y + 352,
+                    "Up/Down: Select  Enter: Boot  Esc: Exit",
+                    0xff666666,
+                    panel.w - 32,
+                );
+            }
+            kazupc_hal::present();
+            dirty = false;
+        }
+        cursor.show(
+            ui,
+            input.x,
+            input.y,
+            hover.is_some_and(|i| entries[i].is_some()),
+        );
+        let e = input.wait_frame();
+        let next_hover = (0..8).find(|&i| row(i).contains(input.x, input.y));
+        if next_hover != hover {
+            hover = next_hover;
+            dirty = true;
+        }
+        let mut attempt = false;
+        match e.key {
+            41 => {
+                cursor.hide(ui);
+                return None;
+            }
+            82 => {
+                selected = (selected + 7) % 8;
+                dirty = true;
+            }
+            81 => {
+                selected = (selected + 1) % 8;
+                dirty = true;
+            }
+            40 => attempt = true,
+            _ => {}
+        }
+        if e.click {
+            if let Some(i) = hover {
+                selected = i;
+                dirty = true;
+                attempt = true;
+            }
+        }
+        if attempt {
+            if let Some(entry) = &entries[selected] {
+                let slot = entry.slot;
+                if let Some(address) = disk_boot::boot_slot(slot) {
+                    return Some(address);
+                }
+                // The disk changed or failed to load; refresh the
+                // list and let the user pick again.
+                (entries, capacities) = probe_all();
+                failed = true;
+                dirty = true;
+            }
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn boot() -> usize {
     if kazupc_hal::find(6).is_none() || kazupc_hal::find(3).is_none() {
@@ -382,30 +708,31 @@ extern "C" fn boot() -> usize {
     kazupc_hal::write(kazupc_hal::gpu() + 24, 2);
     kazupc_hal::write(kazupc_hal::gpu() + 24, 3);
     let ui = Ui::new();
-    let cfg = kazupc_hal::find(8).map_or(0, kazupc_hal::read);
-    let (mut d, mut l) = (2, true);
-    if cfg & 0xfffffff0 == 0x4b430100 && (2..=5).contains(&(cfg & 7)) {
-        d = cfg & 7;
-        l = cfg & 8 != 0
-    } else if cfg != 0 {
+    let (settings, valid) = load_settings();
+    if !valid {
         ui.alert(
             "NVRAM ERROR",
             "NVRAM DATA IS CORRUPTED.",
             "DEFAULT SETTINGS WILL BE USED.",
         );
-        save(d, l)
+        save(settings.delay, settings.logo, settings.order)
     }
-    splash(&ui, l);
-    wait(&ui, d, l, d as u64 * 1000000);
+    splash(&ui, settings.logo);
+    let entry = match wait(settings.delay as u64 * 1000000) {
+        SplashAction::Setup => setup(&ui, settings),
+        SplashAction::Menu => match boot_menu(&ui) {
+            Some(entry) => Some(entry),
+            None => disk_boot::boot_in_order(&settings.order),
+        },
+        SplashAction::Normal => disk_boot::boot_in_order(&settings.order),
+    };
     kazupc_hal::ack();
     kazupc_hal::interrupts(false);
-    // Boot order: internal disk (slot 0), then removable media
-    // (slots 1-7). find_boot_entry scans slots in order.
-    if let Some(entry) = disk_boot::find_boot_entry() {
+    if let Some(entry) = entry {
         clear_screen(&ui);
         return entry;
     }
-    no_boot(&ui);
+    no_boot(&ui, settings)
 }
 
 /// Hand the guest a black screen: firmware splash and setup pixels
@@ -426,31 +753,38 @@ fn clear_screen(ui: &Ui) {
     kazupc_hal::ack_mask(8);
     kazupc_hal::interrupts(false);
 }
-fn no_boot(ui: &Ui) -> ! {
-    ui.rect(0, 0, ui.display.width, ui.display.height, 0xff101820);
-    ui.text(24, 24, "No bootable device", 0xffffffff);
-    ui.text(
-        24,
-        52,
-        "Attach a boot image and restart KazuPC.",
-        0xffcccccc,
-    );
-    ui.text(24, 80, "F2: Setup", 0xffaaaaaa);
-    ui.text(24, 108, "Mounted disks:", 0xffaaaaaa);
-    ui.number(210, 108, kazupc_hal::storage_count() as u64, 0xffffffff);
-    kazupc_hal::present();
-    kazupc_hal::interrupts(true);
+fn no_boot(ui: &Ui, settings: Settings) -> usize {
     loop {
-        kazupc_hal::ack();
-        if kazupc_hal::find(9).is_some() && kazupc_hal::find(4).is_some() && kazupc_hal::key(59) {
-            let cfg = kazupc_hal::find(8).map_or(0, kazupc_hal::read);
-            let valid = cfg & 0xfffffff0 == 0x4b430100 && (2..=5).contains(&(cfg & 7));
-            setup(
-                ui,
-                if valid { cfg & 7 } else { 2 },
-                if valid { cfg & 8 != 0 } else { true },
-            )
+        ui.rect(0, 0, ui.display.width, ui.display.height, 0xff101820);
+        ui.text(24, 24, "No bootable device", 0xffffffff);
+        ui.text(
+            24,
+            52,
+            "Attach a boot image and restart KazuPC.",
+            0xffcccccc,
+        );
+        ui.text(24, 80, "F2: Setup  F12: Boot Menu", 0xffaaaaaa);
+        ui.text(24, 108, "Mounted disks:", 0xffaaaaaa);
+        ui.number(210, 108, kazupc_hal::storage_count() as u64, 0xffffffff);
+        kazupc_hal::present();
+        kazupc_hal::interrupts(true);
+        loop {
+            kazupc_hal::ack();
+            if kazupc_hal::find(9).is_some() && kazupc_hal::find(4).is_some() {
+                if kazupc_hal::key(59) {
+                    setup(ui, settings)
+                }
+                if kazupc_hal::key(69) {
+                    match boot_menu(ui) {
+                        Some(entry) => {
+                            clear_screen(ui);
+                            return entry;
+                        }
+                        None => break,
+                    }
+                }
+            }
+            kazupc_hal::idle()
         }
-        kazupc_hal::idle()
     }
 }

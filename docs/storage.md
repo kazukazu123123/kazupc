@@ -41,7 +41,7 @@ The Windows **Disk** menu offers **Create Disk...** (size in MiB) and **Manage D
 
 ## KCCIOI disk boot
 
-After its boot splash (with F2 to enter setup), KCCIOI scans mounted KPSC disk slots 0-7 in order (internal disk first, then removable media). It reads sector 0 and checks for an 8-byte `KZBOOT01` record. If found and valid, it uses KPSC DMA to load the payload and jumps to the entry address. If no valid bootable image is found, it shows the No bootable device screen and the count of mounted disks. The Setup System page also reports mounted disks.
+After its boot splash (F2 enters setup, F12 opens the boot menu), KCCIOI tries mounted KPSC disk slots in the saved boot order (default slot 0, the internal disk, then removable media in slots 1-7). The boot order is edited on the Setup Main page and persisted in NVRAM. The F12 boot menu lists Internal Disk and Disk 1-7 with their bootable payload size or empty/not bootable state and boots the chosen slot once; Esc falls back to the saved order. It reads sector 0 and checks for an 8-byte `KZBOOT01` record. If found and valid, it uses KPSC DMA to load the payload and jumps to the entry address. If no valid bootable image is found, it shows the No bootable device screen and the count of mounted disks. The Setup System page also reports mounted disks.
 
 Sector 0 boot record (all integer fields are little-endian u64):
 

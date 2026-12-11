@@ -3,7 +3,49 @@
 /// Magic KZBOOT01, then little-endian u64 image size, load address,
 /// entry address and first payload LBA. All remaining bytes are reserved.
 /// Only validated RAM ranges below 64 MiB are loaded; firmware stack is at 128 MiB.
-pub fn find_boot_entry() -> Option<usize> {
+pub struct BootEntry {
+    pub slot: u32,
+    pub bytes: u64,
+}
+
+struct Header {
+    bytes: u64,
+    load: u64,
+    entry: u64,
+    start: u64,
+    sectors: u64,
+}
+
+/// Read and validate the boot record on one slot without loading it.
+/// Returns the payload size in bytes when the record is bootable.
+pub fn probe(slot: u32) -> Option<u64> {
+    read_header(slot).map(|header| header.bytes)
+}
+
+/// Validate one slot, DMA-load its payload and return the entry address.
+pub fn boot_slot(slot: u32) -> Option<usize> {
+    let header = read_header(slot)?;
+    let mut count = header.sectors;
+    let mut lba = header.start;
+    let mut destination = header.load;
+    while count > 0 {
+        let chunk = count.min(128) as u32;
+        if !kazupc_hal::storage_read(slot, lba, chunk, destination as usize) {
+            return None;
+        }
+        lba += u64::from(chunk);
+        destination += u64::from(chunk) * 512;
+        count -= u64::from(chunk);
+    }
+    Some(header.entry as usize)
+}
+
+/// Try each slot in the given priority order until one boots.
+pub fn boot_in_order(order: &[u32; 8]) -> Option<usize> {
+    order.iter().find_map(|&slot| boot_slot(slot))
+}
+
+fn read_header(slot: u32) -> Option<Header> {
     if kazupc_hal::storage_count() == 0 {
         return None;
     }
@@ -12,63 +54,42 @@ pub fn find_boot_entry() -> Option<usize> {
     // permitted destination range. Read via volatile loads after completion.
     let mut header = [0u32; 128];
     let dma = header.as_mut_ptr() as usize;
-    for slot in 0..kazupc_hal::STORAGE_MAX_DISKS {
-        let capacity = kazupc_hal::storage_capacity(slot);
-        if capacity < 2 || !kazupc_hal::storage_read(slot, 0, 1, dma) {
-            continue;
-        }
-        let word = |i: usize| unsafe { core::ptr::read_volatile(header.as_ptr().add(i)) };
-        if word(0) != u32::from_le_bytes(*b"KZBO") || word(1) != u32::from_le_bytes(*b"OT01") {
-            continue;
-        }
-        let field = |i: usize| u64::from(word(i)) | (u64::from(word(i + 1)) << 32);
-        let bytes = field(2);
-        let load = field(4);
-        let entry = field(6);
-        let start = field(8);
-        let Some(padded) = bytes.checked_add(511).map(|n| n / 512 * 512) else {
-            continue;
-        };
-        let sectors = padded / 512;
-        let Some(end) = load.checked_add(padded) else {
-            continue;
-        };
-        let Some(last) = start.checked_add(sectors) else {
-            continue;
-        };
-        let Some(entry_limit) = load.checked_add(bytes) else {
-            continue;
-        };
-        if bytes == 0
-            || bytes > 32 * 1024 * 1024
-            || load % 4 != 0
-            || entry % 2 != 0
-            || entry < load
-            || entry >= entry_limit
-            || end > ram_size
-            || end > 64 * 1024 * 1024
-            || start == 0
-            || last > capacity
-        {
-            continue;
-        }
-        let mut count = sectors;
-        let mut lba = start;
-        let mut destination = load;
-        let mut success = true;
-        while count > 0 {
-            let chunk = count.min(128) as u32;
-            if !kazupc_hal::storage_read(slot, lba, chunk, destination as usize) {
-                success = false;
-                break;
-            }
-            lba += u64::from(chunk);
-            destination += u64::from(chunk) * 512;
-            count -= u64::from(chunk);
-        }
-        if success {
-            return Some(entry as usize);
-        }
+    let capacity = kazupc_hal::storage_capacity(slot);
+    if capacity < 2 || !kazupc_hal::storage_read(slot, 0, 1, dma) {
+        return None;
     }
-    None
+    let word = |i: usize| unsafe { core::ptr::read_volatile(header.as_ptr().add(i)) };
+    if word(0) != u32::from_le_bytes(*b"KZBO") || word(1) != u32::from_le_bytes(*b"OT01") {
+        return None;
+    }
+    let field = |i: usize| u64::from(word(i)) | (u64::from(word(i + 1)) << 32);
+    let bytes = field(2);
+    let load = field(4);
+    let entry = field(6);
+    let start = field(8);
+    let padded = bytes.checked_add(511).map(|n| n / 512 * 512)?;
+    let sectors = padded / 512;
+    let end = load.checked_add(padded)?;
+    let last = start.checked_add(sectors)?;
+    let entry_limit = load.checked_add(bytes)?;
+    if bytes == 0
+        || bytes > 32 * 1024 * 1024
+        || load % 4 != 0
+        || entry % 2 != 0
+        || entry < load
+        || entry >= entry_limit
+        || end > ram_size
+        || end > 64 * 1024 * 1024
+        || start == 0
+        || last > capacity
+    {
+        return None;
+    }
+    Some(Header {
+        bytes,
+        load,
+        entry,
+        start,
+        sectors,
+    })
 }
