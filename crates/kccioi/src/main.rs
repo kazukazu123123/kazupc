@@ -227,8 +227,19 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
     let content_viewport = Rect::new(nav, content_top, w - nav, content_bottom - content_top);
     let mut scroll = [0u64; 2];
     let mut prev_max_scroll = [0u64; 2];
+    // Keep the track inside the content viewport with a small
+    // inset, so the thumb at either end does not visually merge
+    // into the fixed header above or the button row below. The
+    // widget maps total/visible/offset onto this shorter track.
+    let scrollbar_inset = 6.min(((content_bottom - content_top) / 2).max(0));
+    let scrollbar_bounds = Rect::new(
+        w - 16,
+        content_top + scrollbar_inset,
+        12,
+        (content_bottom - content_top - scrollbar_inset * 2).max(1),
+    );
     let mut scrollbar = ScrollBar {
-        bounds: Rect::new(w - 16, content_top, 12, content_bottom - content_top),
+        bounds: scrollbar_bounds,
         total: 0,
         visible: (content_bottom - content_top).max(1) as usize,
         offset: 0,
@@ -326,7 +337,6 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
         bounds: Rect::new(8, hh - 28 - 38, nav - 16, 30),
         label: "Boot Menu",
     };
-    let scrollbar_bounds = scrollbar.bounds;
     // Pointer hit testing: sidebar, Boot Menu and the button
     // row are fixed in screen coordinates; content controls are
     // in content coordinates, so the pointer is translated by
