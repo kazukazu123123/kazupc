@@ -139,6 +139,9 @@ struct App {
     // config reloads both land here).
     speed_shared: Arc<AtomicU64>,
     synced_speed: u64,
+    // A --speed/--max override wins over the file on every reset
+    // reload, so menu speed changes are not written to the file.
+    speed_from_cli: bool,
     frames: SharedFrames,
     frame_epoch: Arc<AtomicU64>,
     mouse: Arc<Mouse>,
@@ -392,6 +395,24 @@ impl App {
                                 (n * 1_000_000.0).round().max(1.0) as u64
                             };
                             let _ = self.commands.send(MachineCommand::Speed(self.speed));
+                            // Write through to the config file (like
+                            // Disk menu insert/eject) so the reset
+                            // reload keeps the menu-set speed. A
+                            // --speed/--max override wins on reload
+                            // and is never written; the menu change
+                            // then lasts only until the next reset.
+                            if !self.speed_from_cli {
+                                if let Err(e) = host_config::write_speed(self.speed) {
+                                    tinyfiledialogs::message_box_ok(
+                                        "CPU speed",
+                                        &format!(
+                                            "Speed applied, but could not be saved to {}: {e}",
+                                            host_config::CONFIG_FILE
+                                        ),
+                                        MessageBoxIcon::Error,
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -1421,6 +1442,7 @@ fn main() -> Result<(), String> {
             return Err("Usage: kazupc [--disk image.kvd]... [--cores N] [--displays N] [--max | --speed N]".into());
         }
     }
+    let speed_from_cli = cli.speed.is_some();
     let config = effective_config(file_config, &cli);
     let speed = config.speed;
     let disks = Arc::new(Mutex::new(DiskManager::new()));
@@ -1620,6 +1642,7 @@ fn main() -> Result<(), String> {
         displays_shared,
         speed_shared,
         synced_speed: speed,
+        speed_from_cli,
         frames,
         frame_epoch,
         mouse,

@@ -107,12 +107,32 @@ pub fn write_disk(slot: usize, path: &str) -> Result<(), String> {
     if slot >= 8 {
         return Err(format!("disk slot must be 0..7, got {slot}"));
     }
+    write_value(
+        "disks",
+        &format!("disk{slot}"),
+        &format!("\"{}\"", escape_string(path)),
+    )
+}
+
+/// Write the `[machine] speed` value back to the config file,
+/// editing only that line so other values and comments are
+/// preserved. Used by the CPU Speed menu so a menu change survives
+/// the config reload on reset; a `--speed`/`--max` command line
+/// override is never written.
+pub fn write_speed(speed: u64) -> Result<(), String> {
+    if speed > i64::MAX as u64 {
+        return Err(format!("speed must be <= {}, got {speed}", i64::MAX));
+    }
+    write_value("machine", "speed", &speed.to_string())
+}
+
+fn write_value(section: &str, key: &str, value: &str) -> Result<(), String> {
     let text = match std::fs::read_to_string(CONFIG_FILE) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => DEFAULT_FILE.to_string(),
         Err(e) => return Err(format!("{CONFIG_FILE}: {e}")),
     };
-    let updated = set_disk_line(&text, slot, path);
+    let updated = set_value_line(&text, section, key, value);
     // Validate before writing so a hand-edited broken file is not
     // silently replaced; the edit itself must also round-trip.
     parse(&updated)?;
@@ -123,53 +143,57 @@ fn escape_string(path: &str) -> String {
     path.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// Targeted text edit of the `disk{slot}` line inside `[disks]`.
-fn set_disk_line(text: &str, slot: usize, path: &str) -> String {
-    let key = format!("disk{slot}");
-    let value = format!("\"{}\"", escape_string(path));
+/// Targeted text edit of the `key` line inside `[section]`. When the
+/// key appears more than once the last occurrence is edited, since
+/// that is the one the parser honors.
+fn set_value_line(text: &str, section_name: &str, key: &str, value: &str) -> String {
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     let mut section = String::new();
-    let mut disks_header: Option<usize> = None;
-    let mut disks_end = lines.len();
+    let mut header: Option<usize> = None;
+    let mut section_end = lines.len();
+    let mut target: Option<usize> = None;
     for (i, raw) in lines.iter().enumerate() {
         let line = strip_comment(raw).trim();
         if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            if section == "disks" {
-                disks_end = i;
-                break;
+            if section == section_name && header.is_some() {
+                section_end = i;
             }
             section = name.trim().to_string();
-            if section == "disks" {
-                disks_header = Some(i);
+            if section == section_name {
+                header = Some(i);
+                section_end = lines.len();
             }
             continue;
         }
-        if section == "disks" {
+        if section == section_name {
             if let Some((k, _)) = line.split_once('=') {
                 if k.trim() == key {
-                    // Replace only the value, keeping any trailing
-                    // comment on the line.
-                    let stripped = strip_comment(raw).len();
-                    let comment = if stripped < raw.len() {
-                        format!(" {}", raw[stripped..].trim())
-                    } else {
-                        String::new()
-                    };
-                    lines[i] = format!("{key} = {value}{comment}");
-                    return finish(lines);
+                    target = Some(i);
                 }
             }
         }
     }
-    match disks_header {
+    if let Some(i) = target {
+        // Replace only the value, keeping any trailing comment.
+        let raw = &lines[i];
+        let stripped = strip_comment(raw).len();
+        let comment = if stripped < raw.len() {
+            format!(" {}", raw[stripped..].trim())
+        } else {
+            String::new()
+        };
+        lines[i] = format!("{key} = {value}{comment}");
+        return finish(lines);
+    }
+    match header {
         Some(_) => {
-            lines.insert(disks_end, format!("{key} = {value}"));
+            lines.insert(section_end, format!("{key} = {value}"));
         }
         None => {
             if lines.last().is_some_and(|l| !l.trim().is_empty()) {
                 lines.push(String::new());
             }
-            lines.push("[disks]".into());
+            lines.push(format!("[{section_name}]"));
             lines.push(format!("{key} = {value}"));
         }
     }
@@ -331,24 +355,54 @@ mod tests {
     #[test]
     fn write_disk_edits_only_the_target_line() {
         let text = "# keep me\n[machine]\ncores = 2 # two\n\n[disks]\ndisk0 = \"old.kvd\" # boot\ndisk1 = \"\"\n";
-        let out = set_disk_line(text, 0, "C:\\disks\\new.kvd");
+        let out = set_value_line(text, "disks", "disk0", "\"C:\\\\disks\\\\new.kvd\"");
         assert!(out.contains("# keep me"));
         assert!(out.contains("cores = 2 # two"));
         assert!(out.contains("disk0 = \"C:\\\\disks\\\\new.kvd\" # boot"));
         assert_eq!(parse(&out).unwrap().disks[0], "C:\\disks\\new.kvd");
 
         // Eject writes an empty string.
-        let out = set_disk_line(&out, 0, "");
+        let out = set_value_line(&out, "disks", "disk0", "\"\"");
         assert_eq!(parse(&out).unwrap().disks[0], "");
 
         // Missing key is added inside the existing section.
-        let out = set_disk_line(text, 5, "data.kvd");
+        let out = set_value_line(text, "disks", "disk5", "\"data.kvd\"");
         assert_eq!(parse(&out).unwrap().disks[5], "data.kvd");
         assert!(out.contains("disk1 = \"\""));
 
         // Missing section is appended.
-        let out = set_disk_line("[machine]\ncores = 2\n", 3, "x.kvd");
+        let out = set_value_line("[machine]\ncores = 2\n", "disks", "disk3", "\"x.kvd\"");
         assert_eq!(parse(&out).unwrap().disks[3], "x.kvd");
         assert_eq!(parse(&out).unwrap().cores, 2);
+    }
+
+    #[test]
+    fn write_speed_edits_only_the_target_line() {
+        let text = "# keep me\n[machine]\ncores = 2 # two\nspeed = 0 # unlimited\n\n[disks]\ndisk0 = \"old.kvd\"\n";
+        let out = set_value_line(text, "machine", "speed", "10000000");
+        assert!(out.contains("# keep me"));
+        assert!(out.contains("cores = 2 # two"));
+        assert!(out.contains("speed = 10000000 # unlimited"));
+        assert!(out.contains("disk0 = \"old.kvd\""));
+        assert_eq!(parse(&out).unwrap().speed, 10_000_000);
+
+        // Missing key is added inside the existing section.
+        let out = set_value_line(
+            "[machine]\ncores = 2\n\n[display]\ncount = 1\n",
+            "machine",
+            "speed",
+            "5000000",
+        );
+        assert_eq!(parse(&out).unwrap().speed, 5_000_000);
+        assert_eq!(parse(&out).unwrap().display_count, 1);
+
+        // Missing section is appended.
+        let out = set_value_line("[display]\ncount = 1\n", "machine", "speed", "0");
+        assert_eq!(parse(&out).unwrap().speed, 0);
+
+        // A duplicated key edits the last occurrence, the one the
+        // parser honors.
+        let out = set_value_line("[machine]\nspeed = 1\nspeed = 2\n", "machine", "speed", "3");
+        assert_eq!(parse(&out).unwrap().speed, 3);
     }
 }
