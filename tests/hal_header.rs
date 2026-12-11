@@ -39,4 +39,6 @@ fn header_and_device_map_carry_key_constants() {
     }
     assert!(header.contains("kazupc_storage_read"));
     assert!(header.contains("kazupc_present_rect"));
+    let sdk_header = std::fs::read_to_string(root.join("sdk/kazupc_hal.h")).unwrap();
+    assert_eq!(sdk_header, header, "sdk header drifted from include header");
 }

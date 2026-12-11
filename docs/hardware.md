@@ -37,11 +37,11 @@ Mouse MMIO size is 36 bytes. Offset 0x14 is RW mode (0 absolute, 1 relative; oth
 
 ## Guest HAL (Rust and C)
 
-`devices.toml` at the repository root is the single source of truth for device classes, BAR sizes, register offsets, command values and IRQ bits. `cargo xtask gen-hal` generates the Rust constants (`crates/kazupc-hal/src/device_map.rs`, re-exported through the `kazupc_hal` crate used by firmware) and the C header (`include/kazupc_hal.h`, inline functions for zig cc / clang riscv64 freestanding guests) from it. Never edit the generated files by hand; edit `devices.toml` and regenerate:
+`devices.toml` at the repository root is the single source of truth for device classes, BAR sizes, register offsets, command values and IRQ bits. `cargo xtask gen-hal` generates the Rust constants (`crates/kazupc-hal/src/device_map.rs`, re-exported through the `kazupc_hal` crate used by firmware) and the C header (`include/kazupc_hal.h` and the SDK copy `sdk/kazupc_hal.h`, inline functions for zig cc / clang riscv64 freestanding guests; see `sdk/README.md`) from it. Never edit the generated files by hand; edit `devices.toml` and regenerate:
 
 ```sh
-cargo xtask gen-hal           # regenerate both files
-cargo xtask gen-hal --check   # fail if either file is stale
+cargo xtask gen-hal           # regenerate all generated files
+cargo xtask gen-hal --check   # fail if any file is stale
 ```
 
 The `hal_header` test runs the check, so drift between the device map, the Rust HAL and the C header fails the test suite. The kazupc-guests project keeps a copy of `kazupc_hal.h`; refresh it after regenerating.

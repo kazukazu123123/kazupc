@@ -620,6 +620,7 @@ fn gen_hal(check: bool) -> Result<(), String> {
             gen_rust(&spec)?,
         ),
         (root.join("include/kazupc_hal.h"), gen_c(&spec)?),
+        (root.join("sdk/kazupc_hal.h"), gen_c(&spec)?),
     ];
     if check {
         let stale: Vec<String> = outputs
@@ -669,8 +670,9 @@ Options:
 const GEN_HAL_HELP: &str = "\
 Usage: cargo xtask gen-hal [--check]
 
-Regenerate crates/kazupc-hal/src/device_map.rs and
-include/kazupc_hal.h from devices.toml, the single source of
+Regenerate crates/kazupc-hal/src/device_map.rs,
+include/kazupc_hal.h and sdk/kazupc_hal.h from devices.toml,
+the single source of
 truth for the device map.
 
 Options:
