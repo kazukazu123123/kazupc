@@ -8,6 +8,7 @@ accepted = [
     "Zlib",
     "zlib-acknowledgement",
     "Apache-2.0 WITH LLVM-exception",
+    "MPL-2.0",
 ]
 
 private = { ignore = true }
