@@ -37,6 +37,16 @@ fn header_and_device_map_carry_key_constants() {
         assert!(header.contains(c_name), "header missing {c_name}");
         assert!(map.contains(rust_name), "device_map missing {rust_name}");
     }
+    for (c_name, rust_name) in [
+        ("KAZUPC_MOUSE_UUID", "MOUSE_UUID"),
+        ("KAZUPC_MOUSE_NAME", "MOUSE_NAME"),
+        ("KAZUPC_RTC_DESCRIPTION", "RTC_DESCRIPTION"),
+    ] {
+        assert!(header.contains(c_name), "header missing {c_name}");
+        assert!(map.contains(rust_name), "device_map missing {rust_name}");
+    }
+    assert!(header.contains("kazupc_find_uuid"));
+    assert!(header.contains("kazupc_device_name"));
     assert!(header.contains("kazupc_storage_read"));
     assert!(header.contains("kazupc_present_rect"));
     let sdk_header = std::fs::read_to_string(root.join("sdk/kazupc_hal.h")).unwrap();

@@ -28,7 +28,7 @@ _start:
  lw t3, 4(t2)
  li t4, 7
  beq t3, t4, 2f
- addi t2, t2, 32
+ addi t2, t2, 144
  addi t1, t1, -1
  j 1b
 2:

@@ -3,8 +3,8 @@
 //! `cargo xtask gen-hal [--check]` regenerates the Rust device
 //! map and the C HAL header from `devices.toml` at the
 //! repository root, the single source of truth for device
-//! classes, BAR sizes, register offsets, command values
-//! and IRQ bits.
+//! classes, BAR sizes, names, descriptions, UUIDs, register
+//! offsets, command values and IRQ bits.
 
 use std::env;
 use std::fs;
@@ -209,8 +209,21 @@ fn collect(spec: &Spec) -> Result<Vec<(String, u64, Kind)>, String> {
     out.push(("BUS_RECORD_SIZE".into(), bus.int("record_size")?, Kind::U32));
     out.push(("BUS_HEADER_SIZE".into(), bus.int("header_size")?, Kind::U32));
     out.push(("BUS_MAX_DEVICES".into(), bus.int("max_devices")?, Kind::U32));
+    out.push(("BUS_UUID_OFFSET".into(), bus.int("uuid_offset")?, Kind::U32));
+    out.push(("BUS_NAME_OFFSET".into(), bus.int("name_offset")?, Kind::U32));
+    out.push(("BUS_NAME_SIZE".into(), bus.int("name_size")?, Kind::U32));
+    out.push((
+        "BUS_DESCRIPTION_OFFSET".into(),
+        bus.int("description_offset")?,
+        Kind::U32,
+    ));
+    out.push((
+        "BUS_DESCRIPTION_SIZE".into(),
+        bus.int("description_size")?,
+        Kind::U32,
+    ));
     for dev in &spec.devices {
-        let name = dev.string("name")?;
+        let name = dev.string("id")?;
         out.push((const_name(&["class", name]), dev.int("class")?, Kind::U32));
         if dev.opt_int("base").is_some() {
             return Err(format!(
@@ -241,11 +254,105 @@ fn collect(spec: &Spec) -> Result<Vec<(String, u64, Kind)>, String> {
     Ok(out)
 }
 
+struct DeviceMeta {
+    id: String,
+    name: String,
+    description: String,
+    uuid: [u8; 16],
+}
+
+fn parse_uuid(text: &str) -> Result<[u8; 16], String> {
+    let groups: Vec<&str> = text.split('-').collect();
+    if groups.iter().map(|g| g.len()).collect::<Vec<_>>() != [8, 4, 4, 4, 12] {
+        return Err(format!("invalid UUID {text:?}"));
+    }
+    let hex: String = groups.concat();
+    let mut uuid = [0u8; 16];
+    for (i, byte) in uuid.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
+            .map_err(|_| format!("invalid UUID {text:?}"))?;
+    }
+    if uuid == [0; 16] {
+        return Err("UUID must not be all zero".into());
+    }
+    Ok(uuid)
+}
+
+fn device_meta(spec: &Spec) -> Result<Vec<DeviceMeta>, String> {
+    let bus = &spec.bus;
+    let (record, header, max, size) = (
+        bus.int("record_size")?,
+        bus.int("header_size")?,
+        bus.int("max_devices")?,
+        bus.int("size")?,
+    );
+    let (uuid_at, name_at, name_size, desc_at, desc_size) = (
+        bus.int("uuid_offset")?,
+        bus.int("name_offset")?,
+        bus.int("name_size")?,
+        bus.int("description_offset")?,
+        bus.int("description_size")?,
+    );
+    if uuid_at != 32
+        || name_at != uuid_at + 16
+        || desc_at != name_at + name_size
+        || record != desc_at + desc_size
+        || header + max * record > size
+    {
+        return Err("bus record layout in devices.toml is inconsistent".into());
+    }
+    let mut out = Vec::new();
+    for dev in &spec.devices {
+        let meta = DeviceMeta {
+            id: dev.string("id")?.to_owned(),
+            name: dev.string("name")?.to_owned(),
+            description: dev.string("description")?.to_owned(),
+            uuid: parse_uuid(dev.string("uuid")?)?,
+        };
+        for (field, value, limit) in [
+            ("name", &meta.name, name_size),
+            ("description", &meta.description, desc_size),
+        ] {
+            if value.len() as u64 >= limit
+                || !value
+                    .bytes()
+                    .all(|b| (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\')
+            {
+                return Err(format!(
+                    "device {} {field} must be printable ASCII under {limit} bytes",
+                    meta.id
+                ));
+            }
+        }
+        if out.iter().any(|m: &DeviceMeta| m.uuid == meta.uuid) {
+            return Err(format!("duplicate device UUID for {}", meta.id));
+        }
+        out.push(meta);
+    }
+    Ok(out)
+}
+
 fn gen_rust(spec: &Spec) -> Result<String, String> {
     let mut lines = vec![format!("// {GENERATED}"), String::new()];
     for (name, value, kind) in collect(spec)? {
         let ty = if kind == Kind::Addr { "usize" } else { "u32" };
         lines.push(format!("pub const {name}: {ty} = {value:#x};"));
+        lines.push(String::new());
+    }
+    for meta in device_meta(spec)? {
+        let prefix = meta.id.to_uppercase();
+        let bytes: Vec<String> = meta.uuid.iter().map(|b| format!("{b:#04x}")).collect();
+        lines.push(format!(
+            "pub const {prefix}_UUID: [u8; 16] = [\n    {},\n];",
+            bytes.join(", ")
+        ));
+        lines.push(String::new());
+        lines.push(format!("pub const {prefix}_NAME: &str = {:?};", meta.name));
+        lines.push(String::new());
+        lines.push(format!(
+            "pub const {prefix}_DESCRIPTION: &str = {:?};",
+            meta.description
+        ));
         lines.push(String::new());
     }
     Ok(lines.join("\n"))
@@ -264,6 +371,9 @@ typedef struct {
     uint32_t irq;
     uint64_t base;
     uint64_t size;
+    uint8_t uuid[16];
+    char name[KAZUPC_BUS_NAME_SIZE];
+    char description[KAZUPC_BUS_DESCRIPTION_SIZE];
 } kazupc_device;
 
 static inline uint32_t kazupc_read32(uint64_t addr) {
@@ -303,7 +413,55 @@ static inline int kazupc_device_get(uint32_t index, kazupc_device *out) {
                 ((uint64_t)kazupc_read32(a + 20) << 32);
     out->size = kazupc_read32(a + 24) |
                 ((uint64_t)kazupc_read32(a + 28) << 32);
+    for (uint32_t i = 0; i < 16; i += 4) {
+        uint32_t word = kazupc_read32(a + KAZUPC_BUS_UUID_OFFSET + i);
+        for (uint32_t j = 0; j < 4; j++)
+            out->uuid[i + j] = (uint8_t)(word >> (8 * j));
+    }
+    for (uint32_t i = 0; i < KAZUPC_BUS_NAME_SIZE; i += 4) {
+        uint32_t word = kazupc_read32(a + KAZUPC_BUS_NAME_OFFSET + i);
+        for (uint32_t j = 0; j < 4; j++)
+            out->name[i + j] = (char)(word >> (8 * j));
+    }
+    out->name[KAZUPC_BUS_NAME_SIZE - 1] = '\0';
+    for (uint32_t i = 0; i < KAZUPC_BUS_DESCRIPTION_SIZE; i += 4) {
+        uint32_t word =
+            kazupc_read32(a + KAZUPC_BUS_DESCRIPTION_OFFSET + i);
+        for (uint32_t j = 0; j < 4; j++)
+            out->description[i + j] = (char)(word >> (8 * j));
+    }
+    out->description[KAZUPC_BUS_DESCRIPTION_SIZE - 1] = '\0';
     return 1;
+}
+
+static inline const char *kazupc_device_name(
+    const kazupc_device *dev) {
+    return dev ? dev->name : "";
+}
+
+static inline const char *kazupc_device_description(
+    const kazupc_device *dev) {
+    return dev ? dev->description : "";
+}
+
+/* Base address of the first device with this UUID, or 0. UUIDs
+ * identify a device type across machines, unlike the assigned
+ * BAR base or the enumeration ID. */
+static inline uint64_t kazupc_find_uuid(const uint8_t uuid[16]) {
+    if (!uuid)
+        return 0;
+    uint32_t count = kazupc_device_count();
+    for (uint32_t i = 0; i < count; i++) {
+        kazupc_device dev;
+        if (!kazupc_device_get(i, &dev))
+            continue;
+        int equal = 1;
+        for (uint32_t j = 0; j < 16; j++)
+            equal &= dev.uuid[j] == uuid[j];
+        if (equal)
+            return dev.base;
+    }
+    return 0;
 }
 
 /* Base address of the first device of a class, or 0. Results
@@ -594,8 +752,9 @@ fn gen_c(spec: &Spec) -> Result<String, String> {
         format!("/* {GENERATED} */"),
         "/* KazuPC guest HAL for C (zig cc / clang, riscv64 freestanding).".into(),
         " * Device BARs are auto-assigned by the host; discover".into(),
-        " * them by class through the KazuPC Bus. Only the bus".into(),
-        " * configuration window (KAZUPC_BUS_BASE) is fixed. */".into(),
+        " * them by class or UUID through the KazuPC Bus. Only".into(),
+        " * the bus configuration window (KAZUPC_BUS_BASE) is".into(),
+        " * fixed. */".into(),
         "#ifndef KAZUPC_HAL_H".into(),
         "#define KAZUPC_HAL_H".into(),
         String::new(),
@@ -605,6 +764,20 @@ fn gen_c(spec: &Spec) -> Result<String, String> {
     for (name, value, kind) in collect(spec)? {
         let suffix = if kind == Kind::Addr { "ULL" } else { "u" };
         lines.push(format!("#define KAZUPC_{name} {value:#x}{suffix}"));
+    }
+    lines.push(String::new());
+    for meta in device_meta(spec)? {
+        let prefix = meta.id.to_uppercase();
+        let bytes: Vec<String> = meta.uuid.iter().map(|b| format!("{b:#04x}")).collect();
+        lines.push(format!(
+            "static const uint8_t KAZUPC_{prefix}_UUID[16] = {{{}}};",
+            bytes.join(", ")
+        ));
+        lines.push(format!("#define KAZUPC_{prefix}_NAME {:?}", meta.name));
+        lines.push(format!(
+            "#define KAZUPC_{prefix}_DESCRIPTION {:?}",
+            meta.description
+        ));
     }
     lines.push(C_API.to_owned());
     Ok(lines.join("\n"))

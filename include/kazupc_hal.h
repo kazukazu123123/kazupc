@@ -1,8 +1,9 @@
 /* Generated from devices.toml by cargo xtask gen-hal; do not edit. */
 /* KazuPC guest HAL for C (zig cc / clang, riscv64 freestanding).
  * Device BARs are auto-assigned by the host; discover
- * them by class through the KazuPC Bus. Only the bus
- * configuration window (KAZUPC_BUS_BASE) is fixed. */
+ * them by class or UUID through the KazuPC Bus. Only
+ * the bus configuration window (KAZUPC_BUS_BASE) is
+ * fixed. */
 #ifndef KAZUPC_HAL_H
 #define KAZUPC_HAL_H
 
@@ -15,10 +16,15 @@
 #define KAZUPC_VRAM_WINDOW_BASE 0x200000000ULL
 #define KAZUPC_VRAM_WINDOW_SIZE 0x40000000ULL
 #define KAZUPC_BUS_MAGIC 0x4b425553u
-#define KAZUPC_BUS_VERSION 0x1u
-#define KAZUPC_BUS_RECORD_SIZE 0x20u
+#define KAZUPC_BUS_VERSION 0x2u
+#define KAZUPC_BUS_RECORD_SIZE 0x90u
 #define KAZUPC_BUS_HEADER_SIZE 0x20u
-#define KAZUPC_BUS_MAX_DEVICES 0x7ffu
+#define KAZUPC_BUS_MAX_DEVICES 0x1c6u
+#define KAZUPC_BUS_UUID_OFFSET 0x20u
+#define KAZUPC_BUS_NAME_OFFSET 0x30u
+#define KAZUPC_BUS_NAME_SIZE 0x20u
+#define KAZUPC_BUS_DESCRIPTION_OFFSET 0x50u
+#define KAZUPC_BUS_DESCRIPTION_SIZE 0x40u
 #define KAZUPC_CLASS_OTHER 0x0u
 #define KAZUPC_CLASS_MOUSE 0x1u
 #define KAZUPC_MOUSE_SIZE 0x24u
@@ -44,6 +50,7 @@
 #define KAZUPC_STORAGE_SIZE 0x1000u
 #define KAZUPC_CLASS_RTC 0xcu
 #define KAZUPC_RTC_SIZE 0x30u
+#define KAZUPC_CLASS_CUSTOM 0xdu
 #define KAZUPC_MOUSE_X 0x0u
 #define KAZUPC_MOUSE_Y 0x4u
 #define KAZUPC_MOUSE_BUTTONS 0x8u
@@ -144,6 +151,49 @@
 #define KAZUPC_IRQ_STORAGE 0x2u
 #define KAZUPC_IRQ_VSYNC_BASE 0x3u
 
+static const uint8_t KAZUPC_OTHER_UUID[16] = {0x9f, 0xfe, 0x68, 0xd2, 0x04, 0x52, 0x57, 0x38, 0xa6, 0xe6, 0x28, 0xba, 0xd4, 0xee, 0x46, 0xab};
+#define KAZUPC_OTHER_NAME "KazuPC Other Device"
+#define KAZUPC_OTHER_DESCRIPTION "Unclassified KazuPC device"
+static const uint8_t KAZUPC_MOUSE_UUID[16] = {0x89, 0x0b, 0xd9, 0x2d, 0xbf, 0xd6, 0x5d, 0x7d, 0xb5, 0x08, 0x3e, 0x68, 0xee, 0x06, 0x6e, 0x6b};
+#define KAZUPC_MOUSE_NAME "KazuPC Mouse"
+#define KAZUPC_MOUSE_DESCRIPTION "Absolute and relative pointer input"
+static const uint8_t KAZUPC_KEYBOARD_UUID[16] = {0xd0, 0x44, 0x95, 0xd3, 0xdc, 0xc3, 0x56, 0xf1, 0xb7, 0x11, 0xe0, 0x83, 0xab, 0x55, 0x4d, 0x75};
+#define KAZUPC_KEYBOARD_NAME "KazuPC Keyboard"
+#define KAZUPC_KEYBOARD_DESCRIPTION "USB HID keyboard state"
+static const uint8_t KAZUPC_TIMER_UUID[16] = {0x9d, 0xdf, 0x95, 0x9a, 0xe5, 0x11, 0x5b, 0xfc, 0xa9, 0x80, 0xe4, 0xa1, 0x7e, 0xc9, 0xbd, 0x9b};
+#define KAZUPC_TIMER_NAME "KazuPC Timer"
+#define KAZUPC_TIMER_DESCRIPTION "Microsecond timer and deadline compare"
+static const uint8_t KAZUPC_INTERRUPT_UUID[16] = {0x79, 0x8f, 0xa0, 0x8f, 0x09, 0x46, 0x54, 0x35, 0x87, 0x55, 0xc0, 0x50, 0xbd, 0x14, 0xe5, 0xc5};
+#define KAZUPC_INTERRUPT_NAME "KazuPC Interrupt Controller"
+#define KAZUPC_INTERRUPT_DESCRIPTION "Pending interrupt bits and acknowledgement"
+static const uint8_t KAZUPC_PRESENT_UUID[16] = {0xeb, 0x09, 0x65, 0x21, 0x90, 0x20, 0x51, 0x63, 0x9f, 0x67, 0xec, 0xa3, 0x88, 0x11, 0x34, 0x8d};
+#define KAZUPC_PRESENT_NAME "KazuPC Present"
+#define KAZUPC_PRESENT_DESCRIPTION "Display scanout, cursor and mode control"
+static const uint8_t KAZUPC_GPU_UUID[16] = {0x88, 0xe6, 0xcf, 0x3b, 0xd8, 0x7b, 0x51, 0xb1, 0x99, 0xb5, 0x8d, 0x37, 0xba, 0x74, 0x15, 0xf3};
+#define KAZUPC_GPU_NAME "KazuPC GPU"
+#define KAZUPC_GPU_DESCRIPTION "2D drawing commands and display information"
+static const uint8_t KAZUPC_METRICS_UUID[16] = {0x42, 0xf2, 0x8e, 0xc9, 0x6b, 0x15, 0x52, 0xb9, 0xba, 0xab, 0x9f, 0x02, 0x48, 0xad, 0xd3, 0xd8};
+#define KAZUPC_METRICS_NAME "KazuPC Metrics"
+#define KAZUPC_METRICS_DESCRIPTION "Host CPU load and installed RAM size"
+static const uint8_t KAZUPC_NVRAM_UUID[16] = {0x7d, 0x0a, 0xe8, 0x25, 0xd8, 0x48, 0x50, 0x4e, 0x8c, 0xa7, 0x9e, 0x90, 0x97, 0x6e, 0x34, 0x0a};
+#define KAZUPC_NVRAM_NAME "KazuPC NVRAM"
+#define KAZUPC_NVRAM_DESCRIPTION "Persistent firmware settings storage"
+static const uint8_t KAZUPC_SYSTEM_UUID[16] = {0x46, 0xfa, 0xe3, 0xbe, 0x67, 0xf5, 0x57, 0xb6, 0xa5, 0x89, 0xab, 0x7c, 0xe4, 0x3b, 0x3e, 0x5e};
+#define KAZUPC_SYSTEM_NAME "KazuPC System Controller"
+#define KAZUPC_SYSTEM_DESCRIPTION "Machine reset and shutdown control"
+static const uint8_t KAZUPC_SMP_UUID[16] = {0x58, 0x83, 0x4c, 0x2d, 0x0d, 0x52, 0x59, 0x9d, 0xad, 0xde, 0x7f, 0xe2, 0x05, 0x2f, 0x0d, 0xf2};
+#define KAZUPC_SMP_NAME "KazuPC SMP Controller"
+#define KAZUPC_SMP_DESCRIPTION "Secondary hart start and park control"
+static const uint8_t KAZUPC_STORAGE_UUID[16] = {0x08, 0x70, 0x1d, 0xe4, 0x2c, 0xfd, 0x57, 0x75, 0xa2, 0x18, 0x69, 0xd4, 0x1e, 0xa5, 0xf5, 0x23};
+#define KAZUPC_STORAGE_NAME "KazuPC Storage Controller"
+#define KAZUPC_STORAGE_DESCRIPTION "Block storage controller (KPSC)"
+static const uint8_t KAZUPC_RTC_UUID[16] = {0x0e, 0x27, 0x96, 0xdf, 0xd4, 0xcf, 0x5c, 0xad, 0x89, 0xec, 0x1b, 0xba, 0xe4, 0xe1, 0x3f, 0x53};
+#define KAZUPC_RTC_NAME "KazuPC RTC"
+#define KAZUPC_RTC_DESCRIPTION "Host wall-clock date and time in UTC"
+static const uint8_t KAZUPC_CUSTOM_UUID[16] = {0x85, 0xb7, 0x47, 0x45, 0xb2, 0x57, 0x53, 0xbb, 0x81, 0xca, 0x91, 0x2b, 0xa1, 0xee, 0x15, 0xab};
+#define KAZUPC_CUSTOM_NAME "KazuPC Custom Device"
+#define KAZUPC_CUSTOM_DESCRIPTION "User-defined device identified by UUID"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -156,6 +206,9 @@ typedef struct {
     uint32_t irq;
     uint64_t base;
     uint64_t size;
+    uint8_t uuid[16];
+    char name[KAZUPC_BUS_NAME_SIZE];
+    char description[KAZUPC_BUS_DESCRIPTION_SIZE];
 } kazupc_device;
 
 static inline uint32_t kazupc_read32(uint64_t addr) {
@@ -195,7 +248,55 @@ static inline int kazupc_device_get(uint32_t index, kazupc_device *out) {
                 ((uint64_t)kazupc_read32(a + 20) << 32);
     out->size = kazupc_read32(a + 24) |
                 ((uint64_t)kazupc_read32(a + 28) << 32);
+    for (uint32_t i = 0; i < 16; i += 4) {
+        uint32_t word = kazupc_read32(a + KAZUPC_BUS_UUID_OFFSET + i);
+        for (uint32_t j = 0; j < 4; j++)
+            out->uuid[i + j] = (uint8_t)(word >> (8 * j));
+    }
+    for (uint32_t i = 0; i < KAZUPC_BUS_NAME_SIZE; i += 4) {
+        uint32_t word = kazupc_read32(a + KAZUPC_BUS_NAME_OFFSET + i);
+        for (uint32_t j = 0; j < 4; j++)
+            out->name[i + j] = (char)(word >> (8 * j));
+    }
+    out->name[KAZUPC_BUS_NAME_SIZE - 1] = '\0';
+    for (uint32_t i = 0; i < KAZUPC_BUS_DESCRIPTION_SIZE; i += 4) {
+        uint32_t word =
+            kazupc_read32(a + KAZUPC_BUS_DESCRIPTION_OFFSET + i);
+        for (uint32_t j = 0; j < 4; j++)
+            out->description[i + j] = (char)(word >> (8 * j));
+    }
+    out->description[KAZUPC_BUS_DESCRIPTION_SIZE - 1] = '\0';
     return 1;
+}
+
+static inline const char *kazupc_device_name(
+    const kazupc_device *dev) {
+    return dev ? dev->name : "";
+}
+
+static inline const char *kazupc_device_description(
+    const kazupc_device *dev) {
+    return dev ? dev->description : "";
+}
+
+/* Base address of the first device with this UUID, or 0. UUIDs
+ * identify a device type across machines, unlike the assigned
+ * BAR base or the enumeration ID. */
+static inline uint64_t kazupc_find_uuid(const uint8_t uuid[16]) {
+    if (!uuid)
+        return 0;
+    uint32_t count = kazupc_device_count();
+    for (uint32_t i = 0; i < count; i++) {
+        kazupc_device dev;
+        if (!kazupc_device_get(i, &dev))
+            continue;
+        int equal = 1;
+        for (uint32_t j = 0; j < 16; j++)
+            equal &= dev.uuid[j] == uuid[j];
+        if (equal)
+            return dev.base;
+    }
+    return 0;
 }
 
 /* Base address of the first device of a class, or 0. Results

@@ -15,80 +15,135 @@ window_size = 0x10000000
 vram_window_base = 0x200000000
 vram_window_size = 0x40000000
 magic = 0x4b425553
-version = 1
-record_size = 32
+version = 2
+record_size = 144
 header_size = 32
-max_devices = 2047
+max_devices = 454
+uuid_offset = 32
+name_offset = 48
+name_size = 32
+description_offset = 80
+description_size = 64
 
-# Device classes (bus record class field) and BAR sizes.
-# Devices declare class and size only; the host assigns base
-# addresses at enumeration, aligned to the next power of two
-# at or above the size (minimum 4 KiB). Guests discover the
-# assigned bases by class through the bus.
+# Device classes (bus record class field), BAR sizes and the
+# identity published in each bus record: display name,
+# description and a stable UUID (never reuse a UUID for a
+# different device type). Devices declare class and size only;
+# the host assigns base addresses at enumeration, aligned to
+# the next power of two at or above the size (minimum 4 KiB).
+# Guests discover the assigned bases by class or UUID through
+# the bus.
 
 [[device]]
-name = "other"
+id = "other"
+name = "KazuPC Other Device"
+description = "Unclassified KazuPC device"
+uuid = "9ffe68d2-0452-5738-a6e6-28bad4ee46ab"
 class = 0
 
 [[device]]
-name = "mouse"
+id = "mouse"
+name = "KazuPC Mouse"
+description = "Absolute and relative pointer input"
+uuid = "890bd92d-bfd6-5d7d-b508-3e68ee066e6b"
 class = 1
 size = 36
 
 [[device]]
-name = "keyboard"
+id = "keyboard"
+name = "KazuPC Keyboard"
+description = "USB HID keyboard state"
+uuid = "d04495d3-dcc3-56f1-b711-e083ab554d75"
 class = 2
 size = 32
 
 [[device]]
-name = "timer"
+id = "timer"
+name = "KazuPC Timer"
+description = "Microsecond timer and deadline compare"
+uuid = "9ddf959a-e511-5bfc-a980-e4a17ec9bd9b"
 class = 3
 size = 16
 
 [[device]]
-name = "interrupt"
+id = "interrupt"
+name = "KazuPC Interrupt Controller"
+description = "Pending interrupt bits and acknowledgement"
+uuid = "798fa08f-0946-5435-8755-c050bd14e5c5"
 class = 4
 size = 8
 
 [[device]]
-name = "present"
+id = "present"
+name = "KazuPC Present"
+description = "Display scanout, cursor and mode control"
+uuid = "eb096521-9020-5163-9f67-eca38811348d"
 class = 5
 size = 1580
 
 [[device]]
-name = "gpu"
+id = "gpu"
+name = "KazuPC GPU"
+description = "2D drawing commands and display information"
+uuid = "88e6cf3b-d87b-51b1-99b5-8d37ba7415f3"
 class = 6
 size = 60
 
 [[device]]
-name = "metrics"
+id = "metrics"
+name = "KazuPC Metrics"
+description = "Host CPU load and installed RAM size"
+uuid = "42f28ec9-6b15-52b9-baab-9f0248add3d8"
 class = 7
 size = 16
 
 [[device]]
-name = "nvram"
+id = "nvram"
+name = "KazuPC NVRAM"
+description = "Persistent firmware settings storage"
+uuid = "7d0ae825-d848-504e-8ca7-9e90976e340a"
 class = 8
 size = 4096
 
 [[device]]
-name = "system"
+id = "system"
+name = "KazuPC System Controller"
+description = "Machine reset and shutdown control"
+uuid = "46fae3be-67f5-57b6-a589-ab7ce43b3e5e"
 class = 9
 size = 4
 
 [[device]]
-name = "smp"
+id = "smp"
+name = "KazuPC SMP Controller"
+description = "Secondary hart start and park control"
+uuid = "58834c2d-0d52-599d-adde-7fe2052f0df2"
 class = 10
 size = 0x1000
 
 [[device]]
-name = "storage"
+id = "storage"
+name = "KazuPC Storage Controller"
+description = "Block storage controller (KPSC)"
+uuid = "08701de4-2cfd-5775-a218-69d41ea5f523"
 class = 11
 size = 0x1000
 
 [[device]]
-name = "rtc"
+id = "rtc"
+name = "KazuPC RTC"
+description = "Host wall-clock date and time in UTC"
+uuid = "0e2796df-d4cf-5cad-89ec-1bbae4e13f53"
 class = 12
 size = 48
+
+[[device]]
+id = "custom"
+name = "KazuPC Custom Device"
+description = "User-defined device identified by UUID"
+uuid = "85b74745-b257-53bb-81ca-912ba1ee15ab"
+class = 13
+
 
 # Register offsets within each device (bytes, aligned u32 unless
 # noted). Keys become KAZUPC_<DEVICE>_<KEY> constants.

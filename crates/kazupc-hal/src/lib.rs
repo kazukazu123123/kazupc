@@ -174,6 +174,35 @@ pub struct Device {
     pub base: u64,
     pub size: u64,
     pub irq: u32,
+    /// Stable device-type UUID (same on every machine).
+    pub uuid: [u8; 16],
+    /// Display name, ASCII and NUL-padded; use `name_str`.
+    pub name: [u8; BUS_NAME_SIZE as usize],
+    /// One-line description, ASCII and NUL-padded.
+    pub description: [u8; BUS_DESCRIPTION_SIZE as usize],
+}
+
+impl Device {
+    pub fn name_str(&self) -> &str {
+        c_str(&self.name)
+    }
+
+    pub fn description_str(&self) -> &str {
+        c_str(&self.description)
+    }
+}
+
+fn c_str(bytes: &[u8]) -> &str {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    core::str::from_utf8(&bytes[..end]).unwrap_or("")
+}
+
+fn read_bytes<const N: usize>(addr: usize) -> [u8; N] {
+    let mut out = [0u8; N];
+    for (i, chunk) in out.chunks_mut(4).enumerate() {
+        chunk.copy_from_slice(&read(addr + i * 4).to_le_bytes()[..chunk.len()]);
+    }
+    out
 }
 
 pub fn device_count() -> usize {
@@ -195,6 +224,9 @@ pub fn device(i: usize) -> Option<Device> {
         irq: read(a + 12),
         base: read(a + 16) as u64 | ((read(a + 20) as u64) << 32),
         size: read(a + 24) as u64 | ((read(a + 28) as u64) << 32),
+        uuid: read_bytes(a + BUS_UUID_OFFSET as usize),
+        name: read_bytes(a + BUS_NAME_OFFSET as usize),
+        description: read_bytes(a + BUS_DESCRIPTION_OFFSET as usize),
     })
 }
 
@@ -203,6 +235,19 @@ pub fn find(class: u32) -> Option<usize> {
         .filter_map(device)
         .find(|d| d.class == class)
         .map(|d| d.base as usize)
+}
+
+/// First device with this stable device-type UUID, if present.
+/// The `*_UUID` constants in `device_map` name the built-in
+/// device types.
+pub fn device_by_uuid(uuid: &[u8; 16]) -> Option<Device> {
+    (0..device_count())
+        .filter_map(device)
+        .find(|d| &d.uuid == uuid)
+}
+
+pub fn find_uuid(uuid: &[u8; 16]) -> Option<usize> {
+    device_by_uuid(uuid).map(|d| d.base as usize)
 }
 
 pub fn mouse(offset: usize) -> u32 {

@@ -21,7 +21,7 @@ core::arch::global_asm!(
     "lw t3, 4(t2)",
     "li t4, 7",
     "beq t3, t4, 2f",
-    "addi t2, t2, 32",
+    "addi t2, t2, 144",
     "addi t1, t1, -1",
     "j 1b",
     "2:",
@@ -192,6 +192,7 @@ fn device_class_name(class: u32) -> &'static str {
         10 => "SMP",
         11 => "Storage",
         12 => "RTC",
+        13 => "Custom",
         0 => "Other",
         _ => "Unknown",
     }
@@ -842,8 +843,14 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                                     let Some(device) = kazupc_hal::device(index) else {
                                         continue;
                                     };
-                                    let (name, base) =
-                                        (device_class_name(device.class), device.base);
+                                    // Prefer the name from the bus
+                                    // record; fall back to the class
+                                    // name for unnamed devices.
+                                    let name = match device.name_str() {
+                                        "" => device_class_name(device.class),
+                                        name => name,
+                                    };
+                                    let base = device.base;
                                     // Two columns inside the content
                                     // width; name and address get
                                     // disjoint shares of the column

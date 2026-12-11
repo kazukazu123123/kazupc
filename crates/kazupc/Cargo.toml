@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 brisk = { path = "../../../SelfMadeLibraries/brisk" }
+kazupc-hal = { path = "../kazupc-hal" }
 muda = "0.22.2"
 rsemu-core = { version = "0.1.1", features = ["std"] }
 softbuffer = "0.4"
@@ -83,3 +84,7 @@ path = "../../tests/hal_header.rs"
 [[test]]
 name = "rtc"
 path = "../../tests/rtc.rs"
+
+[[test]]
+name = "bus_records"
+path = "../../tests/bus_records.rs"

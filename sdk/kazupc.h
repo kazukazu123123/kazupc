@@ -180,6 +180,31 @@ static inline void kazupc_wait_vsync(void) {
     kazupc_ack_mask(vsync);
 }
 
+/* ---- Devices ---- */
+
+/* Fill *out with the first device carrying this stable
+ * device-type UUID (the KAZUPC_<DEVICE>_UUID constants), or
+ * return 0 when absent. kazupc_find_uuid() from the HAL returns
+ * just its BAR base; kazupc_device_name() and
+ * kazupc_device_description() read the record strings. Class
+ * lookup (kazupc_find(KAZUPC_CLASS_MOUSE)) keeps working. */
+static inline int kazupc_device_by_uuid(const uint8_t uuid[16],
+                                        kazupc_device *out) {
+    if (!uuid || !out)
+        return 0;
+    uint32_t count = kazupc_device_count();
+    for (uint32_t i = 0; i < count; i++) {
+        if (!kazupc_device_get(i, out))
+            continue;
+        int equal = 1;
+        for (uint32_t j = 0; j < 16; j++)
+            equal &= out->uuid[j] == uuid[j];
+        if (equal)
+            return 1;
+    }
+    return 0;
+}
+
 /* ---- Input ---- */
 
 /* kazupc_mouse_x(), kazupc_mouse_y() and kazupc_mouse_buttons()

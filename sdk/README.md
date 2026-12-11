@@ -60,10 +60,16 @@ the next vsync after `kazupc_present()`. Input is polled.
   `kazupc_date` struct (year, month, day, hour, minute, second,
   weekday with 0 = Sunday).
 - `kazupc_sleep_ms(ms)` - sleep on the timer instead of spinning.
+- `kazupc_device_by_uuid(KAZUPC_MOUSE_UUID, &dev)` - find a
+  device by its stable device-type UUID; the record also carries
+  its display name and description (`kazupc_device_name(&dev)`,
+  `kazupc_device_description(&dev)`). `kazupc_find_uuid(uuid)`
+  returns just the BAR base, and class lookup
+  (`kazupc_find(KAZUPC_CLASS_MOUSE)`) keeps working.
 
 When you outgrow this layer, the generated low-level HAL
 (`kazupc_hal.h`, included by `kazupc.h`) is still there: bus
-enumeration by device class, storage, NVRAM, reboot/shutdown,
+enumeration by device class or UUID, storage, NVRAM, reboot/shutdown,
 resolution changes. Device BAR addresses are auto-assigned by
 the host; only the bus configuration window is fixed, so always
 discover devices through the HAL helpers (for example

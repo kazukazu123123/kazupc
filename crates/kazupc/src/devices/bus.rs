@@ -100,6 +100,8 @@ pub enum DeviceClass {
     Smp = 10,
     Storage = 11,
     Rtc = 12,
+    /// User-defined device; identified by its UUID, not class.
+    Custom = 13,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -109,6 +111,54 @@ pub struct DeviceInfo {
     pub base: u64,
     pub size: u64,
     pub irq: u32,
+    /// Stable device-type UUID from `devices.toml`. The same
+    /// UUID on every machine; unlike `id` and `base`, it does
+    /// not depend on enumeration order or BAR assignment.
+    pub uuid: [u8; 16],
+    pub name: &'static str,
+    pub description: &'static str,
+}
+
+/// Identity published in bus records, generated from
+/// `devices.toml` into the HAL device map.
+fn metadata(class: DeviceClass) -> ([u8; 16], &'static str, &'static str) {
+    use kazupc_hal::device_map as map;
+    match class {
+        DeviceClass::Other => (map::OTHER_UUID, map::OTHER_NAME, map::OTHER_DESCRIPTION),
+        DeviceClass::Mouse => (map::MOUSE_UUID, map::MOUSE_NAME, map::MOUSE_DESCRIPTION),
+        DeviceClass::Keyboard => (
+            map::KEYBOARD_UUID,
+            map::KEYBOARD_NAME,
+            map::KEYBOARD_DESCRIPTION,
+        ),
+        DeviceClass::Timer => (map::TIMER_UUID, map::TIMER_NAME, map::TIMER_DESCRIPTION),
+        DeviceClass::Interrupt => (
+            map::INTERRUPT_UUID,
+            map::INTERRUPT_NAME,
+            map::INTERRUPT_DESCRIPTION,
+        ),
+        DeviceClass::Present => (
+            map::PRESENT_UUID,
+            map::PRESENT_NAME,
+            map::PRESENT_DESCRIPTION,
+        ),
+        DeviceClass::Gpu => (map::GPU_UUID, map::GPU_NAME, map::GPU_DESCRIPTION),
+        DeviceClass::Metrics => (
+            map::METRICS_UUID,
+            map::METRICS_NAME,
+            map::METRICS_DESCRIPTION,
+        ),
+        DeviceClass::Nvram => (map::NVRAM_UUID, map::NVRAM_NAME, map::NVRAM_DESCRIPTION),
+        DeviceClass::System => (map::SYSTEM_UUID, map::SYSTEM_NAME, map::SYSTEM_DESCRIPTION),
+        DeviceClass::Smp => (map::SMP_UUID, map::SMP_NAME, map::SMP_DESCRIPTION),
+        DeviceClass::Storage => (
+            map::STORAGE_UUID,
+            map::STORAGE_NAME,
+            map::STORAGE_DESCRIPTION,
+        ),
+        DeviceClass::Rtc => (map::RTC_UUID, map::RTC_NAME, map::RTC_DESCRIPTION),
+        DeviceClass::Custom => (map::CUSTOM_UUID, map::CUSTOM_NAME, map::CUSTOM_DESCRIPTION),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -131,6 +181,7 @@ impl Bus {
     ) {
         let mut e = self.entries.lock().unwrap();
         let id = e.last().map_or(0, |x| x.1.id + 1);
+        let (uuid, name, description) = metadata(class);
         e.push((
             m,
             DeviceInfo {
@@ -139,6 +190,9 @@ impl Bus {
                 base,
                 size,
                 irq,
+                uuid,
+                name,
+                description,
             },
         ));
     }
@@ -156,26 +210,31 @@ impl MemOps for Bus {
         let e = self.entries.lock().unwrap();
         let v = match o {
             0 => 0x4b425553,
-            4 => 1,
+            4 => 2,
             8 => e.len() as u32,
-            12 => 32,
-            16 => 0, // reserved (was the host-loaded boot image flag)
+            12 => 144,
+            16 => 0, // reserved
             _ if o >= 32 => {
-                let i = ((o - 32) / 32) as usize;
+                let i = ((o - 32) / 144) as usize;
                 let Some((_, a)) = e.get(i) else {
                     return Err(BusError::BadAccess);
                 };
-                match (o - 32) % 32 {
-                    0 => a.id,
-                    4 => a.class as u32,
-                    8 => 0x00014b5a,
-                    12 => a.irq,
-                    16 => a.base as u32,
-                    20 => (a.base >> 32) as u32,
-                    24 => a.size as u32,
-                    28 => (a.size >> 32) as u32,
-                    _ => 0,
-                }
+                // Bus ABI v2 record (144 bytes): id, class,
+                // reserved, IRQ, base lo/hi, size lo/hi, UUID
+                // (16 bytes at 32), name (32 bytes at 48) and
+                // description (64 bytes at 80), strings ASCII
+                // and NUL-padded. Reads are aligned u32 only.
+                let mut record = [0u8; 144];
+                record[0..4].copy_from_slice(&a.id.to_le_bytes());
+                record[4..8].copy_from_slice(&(a.class as u32).to_le_bytes());
+                record[12..16].copy_from_slice(&a.irq.to_le_bytes());
+                record[16..24].copy_from_slice(&a.base.to_le_bytes());
+                record[24..32].copy_from_slice(&a.size.to_le_bytes());
+                record[32..48].copy_from_slice(&a.uuid);
+                record[48..48 + a.name.len()].copy_from_slice(a.name.as_bytes());
+                record[80..80 + a.description.len()].copy_from_slice(a.description.as_bytes());
+                let at = ((o - 32) % 144) as usize;
+                u32::from_le_bytes(record[at..at + 4].try_into().unwrap())
             }
             _ => 0,
         };
