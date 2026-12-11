@@ -774,11 +774,13 @@ static inline int kazupc_storage_flush(uint32_t slot) {
 
 /* ---- Audio (s16 stereo 48 kHz ring buffer in guest RAM) ---- */
 
-/* Point the device at a 1024-frame ring buffer in guest RAM
- * (4096 bytes, 4-byte aligned) and start playback. Fill frames
+/* Point the device at an 8192-frame ring buffer in guest RAM
+ * (32768 bytes, 4-byte aligned) and start playback. Fill frames
  * ahead of kazupc_audio_write_pos(), then publish them with
  * kazupc_audio_set_write_pos(). One frame is always kept empty,
- * so at most 1023 frames can be queued. Returns 0 on success. */
+ * so at most 8191 frames (~171 ms) can be queued; read
+ * buffer_frames/free_frames instead of assuming a size.
+ * Returns 0 on success. */
 static inline int kazupc_audio_start(uint64_t dma) {
     uint64_t base = kazupc_find(KAZUPC_CLASS_AUDIO);
     if (!base)

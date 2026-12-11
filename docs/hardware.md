@@ -35,21 +35,23 @@ Mouse u32 offsets 0/4/8/12/16: x/y/buttons/signed wheel/display ID. The initial 
 
 
 Audio (class 14, 64 bytes) is s16 stereo PCM output at a fixed
-48000 Hz from a 1024-frame ring buffer in guest RAM. All
+48000 Hz from an 8192-frame ring buffer in guest RAM. All
 registers are aligned u32. Offsets: 0 status (RO; bit 0 running,
 bit 1 half-empty, bit 2 host output stream active), 4 control
 (RW; write 1 to start, 0 to stop, other bits fault), 8/12 DMA
 ring address low/high (RW, only while stopped; 4-byte aligned,
-the 4096-byte ring must lie inside RAM or start faults), 16
-write_pos (RW, 0..1023; the guest fills frames ahead of it and
+the 32768-byte ring must lie inside RAM or start faults), 16
+write_pos (RW, 0..8191; the guest fills frames ahead of it and
 publishes them by advancing it), 20 read_pos (RO, host consumer),
 24 free_frames (RO), 28 underrun_count (RO, silence frames
 played while running; cleared on start), 32 sample_rate (RO,
 48000), 36 channels (RO, 2), 40 bits_per_sample (RO, 16), 44
-buffer_frames (RO, 1024), 48 irq_enable (RW bit 0), 52
+buffer_frames (RO, 8192; guests should read this and
+free_frames rather than assume a ring size), 48 irq_enable
+(RW bit 0), 52
 irq_status (bit 0 half-empty, write-1-to-clear), 56/60
 frames_played low/high (RO). One ring frame is always kept
-empty, so at most 1023 frames (~21 ms) can be queued. The host
+empty, so at most 8191 frames (~171 ms) can be queued. The host
 consumes at 48 kHz and resamples linearly to the output
 device's rate when it differs (cpal on Windows; other builds,
 or no output device, drain the ring silently on the machine

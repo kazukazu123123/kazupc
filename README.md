@@ -23,7 +23,7 @@ the selected disk.
 - **Input**: absolute/relative mouse, USB HID keyboard state.
 - **Storage**: up to 8 KVD disk images, DMA block transfers,
   sector-0 `BOOT` record boot protocol.
-- **Audio**: s16 stereo PCM output at 48 kHz from a 1024-frame
+- **Audio**: s16 stereo PCM output at 48 kHz from an 8192-frame
   ring buffer in guest RAM.
 - **Devices**: timer, interrupt controller, RTC (host wall
   clock), metrics, SMP control, system reset/shutdown.

@@ -333,8 +333,9 @@ static inline void kazupc_sleep_ms(uint32_t ms) {
 
 /* Queue interleaved s16 stereo samples for playback, starting
  * the device on first use. Blocks (polling) until every frame
- * is queued; the ring holds 1023 frames (~21 ms), so feed it
- * in small chunks from your frame loop. Returns frames queued,
+ * is queued; the ring holds 8191 frames (~171 ms), so a
+ * frame-loop feed has several frames of underrun slack.
+ * Returns frames queued,
  * or 0 if there is no audio device. The HAL also exposes the
  * raw ring (kazupc_audio_start/free_frames/write_pos) for
  * interrupt-driven feeding; the half-empty IRQ is pending

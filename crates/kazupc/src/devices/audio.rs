@@ -1,11 +1,13 @@
 //! KazuPC Audio: s16 stereo 48 kHz PCM output from a
-//! 1024-frame ring buffer in guest RAM (DMA). The guest fills
+//! 8192-frame ring buffer in guest RAM (DMA). The guest fills
 //! frames ahead of `write_pos` and publishes them by advancing
 //! it; the host consumes at 48 kHz, resampling to the host
 //! output rate when it differs, and plays silence (counted as
 //! underrun frames) when the ring is empty. One frame is always
 //! kept empty so full and empty are distinguishable: at most
-//! 1023 frames can be queued. When no host output is available
+//! 8191 frames (~171 ms) can be queued, so a guest that
+//! refills once per frame has several frames of slack before
+//! an underrun. When no host output is available
 //! (non-Windows build, no device, stream error) the machine
 //! tick consumes the ring on a timer instead, so guest-visible
 //! timing and interrupts behave the same, just silently.
@@ -19,7 +21,7 @@ pub const AUDIO_SIZE: u64 = 64;
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub const AUDIO_CHANNELS: u32 = 2;
 pub const AUDIO_BITS_PER_SAMPLE: u32 = 16;
-pub const AUDIO_BUFFER_FRAMES: u32 = 1024;
+pub const AUDIO_BUFFER_FRAMES: u32 = 8192;
 /// Interrupt-controller bit raised when the ring drains to
 /// half empty or less (if enabled in `irq_enable`).
 pub const AUDIO_IRQ: u32 = 1 << 7;
@@ -107,9 +109,10 @@ impl Inner {
             // Read one contiguous run from guest RAM.
             let run = (frames - produced)
                 .min(regs.available() as usize)
-                .min((AUDIO_BUFFER_FRAMES - regs.read_pos) as usize);
+                .min((AUDIO_BUFFER_FRAMES - regs.read_pos) as usize)
+                .min(1024);
             let addr = regs.dma + u64::from(regs.read_pos) * FRAME_BYTES;
-            let mut buf = [0u8; (AUDIO_BUFFER_FRAMES as u64 * FRAME_BYTES) as usize];
+            let mut buf = [0u8; 1024 * FRAME_BYTES as usize];
             let buf = &mut buf[..run * FRAME_BYTES as usize];
             let read_ok = space
                 .as_ref()

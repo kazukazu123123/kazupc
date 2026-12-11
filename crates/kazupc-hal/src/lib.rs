@@ -452,8 +452,8 @@ pub fn gpu_rect(x: i32, y: i32, w: i32, h: i32, color: u32) {
     write(a + GPU_COMMAND as usize, GPU_RECT);
 }
 
-/// Start audio playback from a 1024-frame s16 stereo ring
-/// buffer at `dma` in guest RAM (4096 bytes, 4-byte aligned).
+/// Start audio playback from an 8192-frame s16 stereo ring
+/// buffer at `dma` in guest RAM (32768 bytes, 4-byte aligned).
 /// Fill frames ahead of `audio_write_pos` and publish them
 /// with `audio_set_write_pos`. Returns false if absent or the
 /// DMA address was rejected.
