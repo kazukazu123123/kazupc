@@ -24,13 +24,16 @@ core::arch::global_asm!(
     "srli t1, t1, 8",
     "jr t1"
 );
+
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     loop {
         kazupc_hal::idle()
     }
 }
+
 type BootOrder = [u32; 8];
+
 const DEFAULT_BOOT_ORDER: BootOrder = [0, 1, 2, 3, 4, 5, 6, 7];
 
 #[derive(Clone, Copy)]
@@ -100,8 +103,10 @@ fn slot_label(slot: u32) -> &'static str {
         _ => "Disk 7",
     }
 }
+
 /// Setup utility. Every exit reboots, except choosing a disk in
 /// the boot menu, which returns its entry for immediate handoff.
+/// Esc in that menu returns here with page and settings intact.
 fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
     let (mut d, mut l, mut order) = (settings.delay, settings.logo, settings.order);
     use kccioi_ui::{
@@ -192,10 +197,6 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
     let mut hover = hit(input.x, input.y, page, &combo, &check, 0);
     let original = (d, l, order);
     let mut dialog: Option<ConfirmDialog> = None;
-    // True when the discard dialog guards opening the boot menu:
-    // confirming discards unsaved settings, then opens the menu
-    // instead of rebooting.
-    let mut dialog_boot_menu = false;
     let mut backdrop_ready = false;
     let mut dirty = true;
     let mut animation = kccioi_ui::Animation::new();
@@ -360,16 +361,9 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
         // Hardware cursor is a separate plane: redraw underneath it without hiding.
         if let Some(ref mut modal) = dialog {
             match modal.update(&e, input.x, input.y) {
-                DialogResult::Confirm => {
-                    if dialog_boot_menu {
-                        cursor.hide(ui);
-                        return boot_menu(ui);
-                    }
-                    kazupc_hal::reboot()
-                }
+                DialogResult::Confirm => kazupc_hal::reboot(),
                 DialogResult::Cancel => {
                     dialog = None;
-                    dialog_boot_menu = false;
                     backdrop_ready = false;
                 }
                 DialogResult::Pending => {}
@@ -413,12 +407,27 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                 dialog = Some(ConfirmDialog::new(Rect::new(0, 0, w, hh)));
             }
         } else if boot_menu_button.activated(&e, x, y, focus.current() == 5) {
-            if (d, l, order) == original {
-                cursor.hide(ui);
-                return boot_menu(ui);
+            // No discard confirm here: Esc in the menu returns
+            // with edits intact, and picking a disk boots at
+            // once, dropping unsaved edits like a real BIOS.
+            cursor.hide(ui);
+            match boot_menu(ui) {
+                BootMenuResult::Boot(entry) => return entry,
+                BootMenuResult::Exit => {
+                    combo.open = false;
+                    animation.reset();
+                    progress = 0;
+                    // The menu consumed the Esc press; wait for
+                    // release so setup does not see it as a
+                    // fresh exit key.
+                    release(41);
+                    input = Input::new();
+                    hover = hit(input.x, input.y, page, &combo, &check, progress);
+                    dirty = true;
+                    damage = None;
+                    continue;
+                }
             }
-            dialog_boot_menu = true;
-            dialog = Some(ConfirmDialog::new(Rect::new(0, 0, w, hh)));
         } else {
             if e.click {
                 if let Some(i) = sidebar.hit(x, y) {
@@ -603,9 +612,16 @@ fn wait(duration: u64) -> SplashAction {
     action
 }
 
-/// F12 boot menu: pick one slot to boot once, ignoring the saved
-/// boot order. Esc resets the machine instead of continuing.
-fn boot_menu(ui: &Ui) -> (usize, u32) {
+enum BootMenuResult {
+    Boot((usize, u32)),
+    Exit,
+}
+
+/// Boot menu: pick one slot to boot once, ignoring the saved
+/// boot order. Esc returns Exit; the caller decides whether that
+/// resets the machine (F12, no-bootable screen) or goes back to
+/// the setup utility.
+fn boot_menu(ui: &Ui) -> BootMenuResult {
     use kccioi_ui::{Input, Rect};
     kazupc_hal::deadline(u64::MAX);
     release(69);
@@ -729,7 +745,7 @@ fn boot_menu(ui: &Ui) -> (usize, u32) {
         match e.key {
             41 => {
                 cursor.hide(ui);
-                kazupc_hal::reboot();
+                return BootMenuResult::Exit;
             }
             82 => {
                 selected = (selected + 7) % 8;
@@ -753,7 +769,7 @@ fn boot_menu(ui: &Ui) -> (usize, u32) {
             if let Some(entry) = &entries[selected] {
                 let slot = entry.slot;
                 if let Some(booted) = disk_boot::boot_slot(slot) {
-                    return booted;
+                    return BootMenuResult::Boot(booted);
                 }
                 // The disk changed or failed to load; refresh the
                 // list and let the user pick again.
@@ -787,7 +803,10 @@ extern "C" fn boot() -> usize {
     splash(&ui, settings.logo);
     let entry = match wait(settings.delay as u64 * 1000000) {
         SplashAction::Setup => Some(setup(&ui, settings)),
-        SplashAction::Menu => Some(boot_menu(&ui)),
+        SplashAction::Menu => match boot_menu(&ui) {
+            BootMenuResult::Boot(entry) => Some(entry),
+            BootMenuResult::Exit => kazupc_hal::reboot(),
+        },
         SplashAction::Normal => disk_boot::boot_in_order(&settings.order),
     };
     kazupc_hal::ack();
@@ -817,6 +836,7 @@ fn clear_screen(ui: &Ui) {
     kazupc_hal::ack_mask(8);
     kazupc_hal::interrupts(false);
 }
+
 fn no_boot(ui: &Ui, settings: Settings) -> usize {
     loop {
         ui.rect(0, 0, ui.display.width, ui.display.height, 0xff000000);
@@ -841,7 +861,10 @@ fn no_boot(ui: &Ui, settings: Settings) -> usize {
                     return entry | (slot as usize) << 56;
                 }
                 if kazupc_hal::key(69) {
-                    let (entry, slot) = boot_menu(ui);
+                    let (entry, slot) = match boot_menu(ui) {
+                        BootMenuResult::Boot(entry) => entry,
+                        BootMenuResult::Exit => kazupc_hal::reboot(),
+                    };
                     clear_screen(ui);
                     return entry | (slot as usize) << 56;
                 }
