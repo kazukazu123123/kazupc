@@ -1,6 +1,16 @@
 .section .text.start
 .global _start
 _start:
+ # Clear BSS: a warm reset preserves RAM, so zero-initialized
+ # state from a previous run must not leak into this one.
+ la t0, __bss_start
+ la t1, __bss_end
+1:
+ bgeu t0, t1, 2f
+ sd zero, 0(t0)
+ addi t0, t0, 8
+ j 1b
+2:
  # a0 carries the boot slot number from the firmware; keep it for
  # programs that care (the installer excludes its own boot disk).
  la t1, boot_slot
