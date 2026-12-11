@@ -557,7 +557,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
 fn splash(ui: &Ui, l: bool) {
     let x = ui.display.width / 2;
     let y = ui.display.height / 2 - 58;
-    ui.rect(0, 0, ui.display.width, ui.display.height, 0xff101820);
+    ui.rect(0, 0, ui.display.width, ui.display.height, 0xff000000);
     if l {
         ui.heading(
             x - Ui::text_width("KazuPC", true) / 2,
@@ -637,7 +637,7 @@ fn boot_menu(ui: &Ui) -> (usize, u32) {
     let mut dirty = true;
     loop {
         if dirty {
-            ui.rect(0, 0, w, hh, 0xff101820);
+            ui.rect(0, 0, w, hh, 0xff000000);
             panel.fill(ui, 0xffeeeeea);
             ui.rect(panel.x, panel.y, panel.w, 42, 0xff333333);
             ui.text(panel.x + 16, panel.y + 13, "Boot Menu", 0xffffffff);
@@ -819,7 +819,7 @@ fn clear_screen(ui: &Ui) {
 }
 fn no_boot(ui: &Ui, settings: Settings) -> usize {
     loop {
-        ui.rect(0, 0, ui.display.width, ui.display.height, 0xff101820);
+        ui.rect(0, 0, ui.display.width, ui.display.height, 0xff000000);
         ui.text(24, 24, "No bootable device", 0xffffffff);
         ui.text(
             24,
