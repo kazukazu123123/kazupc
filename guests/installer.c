@@ -6,7 +6,11 @@
 // real PC installer, so it cannot overwrite itself.
 //
 // Screens: Welcome -> Select disk -> Confirm -> Installing
-// (progress bar) -> Done, a no-disk screen when no writable disk
+// (progress bar) -> Done. Reinstalling over an existing BOOT
+// payload is allowed after an explicit overwrite confirmation.
+// After a successful install the NVRAM boot order is updated so
+// the target disk boots first. A no-disk screen is shown when no
+// writable disk
 // is attached, or an error screen if a disk step fails. Buttons
 // and disk rows are clickable; Enter activates the primary button,
 // Up/Down move the disk selection and Esc goes back one screen.
@@ -20,6 +24,7 @@
 #define PRESENT ((volatile uint32_t *)0x300004000ULL)
 #define GPU ((volatile uint32_t *)0x300005000ULL)
 #define SYSTEM ((volatile uint32_t *)0x300008000ULL)
+#define BUS ((volatile uint32_t *)0x300009000ULL)
 #define KPSC ((volatile uint32_t *)0x30000a000ULL)
 
 #define COL_BG 0x000d1420
@@ -95,6 +100,7 @@ struct DiskInfo {
     int writable;
     int bootable;
     int boot_disk;
+    uint64_t existing_payload_bytes; // valid when bootable
     uint64_t sectors;
     uint64_t used_bytes; // sampled estimate, see estimate_usage
 };
@@ -115,6 +121,7 @@ static void probe_disks(void) {
         d->sectors = sectors;
         d->used_bytes = 0;
         d->bootable = 0;
+        d->existing_payload_bytes = 0;
         if (d->writable)
             any_writable = 1;
         if (d->present && kpsc_read_sector(slot, 0, staging)) {
@@ -123,6 +130,13 @@ static void probe_disks(void) {
             for (int i = 0; i < 4; i++)
                 if (staging[i] != (uint8_t)magic[i])
                     d->bootable = 0;
+            if (d->bootable) {
+                // BOOT record: payload length is the LE u64 at 8.
+                uint64_t bytes = 0;
+                for (int i = 0; i < 8; i++)
+                    bytes |= (uint64_t)staging[8 + i] << (8 * i);
+                d->existing_payload_bytes = bytes;
+            }
         }
     }
     // Keep the selection on a writable slot when possible.
@@ -380,6 +394,7 @@ static struct Button buttons[2];
 static int button_count;
 static int progress_done;  // install steps finished
 static int progress_total; // install steps overall
+static int boot_order_updated;
 static int mouse_x, mouse_y;
 
 static int panel_x, panel_y, panel_w, panel_h;
@@ -557,9 +572,14 @@ static void draw(void) {
         break;
     }
     case CONFIRM: {
+        struct DiskInfo *target = &disks[target_slot];
         char payload_line[48];
-        char *end = append_text(payload_line, "PAYLOAD: ");
+        char *end = append_text(payload_line, "NEW PAYLOAD: ");
         end = append_number(end, sizeof(payload));
+        append_text(end, " BYTES");
+        char existing_line[48];
+        end = append_text(existing_line, "EXISTING: ");
+        end = append_number(end, target->existing_payload_bytes);
         append_text(end, " BYTES");
         char target_line[48];
         end = append_text(target_line, "TARGET: DISK ");
@@ -568,16 +588,24 @@ static void draw(void) {
         end = append_number(end, (uint64_t)target_slot);
         append_text(end, ")");
         const char *lines[] = {
-            "READY TO INSTALL.",
+            target->bootable ? "REINSTALL ON THIS DISK?"
+                             : "READY TO INSTALL.",
             "",
             target_line,
-            payload_line,
+            target->bootable ? existing_line : payload_line,
+            target->bootable ? payload_line : "",
             "",
-            "WARNING: THE EXISTING BOOT",
-            "PROGRAM ON THIS DISK",
-            "WILL BE REPLACED.",
+            target->bootable
+                ? "WARNING: THE EXISTING BOOT"
+                : "WARNING: THE BOOT AREA ON",
+            target->bootable
+                ? "PROGRAM WILL BE OVERWRITTEN."
+                : "THIS DISK WILL BE WRITTEN.",
+            target->bootable
+                ? "PRESS INSTALL TO OVERWRITE."
+                : "IT WILL BOOT FIRST AFTER.",
         };
-        draw_lines(body_x, body_y, lines, 8, COL_TEXT);
+        draw_lines(body_x, body_y, lines, 9, COL_TEXT);
         add_button("INSTALL", ACT_INSTALL, 1);
         add_button("< BACK", ACT_BACK, 0);
         break;
@@ -618,16 +646,20 @@ static void draw(void) {
         char done_line[48];
         char *dend = append_text(done_line, "DISK ");
         dend = append_number(dend, (uint64_t)target_slot);
-        append_text(dend, " WILL BOOT");
+        append_text(dend, " WILL BOOT FIRST");
         const char *lines[] = {
             "INSTALLATION COMPLETE.",
             "",
-            done_line,
-            "ON THE NEXT RESTART.",
+            boot_order_updated ? "BOOT ORDER UPDATED."
+                               : "BOOT ORDER NOT UPDATED.",
+            boot_order_updated ? done_line
+                               : "USE F12 OR SETUP TO BOOT",
+            boot_order_updated ? "ON THE NEXT RESTART."
+                               : "THE INSTALLED DISK.",
             "",
             "PRESS REBOOT TO CONTINUE.",
         };
-        draw_lines(body_x, body_y, lines, 6, COL_TEXT);
+        draw_lines(body_x, body_y, lines, 7, COL_TEXT);
         add_button("REBOOT", ACT_REBOOT, 1);
         break;
     }
@@ -685,10 +717,67 @@ static int install_step(int ok) {
     return 1;
 }
 
+
+// Find NVRAM (bus class 8) through the KazuPC Bus device list.
+static volatile uint32_t *find_nvram(void) {
+    if (BUS[0] != 0x4b425553u || BUS[1] != 1) // magic, version
+        return 0;
+    uint32_t count = BUS[2];
+    if (count > 2047)
+        count = 2047;
+    for (uint32_t i = 0; i < count; i++) {
+        volatile uint32_t *record = BUS + 8 + i * 8; // 32-byte records
+        if (record[1] != 8)                          // class: NVRAM
+            continue;
+        uint64_t base = (uint64_t)record[4] | ((uint64_t)record[5] << 32);
+        uint64_t size = (uint64_t)record[6] | ((uint64_t)record[7] << 32);
+        if (base && size >= 8)
+            return (volatile uint32_t *)(uintptr_t)base;
+    }
+    return 0;
+}
+
+// Move the target slot to the front of the saved boot order,
+// preserving the relative order of the other slots. NVRAM word 1
+// (offset 4) holds eight 3-bit slot numbers in priority order in
+// bits 0-23 with a 0x4B magic byte in bits 24-31; word 0 (boot
+// delay/logo) is left untouched. A plain MMIO write persists
+// synchronously on the host. Returns 1 when the new order was
+// written and read back.
+static int update_boot_order(void) {
+    volatile uint32_t *nvram = find_nvram();
+    if (!nvram)
+        return 0;
+    int order[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+    uint32_t word = nvram[1];
+    if ((word >> 24) == 0x4b) {
+        int seen = 0;
+        int valid = 1;
+        for (int i = 0; i < 8; i++) {
+            order[i] = (int)((word >> (3 * i)) & 7);
+            if (seen & (1 << order[i]))
+                valid = 0;
+            seen |= 1 << order[i];
+        }
+        if (!valid || seen != 0xff)
+            for (int i = 0; i < 8; i++)
+                order[i] = i;
+    }
+    uint32_t next = 0x4b000000u | (uint32_t)target_slot;
+    int position = 1;
+    for (int i = 0; i < 8; i++) {
+        if (order[i] == target_slot)
+            continue;
+        next |= (uint32_t)order[i] << (3 * position++);
+    }
+    nvram[1] = next;
+    return nvram[1] == next;
+}
+
 static void run_install(void) {
     screen = INSTALLING;
     uint64_t sectors = (sizeof(payload) + 511) / 512;
-    progress_total = (int)sectors + 2; // boot record + payload + flush
+    progress_total = (int)sectors + 3; // record + payload + flush + boot order
     progress_done = 0;
     draw();
 
@@ -711,6 +800,13 @@ static void run_install(void) {
         ok = install_step(ok) && kpsc_write(1 + s, staging);
     }
     ok = install_step(ok) && kpsc_flush();
+    boot_order_updated = 0;
+    if (ok) {
+        // The payload is safely on disk; a boot-order failure does
+        // not fail the install, it is reported on the done screen.
+        install_step(1);
+        boot_order_updated = update_boot_order();
+    }
     if (ok) {
         progress_done = progress_total;
         wait_vsync();
