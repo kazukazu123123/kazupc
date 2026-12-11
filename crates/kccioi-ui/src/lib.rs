@@ -458,6 +458,34 @@ pub fn release_mouse() {
     }
 }
 
+/// Wait until every keyboard key and mouse button is released.
+///
+/// Firmware hands off to a guest whose input edge state starts
+/// cleared, so a key still held from a firmware action (the
+/// Enter that picked a Boot Menu entry, or the click that
+/// booted it) would look like a fresh press to the guest.
+/// Waiting for a fully released input state before the jump
+/// keeps firmware input from leaking into the guest. Pending
+/// input interrupts are acknowledged on the way out for the
+/// same reason.
+pub fn release_input() {
+    // wfi only wakes on interrupts enabled in mie, and the
+    // caller may have masked them before handoff.
+    kazupc_hal::interrupts(true);
+    let keyboard = kazupc_hal::find(2);
+    loop {
+        kazupc_hal::ack();
+        // The keyboard reports 256 HID bits as eight u32 words.
+        let keys_down =
+            keyboard.is_some_and(|base| (0..8).any(|word| kazupc_hal::read(base + 4 * word) != 0));
+        if !keys_down && kazupc_hal::mouse(8) == 0 {
+            kazupc_hal::ack();
+            return;
+        }
+        kazupc_hal::idle()
+    }
+}
+
 mod focus;
 pub use focus::Focus;
 

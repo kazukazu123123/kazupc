@@ -1762,8 +1762,15 @@ extern "C" fn boot() -> usize {
 /// Hand the guest a black screen: firmware splash and setup pixels
 /// must not leak into the booted program's framebuffer. Present
 /// only queues a flip, so wait for the vsync that scans the black
-/// frame (and the hidden cursor) out before handing off.
+/// frame (and the hidden cursor) out before handing off. Input
+/// is drained first for the same reason: the Enter or click that
+/// selected the boot entry must not reach the guest as a fresh
+/// press, so handoff waits until all keys and mouse buttons are
+/// released. This covers every boot path (normal order, Setup,
+/// F12 and Setup Boot Menus, and the no-bootable screen), since
+/// they all funnel through here.
 fn clear_screen(ui: &Ui) {
+    kccioi_ui::release_input();
     ui.rect(0, 0, ui.display.width, ui.display.height, 0xff000000);
     if let Some(a) = kazupc_hal::find(5) {
         kazupc_hal::write(a + 28, 0);
