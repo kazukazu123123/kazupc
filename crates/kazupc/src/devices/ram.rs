@@ -12,6 +12,10 @@ impl Ram {
         })
     }
 
+    pub(crate) fn store(&self) -> Arc<RamStore> {
+        Arc::clone(&self.store)
+    }
+
     pub fn region(&self) -> Region {
         Region::ram("ram", Arc::clone(&self.store))
     }

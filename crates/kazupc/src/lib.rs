@@ -1,5 +1,6 @@
 mod cpu;
 mod devices;
+mod hart;
 mod machine;
 mod smp;
 pub use cpu::{CpuSnapshot, format_crash_report, trap_cause_name};
@@ -17,6 +18,7 @@ pub use devices::interrupt::InterruptSignal;
 pub use devices::metrics::Metrics;
 pub use devices::nvram::{NVRAM_SIZE, Nvram};
 pub use devices::rtc::{RTC_SIZE, Rtc};
+pub use hart::{HartMetrics, LimiterDecision, MachineMetrics, SpeedLimiter};
 pub use machine::*;
 pub use rsemu_core::BusError;
 pub use rsemu_core::exec::{Access, Exit, ExitReason};

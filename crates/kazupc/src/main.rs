@@ -48,7 +48,12 @@ fn fmt_mips(v: f64) -> String {
 
 /// Render a CPU snapshot as fixed-width text for the CPU State window.
 #[cfg(windows)]
-fn format_cpu_state(snapshot: &CpuSnapshot, steps: usize, state: State) -> String {
+fn format_cpu_state(
+    snapshot: &CpuSnapshot,
+    steps: usize,
+    state: State,
+    metrics: &kazupc::MachineMetrics,
+) -> String {
     const ABI: [&str; 32] = [
         "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3", "a4",
         "a5", "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3", "t4",
@@ -78,6 +83,33 @@ fn format_cpu_state(snapshot: &CpuSnapshot, steps: usize, state: State) -> Strin
         snapshot.mcause,
         snapshot.mtval,
     );
+    out += &format!(
+        "total   {:.2} MIPS  busy {:.1}%  running {} waiting {} stopped {}\n",
+        metrics.total_mips(),
+        metrics.average_busy_percent,
+        metrics.running_harts,
+        metrics.waiting_harts,
+        metrics.stopped_harts,
+    );
+    out += "hart state    MIPS    busy%   wfi%  throttle%  limit MIPS  instructions\n";
+    for hart in &metrics.harts {
+        out += &format!(
+            "{:<4} {:<8?} {:>7.2} {:>6.1} {:>6.1} {:>9.1} {:>11} {:>13}\n",
+            hart.hart_id,
+            hart.state,
+            hart.mips(),
+            hart.busy_percent,
+            hart.wfi_percent,
+            hart.throttle_percent,
+            if hart.limit_ips == 0 {
+                "unlimited".to_string()
+            } else {
+                format!("{:.2}", hart.limit_ips as f64 / 1_000_000.0)
+            },
+            hart.instructions,
+        );
+    }
+    out += "\n";
     for i in 0..16 {
         out += &format!(
             "x{:<2} {:<4} {:#018x}   x{:<2} {:<4} {:#018x}\n",
@@ -150,7 +182,7 @@ struct App {
     // Latest boot-hart snapshot from the worker, shown by the Windows
     // CPU State window.
     #[allow(dead_code)]
-    cpu_state: Arc<Mutex<Option<(CpuSnapshot, usize, State)>>>,
+    cpu_state: Arc<Mutex<Option<(CpuSnapshot, usize, State, kazupc::MachineMetrics)>>>,
     // Latest crash report (step count, text) from the worker; the CPU
     // State window opens automatically when a new one appears.
     #[allow(dead_code)]
@@ -421,8 +453,8 @@ impl App {
             "machine.speed" => {
                 self.uncapture();
                 if let Some(value) = tinyfiledialogs::input_box(
-                    "CPU speed",
-                    "MIPS (0 = Unlimited):",
+                    "CPU Speed per Hart",
+                    "MIPS per hart (0 = Unlimited):",
                     &format!("{}", self.speed as f64 / 1_000_000.0),
                 ) {
                     if let Ok(n) = value.trim().parse::<f64>() {
@@ -442,7 +474,7 @@ impl App {
                             if !self.speed_from_cli {
                                 if let Err(e) = host_config::write_speed(self.speed) {
                                     tinyfiledialogs::message_box_ok(
-                                        "CPU speed",
+                                        "CPU Speed per Hart",
                                         &format!(
                                             "Speed applied, but could not be saved to {}: {e}",
                                             host_config::CONFIG_FILE
@@ -701,14 +733,14 @@ impl App {
         let actual = self.actual_ips.load(Ordering::Relaxed) as f64 / 1_000_000.0;
         let cpu = if self.speed == 0 {
             format!(
-                "CPU: {} MIPS  {} fps (present {})",
+                "CPU: {} MIPS total (unlimited per hart)  {} fps (present {})",
                 fmt_mips(actual),
                 self.fps.load(Ordering::Relaxed),
                 self.present_fps.load(Ordering::Relaxed)
             )
         } else {
             format!(
-                "CPU: {} / {} MIPS  {} fps (present {})",
+                "CPU: {} MIPS total ({} MIPS/hart)  {} fps (present {})",
                 fmt_mips(actual),
                 fmt_mips(self.speed as f64 / 1_000_000.0),
                 self.fps.load(Ordering::Relaxed),
@@ -808,7 +840,7 @@ impl ApplicationHandler for App {
                     CheckMenuItem::with_id("machine.running", "Running", true, true, None);
                 let reset = MenuItem::with_id("machine.reset", "Reset...", true, None);
                 let exit = MenuItem::with_id("machine.exit", "Exit...", true, None);
-                let speed = MenuItem::with_id("machine.speed", "CPU Speed...", true, None);
+                let speed = MenuItem::with_id("machine.speed", "CPU Speed per Hart...", true, None);
                 let cpu_state = MenuItem::with_id("machine.cpu_state", "CPU State...", true, None);
                 let machine = Submenu::with_items(
                     "Machine",
@@ -1093,13 +1125,13 @@ impl ApplicationHandler for App {
         if let Some((view, _)) = &self.cpu_window {
             if Instant::now() >= self.cpu_next_update {
                 self.cpu_next_update = Instant::now() + Duration::from_millis(200);
-                if let Some((snapshot, steps, state)) = *self.cpu_state.lock().unwrap() {
+                if let Some((snapshot, steps, state, metrics)) = &*self.cpu_state.lock().unwrap() {
                     let mut text = String::new();
                     if let Some((_, report)) = &*self.crash_report.lock().unwrap() {
                         text += report;
                         text += "\n";
                     }
-                    text += &format_cpu_state(&snapshot, steps, state);
+                    text += &format_cpu_state(snapshot, *steps, *state, metrics);
                     let _ = view.evaluate_script(&format!(
                         "document.getElementById('s').textContent = `{text}`"
                     ));
@@ -1539,8 +1571,6 @@ fn main() -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         cpu.start();
         let mut sample = Instant::now();
-        let mut busy = Duration::ZERO;
-        let mut last_steps = 0usize;
         let mut last_generation = 0u64;
         while !worker_shutdown.load(Ordering::Acquire) {
             while let Ok(command) = command_rx.try_recv() {
@@ -1576,12 +1606,8 @@ fn main() -> Result<(), String> {
                 if cpu.is_waiting() {
                     cpu.wait_for_work(Duration::from_millis(16));
                 }
-                cpu.tick(if cpu.speed() == 0 {
-                    10000
-                } else {
-                    (cpu.speed() / 100).clamp(1, 10000) as usize
-                });
-                busy += cpu.take_exec_time();
+                cpu.tick(10000);
+                let _ = cpu.take_exec_time();
                 // Guest-initiated reset/shutdown: the machine has
                 // already reset inside tick; reload the config now,
                 // before any further guest execution.
@@ -1602,18 +1628,13 @@ fn main() -> Result<(), String> {
                 std::thread::sleep(Duration::from_millis(10));
             }
             if sample.elapsed() >= Duration::from_millis(500) {
+                let metrics = cpu.machine_metrics();
                 shared.metrics.busy.store(
-                    (busy.as_secs_f64() / sample.elapsed().as_secs_f64() * 10000.0).min(10000.0)
-                        as u64,
+                    (metrics.average_busy_percent * 100.0).min(10000.0) as u64,
                     Ordering::Relaxed,
                 );
                 let steps = cpu.total_steps();
-                worker_ips.store(
-                    (steps.saturating_sub(last_steps) as f64 / sample.elapsed().as_secs_f64())
-                        as u64,
-                    Ordering::Relaxed,
-                );
-                last_steps = steps;
+                worker_ips.store(metrics.total_ips as u64, Ordering::Relaxed);
                 let generation = worker_frames_sample
                     .0
                     .lock()
@@ -1628,8 +1649,8 @@ fn main() -> Result<(), String> {
                 );
                 last_generation = generation;
                 sample = Instant::now();
-                busy = Duration::ZERO;
-                *worker_cpu_state.lock().unwrap() = Some((cpu.cpu_snapshot(), steps, cpu.state()));
+                *worker_cpu_state.lock().unwrap() =
+                    Some((cpu.cpu_snapshot(), steps, cpu.state(), metrics));
                 *worker_crash_report.lock().unwrap() = cpu.last_exit().map(|exit| {
                     let instruction = cpu
                         .read_memory(exit.pc, 4)

@@ -1,6 +1,7 @@
-use rsemu_core::Width;
 use rsemu_core::exec::{Exit, ExitReason};
-use rsemu_core::space::{AccessCache, AddressSpace, MemAttrs};
+use rsemu_core::space::{AccessCache, AddressSpace, MemAttrs, MonitorSlot, RamStore};
+use rsemu_core::{Endian, Width};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Point-in-time view of a hart for the CPU State window: integer
@@ -34,6 +35,16 @@ struct BriskCore {
     ram_size: u64,
     /// Retains resolved RAM mappings across execution slices.
     accesses: AccessCache,
+    /// Shared system RAM store, for atomic RMW via host CAS.
+    ram_store: Arc<RamStore>,
+    /// This hart's slot in the address space's exclusive monitor
+    /// (8-byte reservation granule), for LR/SC.
+    monitor: Option<MonitorSlot>,
+    /// Shared instruction-cache generation: bumped by any hart's
+    /// fence.i; a hart whose seen generation is stale invalidates
+    /// its decoded-block cache before running.
+    icache_gen: Arc<AtomicU64>,
+    seen_icache_gen: u64,
     /// Host-driven interrupt pending mask, in mip bit positions.
     /// The machine asserts/deasserts individual lines; brisk takes a
     /// whole replacement mask, so the current state is tracked here.
@@ -53,18 +64,28 @@ struct BriskCore {
 /// the byte-access path, including MMIO callbacks and accesses that
 /// straddle the end of RAM.
 ///
+/// Atomics: AMO and PTE A/D updates are host compare-exchange
+/// operations on the RAM cells themselves (`RamStore::update_value`),
+/// so they are atomic against plain stores from other harts and
+/// DMA. LR/SC use the address space's exclusive monitor (every
+/// store through the space breaks reservations). AMO/LR/SC to
+/// non-RAM addresses fault, as the architecture requires for
+/// regions without atomic support. `fence` is a full host fence;
+/// `fence.i` bumps a shared generation so sibling harts drop stale
+/// decoded blocks before their next run slice.
+///
 /// Known semantic gaps, documented in docs/architecture.md: brisk's
 /// bus trait does not distinguish instruction fetch from data reads,
-/// so fetch permission is not checked separately; AMO/LR/SC are
-/// read-modify-write sequences over the bus rather than
-/// monitor-backed atomics, so cross-hart atomicity is not
-/// guaranteed; and exceptions vector into the guest when a trap
-/// vector is installed, surfacing to the machine only when the
-/// guest has no handler.
+/// so fetch permission is not checked separately; and exceptions
+/// vector into the guest when a trap vector is installed, surfacing
+/// to the machine only when the guest has no handler.
 struct SpaceBus<'a> {
     space: &'a AddressSpace,
     accesses: &'a mut AccessCache,
     ram_size: u64,
+    ram_store: &'a RamStore,
+    monitor: Option<&'a MonitorSlot>,
+    icache_gen: &'a AtomicU64,
 }
 
 impl SpaceBus<'_> {
@@ -106,6 +127,148 @@ impl brisk::Bus for SpaceBus<'_> {
             .write_bytes(addr, &buf[..size as usize], attrs)
             .map_err(|_| brisk::BusError::AccessFault)
     }
+
+    fn atomic_rmw(
+        &mut self,
+        addr: u64,
+        size: u8,
+        op: brisk::AtomicOp,
+        operand: u64,
+        order: brisk::MemOrder,
+    ) -> Result<u64, brisk::BusError> {
+        if !self.in_ram(addr, size) {
+            return Err(brisk::BusError::AccessFault);
+        }
+        let width = Width::from_bytes(u64::from(size)).ok_or(brisk::BusError::AccessFault)?;
+        order.fence_before();
+        // Break reservations on both sides of the transfer, like a
+        // plain store through the space.
+        self.space.monitor().note_store(addr, u64::from(size));
+        let updated = self
+            .ram_store
+            .update_value(addr, width, Endian::Little, |old| {
+                op.compute(old, operand, size)
+            })
+            .map_err(|_| brisk::BusError::AccessFault)?;
+        let old = match updated {
+            Some(old) => old,
+            None => {
+                // Host cannot CAS this width/alignment: fall back to
+                // a bus-locked read-modify-write (atomic against
+                // other atomics; a racing plain store can still
+                // interleave, the documented rsemu residual).
+                let _guard = self.space.bus_lock().acquire();
+                let attrs = MemAttrs::default().with_secure(true).with_privileged(true);
+                let old = self
+                    .accesses
+                    .load(self.space, addr, width, attrs)
+                    .map_err(|_| brisk::BusError::AccessFault)?;
+                self.accesses
+                    .write(
+                        self.space,
+                        addr,
+                        width,
+                        op.compute(old, operand, size),
+                        attrs,
+                    )
+                    .map_err(|_| brisk::BusError::AccessFault)?;
+                old
+            }
+        };
+        self.space.monitor().note_store(addr, u64::from(size));
+        order.fence_after();
+        Ok(old)
+    }
+
+    fn load_reserved(
+        &mut self,
+        addr: u64,
+        size: u8,
+        order: brisk::MemOrder,
+    ) -> Result<u64, brisk::BusError> {
+        if !self.in_ram(addr, size) {
+            return Err(brisk::BusError::AccessFault);
+        }
+        // Reserve before reading, so a concurrent store cannot slip
+        // between the read and the reservation.
+        if let Some(monitor) = self.monitor {
+            monitor.reserve(addr);
+        }
+        let result = self.read(addr, size);
+        if result.is_err()
+            && let Some(monitor) = self.monitor
+        {
+            monitor.clear();
+        }
+        order.fence_after();
+        result
+    }
+
+    fn store_conditional(
+        &mut self,
+        addr: u64,
+        size: u8,
+        value: u64,
+        order: brisk::MemOrder,
+    ) -> Result<bool, brisk::BusError> {
+        if !self.in_ram(addr, size) {
+            return Err(brisk::BusError::AccessFault);
+        }
+        let Some(monitor) = self.monitor else {
+            return Ok(false);
+        };
+        if !monitor.holds() {
+            monitor.clear();
+            return Ok(false);
+        }
+        let width = Width::from_bytes(u64::from(size)).ok_or(brisk::BusError::AccessFault)?;
+        order.fence_before();
+        // CAS on the value, re-checking the reservation on every
+        // retry: a plain store that changed the value makes the CAS
+        // fail and the retry observe the broken reservation. (A
+        // same-value plain store racing the final CAS is the
+        // documented rsemu residual.)
+        let mut success = false;
+        let updated = self
+            .ram_store
+            .update_value(addr, width, Endian::Little, |old| {
+                if monitor.holds() {
+                    success = true;
+                    value
+                } else {
+                    success = false;
+                    old
+                }
+            })
+            .map_err(|_| brisk::BusError::AccessFault)?;
+        if updated.is_none() {
+            let _guard = self.space.bus_lock().acquire();
+            if !monitor.holds() {
+                monitor.clear();
+                return Ok(false);
+            }
+            let attrs = MemAttrs::default().with_secure(true).with_privileged(true);
+            self.accesses
+                .write(self.space, addr, width, value, attrs)
+                .map_err(|_| brisk::BusError::AccessFault)?;
+            success = true;
+        }
+        monitor.clear();
+        if success {
+            self.space.monitor().note_store(addr, u64::from(size));
+        }
+        Ok(success)
+    }
+
+    fn reservation_clear(&mut self) {
+        if let Some(monitor) = self.monitor {
+            monitor.clear();
+        }
+    }
+
+    fn fence_i(&mut self) {
+        self.icache_gen.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 pub struct RunResult {
@@ -115,13 +278,27 @@ pub struct RunResult {
 }
 
 impl Cpu {
-    pub fn new(space: Arc<AddressSpace>, reset_vector: u64, id: u64, ram_size: u64) -> Self {
+    pub fn new(
+        space: Arc<AddressSpace>,
+        reset_vector: u64,
+        id: u64,
+        ram_size: u64,
+        ram_store: Arc<RamStore>,
+        icache_gen: Arc<AtomicU64>,
+    ) -> Self {
+        // 8-byte reservation granule (shift 3), RISC-V's minimum.
+        let monitor = MonitorSlot::new(space.clone(), 3);
+        let seen_icache_gen = icache_gen.load(Ordering::SeqCst);
         Self {
             core: Mutex::new(BriskCore {
                 hart: brisk::Hart::with_config(id, reset_vector, brisk::Config::rv64gc()),
                 space,
                 ram_size,
                 accesses: AccessCache::new(),
+                ram_store,
+                monitor,
+                icache_gen,
+                seen_icache_gen,
                 irq_mask: 0,
             }),
         }
@@ -162,11 +339,20 @@ impl Cpu {
 
     pub fn run(&self, max_steps: usize) -> RunResult {
         let mut core = self.core.lock().unwrap();
+        let generation = core.icache_gen.load(Ordering::SeqCst);
+        if generation != core.seen_icache_gen {
+            core.seen_icache_gen = generation;
+            core.hart.invalidate_cache();
+        }
         let BriskCore {
             hart,
             space,
             ram_size,
             accesses,
+            ram_store,
+            monitor,
+            icache_gen,
+            seen_icache_gen,
             ..
         } = &mut *core;
         let result = hart.run(
@@ -174,9 +360,13 @@ impl Cpu {
                 space,
                 ram_size: *ram_size,
                 accesses,
+                ram_store,
+                monitor: monitor.as_ref(),
+                icache_gen,
             },
             max_steps as u64,
         );
+        *seen_icache_gen = icache_gen.load(Ordering::SeqCst);
         // Map brisk exits onto the rsemu-core exit shape the machine
         // consumes. `Wfi` is not an exit at this layer: the machine
         // polls `is_waiting`. Ecall/ebreak/trap only surface from

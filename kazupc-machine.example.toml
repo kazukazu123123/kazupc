@@ -13,8 +13,8 @@
 cores = 1
 # Boot-core step limit per second. 0 means unlimited, which is the
 # fastest the host can run. A nonzero value paces execution, for
-# example speed = 10000000 limits the boot core to about 10 MIPS.
-# The Machine > CPU Speed menu writes this value back immediately
+# example speed = 10000000 limits every hart to about 10 MIPS each.
+# The Machine > CPU Speed per Hart menu writes this value back immediately
 # (unless --speed/--max overrides it for the session).
 speed = 0
 # Guest RAM size in MiB, 1-4096, mapped at address 0.
