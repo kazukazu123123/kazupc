@@ -35,13 +35,13 @@ DMA targets are restricted to RAM (not VRAM or device MMIO), with 4-byte aligned
 
 ## Host disk management
 
-`kazupc --disk system.kvd --disk data.kvd` assigns disks to slots 0 and 1, in command-line order, with a maximum of 8 disks.
+Slot 0 is the fixed internal disk: `internal.kvd` in the working directory, created at 64 MiB on first run and always mounted. It cannot be inserted or ejected from the Disk menu. `kazupc --disk installer.kvd --disk data.kvd` assigns removable disks to slots 1 and 2, in command-line order, with a maximum of 7 removable disks.
 
 The Windows **Disk** menu offers **Create Disk...** (size in MiB) and **Manage Disks** (native submenus with Insert and Eject for slots 0 through 7). Create only writes an image; it doesn't attach it. Insertions and ejections are queued; the active machine continues to see its existing disks until a machine reset (host menu or guest firmware/OS). Reset reopens and validates the selected images, flushes previous disks and applies all pending slot changes. Failed opens preserve the prior configuration and are reported in a host dialog. Disk paths cannot be assigned to more than one slot.
 
 ## KCCIOI disk boot
 
-After its boot splash (with F2 to enter setup), KCCIOI first respects any raw host-loaded guest program, then scans mounted KPSC disk slots 0–7. It reads sector 0 and checks for an 8-byte `KZBOOT01` record. If found and valid, it uses KPSC DMA to load the payload and jumps to the entry address. If no valid bootable image is found, it shows the No bootable device screen and the count of mounted disks. The Setup System page also reports mounted disks.
+After its boot splash (with F2 to enter setup), KCCIOI scans mounted KPSC disk slots 0-7 in order (internal disk first, then removable media). It reads sector 0 and checks for an 8-byte `KZBOOT01` record. If found and valid, it uses KPSC DMA to load the payload and jumps to the entry address. If no valid bootable image is found, it shows the No bootable device screen and the count of mounted disks. The Setup System page also reports mounted disks.
 
 Sector 0 boot record (all integer fields are little-endian u64):
 

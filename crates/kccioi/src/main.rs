@@ -184,18 +184,19 @@ fn setup(ui: &Ui, mut d: u32, mut l: bool) -> ! {
             .as_ref()
             .map_or(hover.is_some(), |m| m.hover(input.x, input.y));
         cursor.show(ui, input.x, input.y, hand);
+        // The cursor is a hardware plane composited at capture, so
+        // pointer motion alone needs no present; only UI damage does.
         if dirty && damage.is_none() {
             kazupc_hal::present();
-        } else {
-            let r = old_cursor.union(cursor.bounds());
-            let r = if dirty { r.union(damage.unwrap()) } else { r };
+        } else if dirty {
+            let r = old_cursor.union(cursor.bounds()).union(damage.unwrap());
             kazupc_hal::present_rect(r.x, r.y, r.w, r.h);
         }
         old_cursor = cursor.bounds();
         let e = if animation.active(kazupc_hal::timer())
             || progress != animation.value(kazupc_hal::timer())
         {
-            input.wait_until(kazupc_hal::timer() + 16_000)
+            input.wait_frame()
         } else {
             input.wait()
         };
@@ -398,15 +399,33 @@ extern "C" fn boot() -> usize {
     wait(&ui, d, l, d as u64 * 1000000);
     kazupc_hal::ack();
     kazupc_hal::interrupts(false);
-    if kazupc_hal::read(kazupc_hal::BUS + 16) != 0 {
-        return 0;
-    }
+    // Boot order: internal disk (slot 0), then removable media
+    // (slots 1-7). find_boot_entry scans slots in order.
     if let Some(entry) = disk_boot::find_boot_entry() {
+        clear_screen(&ui);
         return entry;
     }
     no_boot(&ui);
 }
 
+/// Hand the guest a black screen: firmware splash and setup pixels
+/// must not leak into the booted program's framebuffer. Present
+/// only queues a flip, so wait for the vsync that scans the black
+/// frame (and the hidden cursor) out before handing off.
+fn clear_screen(ui: &Ui) {
+    ui.rect(0, 0, ui.display.width, ui.display.height, 0xff000000);
+    if let Some(a) = kazupc_hal::find(5) {
+        kazupc_hal::write(a + 28, 0);
+    }
+    kazupc_hal::interrupts(true);
+    kazupc_hal::ack_mask(8);
+    kazupc_hal::present();
+    while kazupc_hal::pending() & 8 == 0 {
+        kazupc_hal::idle();
+    }
+    kazupc_hal::ack_mask(8);
+    kazupc_hal::interrupts(false);
+}
 fn no_boot(ui: &Ui) -> ! {
     ui.rect(0, 0, ui.display.width, ui.display.height, 0xff101820);
     ui.text(24, 24, "No bootable device", 0xffffffff);

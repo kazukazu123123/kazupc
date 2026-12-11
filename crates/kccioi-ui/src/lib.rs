@@ -266,9 +266,19 @@ impl Input {
         }
     }
     pub fn wait(&mut self) -> Event {
-        self.wait_until(u64::MAX)
+        self.wait_inner(u64::MAX, false)
+    }
+    /// Wait for input or the next display 0 vsync, whichever first.
+    /// Animation paced this way presents on the refresh grid
+    /// instead of a free-running timer that judders against it.
+    pub fn wait_frame(&mut self) -> Event {
+        kazupc_hal::ack_mask(8);
+        self.wait_inner(u64::MAX, true)
     }
     pub fn wait_until(&mut self, deadline: u64) -> Event {
+        self.wait_inner(deadline, false)
+    }
+    fn wait_inner(&mut self, deadline: u64, vsync: bool) -> Event {
         kazupc_hal::deadline(deadline);
         let keys = [
             82, 81, 80, 79, 40, 41, 43, 42, 76, 44, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
@@ -276,13 +286,26 @@ impl Input {
             39,
         ];
         loop {
+            let frame = vsync && kazupc_hal::pending() & 8 != 0;
             kazupc_hal::ack();
-            let x = kazupc_hal::mouse(0) as i32;
-            let y = kazupc_hal::mouse(4) as i32;
-            let down = kazupc_hal::mouse(8) & 1 != 0;
+            // The firmware UI lives on display 0: pointer input over
+            // another display must not move its cursor or click it.
+            let on_display0 = kazupc_hal::mouse(16) == 0;
+            let x = if on_display0 {
+                kazupc_hal::mouse(0) as i32
+            } else {
+                self.x
+            };
+            let y = if on_display0 {
+                kazupc_hal::mouse(4) as i32
+            } else {
+                self.y
+            };
+            let down = on_display0 && kazupc_hal::mouse(8) & 1 != 0;
             let click = down && !self.down;
             let changed = down != self.down;
-            let wheel = kazupc_hal::mouse(12) as i32;
+            let wheel_read = kazupc_hal::mouse(12) as i32;
+            let wheel = if on_display0 { wheel_read } else { 0 };
             let moved = x != self.x || y != self.y;
             self.x = x;
             self.y = y;
@@ -295,7 +318,8 @@ impl Input {
             }
             let edges = mask & !self.held;
             self.held = mask;
-            if moved
+            if frame
+                || moved
                 || changed
                 || wheel != 0
                 || edges != 0

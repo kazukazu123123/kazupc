@@ -5,7 +5,7 @@ pub struct Animation {
     start: u64,
 }
 impl Animation {
-    pub const DURATION: u64 = 150_000;
+    pub const DURATION: u64 = 240_000;
     pub const fn new() -> Self {
         Self {
             from: 0,

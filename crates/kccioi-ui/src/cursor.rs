@@ -68,6 +68,7 @@ impl Cursor {
         crate::Rect::new(self.x, self.y, 0, 0)
     }
     pub fn hide(&mut self, _: &Ui) {
+        self.shape = None;
         if let Some(a) = kazupc_hal::find(5) {
             kazupc_hal::write(a + 28, 0);
         }
@@ -76,7 +77,11 @@ impl Cursor {
         let Some(a) = kazupc_hal::find(5) else {
             return;
         };
-        self.x = x - if hand { 5 } else { 0 };
+        let nx = x - if hand { 5 } else { 0 };
+        if self.shape == Some(hand) && self.x == nx && self.y == y {
+            return;
+        }
+        self.x = nx;
         self.y = y;
         if self.shape != Some(hand) {
             let shape = if hand { &HAND } else { &ARROW };

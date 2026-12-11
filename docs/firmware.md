@@ -1,6 +1,6 @@
 # Firmware
 
-KCCIOI is no_std Rust linked at 0x100000000. Host build.rs compiles it and embeds ROM. Startup sets stack, calls boot, jumps to zero on normal handoff. General BSS initialization is not guaranteed.
+KCCIOI is no_std Rust linked at 0x100000000. Host build.rs compiles it and embeds ROM. Startup sets stack, calls boot, jumps to zero on normal handoff. Before handing off to a guest or disk boot entry, firmware clears VRAM to black and presents it, so splash and setup pixels never leak into the booted program. General BSS initialization is not guaranteed.
 
 F2 setup: boot delay 2–5 seconds and logo are persisted. Processor, core count, RAM and device count are informational. No demonstration rows are included. Setup uses a flat gray sidebar with Main (boot settings) and System (read-only hardware information). Tab moves focus, arrows change selection or values, and Enter activates the focused control. Boot delay uses a ComboBox: Enter opens it, Up/Down highlight options, Enter commits, and Escape cancels. Boot logo uses a CheckBox. Mouse presses activate controls immediately. Mouse controls activate on press. Save and discard remain fixed. The current pages fit without scrolling.
 
