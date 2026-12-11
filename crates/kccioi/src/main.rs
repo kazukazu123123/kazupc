@@ -36,27 +36,46 @@ type BootOrder = [u32; 8];
 
 const DEFAULT_BOOT_ORDER: BootOrder = [0, 1, 2, 3, 4, 5, 6, 7];
 
-/// Saturation point for the debug fake-device count: growth
-/// stops here instead of overflowing, however long the list
-/// stays open.
-const FAKE_COUNT_MAX: u64 = u64::MAX / 2;
-
 /// Cap for scrollable content heights in pixels. Scroll
 /// offsets feed the i64 Ui offset and the accordion height
 /// animates in i64 8-bit fixed point, so heights stay below
 /// i64::MAX / 256 with headroom for the fixed chrome added
-/// around them; without the cap, rows * 20 saturates at
-/// u64::MAX and adding the page base height wraps back to a
-/// small value, which made the scrollbar vanish at the
-/// maximum fake-device count.
+/// around them.
 const CONTENT_H_MAX: u64 = i64::MAX as u64 / 256 - 4096;
 
+/// Height of one two-column device-list row.
+const DEVICE_ROW_H_PX: u64 = 20;
+
+/// System-page content height with the device list closed,
+/// measured from the content viewport top (288 - 42).
+const SYSTEM_CONTENT_BASE_H_PX: u64 = 246;
+
+/// Largest total (real plus fake) device count whose list
+/// still fits the layout exactly: every row's height plus
+/// the fixed System-page base stays within CONTENT_H_MAX,
+/// so no height ever saturates and the scrollbar's bottom
+/// is the true bottom, with the last row and the Mounted
+/// disks row below it fully reachable. Capping the fake
+/// count at u64::MAX / 2 instead made the capped content
+/// height far shorter than the real row stack, so even at
+/// maximum scroll the last rows and Mounted disks sat far
+/// below the viewport.
+const TOTAL_DEVICES_MAX: u64 = (CONTENT_H_MAX - SYSTEM_CONTENT_BASE_H_PX) / DEVICE_ROW_H_PX * 2;
+
+/// Saturation point for the debug fake-device count when no
+/// real devices are present; setup subtracts the real
+/// device count so the total never exceeds
+/// TOTAL_DEVICES_MAX.
+const FAKE_COUNT_MAX: u64 = TOTAL_DEVICES_MAX;
+
 /// Full height of the two-column device list, capped so the
-/// layout arithmetic around it can never overflow.
+/// layout arithmetic around it can never overflow. Totals
+/// above TOTAL_DEVICES_MAX cannot occur through the fake
+/// growth path; the cap only guards the arithmetic itself.
 const fn device_list_height_px(total_devices: u64) -> u64 {
     let rows = total_devices / 2 + total_devices % 2;
     let rows = if rows == 0 { 1 } else { rows };
-    let height = rows.saturating_mul(20);
+    let height = rows.saturating_mul(DEVICE_ROW_H_PX);
     if height > CONTENT_H_MAX {
         CONTENT_H_MAX
     } else {
@@ -75,12 +94,29 @@ const fn content_height_px(base: u64, extra: u64) -> u64 {
     }
 }
 
-// At the fake-device maximum the content height must pin at
-// the cap (so max_scroll stays huge and the scrollbar stays
-// visible), never wrap to a small value.
-const _: () = assert!(device_list_height_px(FAKE_COUNT_MAX + 11) == CONTENT_H_MAX);
-const _: () =
-    assert!(content_height_px(246, device_list_height_px(FAKE_COUNT_MAX + 11)) == CONTENT_H_MAX);
+// At the total-device maximum the list height plus the
+// System-page base must fit under the cap without
+// saturating (leaving less than one row of slack), so
+// max_scroll reaches the true bottom instead of a capped
+// height shorter than the row stack.
+const _: () = assert!(
+    device_list_height_px(TOTAL_DEVICES_MAX)
+        == (CONTENT_H_MAX - SYSTEM_CONTENT_BASE_H_PX) / DEVICE_ROW_H_PX * DEVICE_ROW_H_PX
+);
+const _: () = assert!(
+    content_height_px(
+        SYSTEM_CONTENT_BASE_H_PX,
+        device_list_height_px(TOTAL_DEVICES_MAX)
+    ) <= CONTENT_H_MAX
+);
+const _: () = assert!(
+    CONTENT_H_MAX
+        - content_height_px(
+            SYSTEM_CONTENT_BASE_H_PX,
+            device_list_height_px(TOTAL_DEVICES_MAX)
+        )
+        < DEVICE_ROW_H_PX
+);
 const _: () = assert!(CONTENT_H_MAX > 4096);
 
 #[derive(Clone, Copy)]
@@ -344,24 +380,26 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
     // shifts with it in content coordinates. The list is always
     // two columns of 20 px rows; as the total grows (the debug
     // fake devices below can change it while the list is open)
-    // rows are added downward without a height cap, and the
-    // page scrolls to reach them while the count keeps growing.
+    // rows are added downward, and the page scrolls to reach
+    // them while the count keeps growing.
     let device_count = kazupc_hal::device_count();
     let device_row = Rect::new(left, 208, right - left, 32);
     let device_list_top = 242;
     let mut devices_open = false;
     // Animated accordion height in 1/256 pixels. This is i64
     // because the fake-device count (and therefore the list
-    // height) is unbounded; all arithmetic saturates.
+    // height) is astronomical; all arithmetic saturates.
     let mut devices_h = 0i64;
     let mut devices_moving = false;
     // Debug easter egg: expanding the list with Shift held adds
     // fake devices that grow by a factor of 1.2 every 500 ms
-    // without limit for as long as the list stays open. The
-    // count saturates at u64::MAX / 2 so growth can never
-    // overflow; drawing
-    // is clipped to the visible rows regardless. Collapsing the
+    // for as long as the list stays open. Growth stops at the
+    // largest total the page layout can represent exactly
+    // (TOTAL_DEVICES_MAX minus the real devices), so the
+    // scrollbar bottom stays the true bottom; drawing is
+    // clipped to the visible rows regardless. Collapsing the
     // list removes them; a normal expand never creates any.
+    let fake_count_max = FAKE_COUNT_MAX.saturating_sub(device_count as u64);
     let mut fake_count = 0u64;
     let mut fake_next = 0u64;
     let buttons = [
@@ -503,13 +541,13 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             && dialog.is_none()
             && devices_open
             && fake_count > 0
-            && fake_count < FAKE_COUNT_MAX
+            && fake_count < fake_count_max
             && frame_now >= fake_next
         {
             // ceil(count * 1.2), at least +1, saturating.
             fake_count = fake_count
                 .saturating_add(fake_count.div_ceil(5))
-                .min(FAKE_COUNT_MAX);
+                .min(fake_count_max);
             fake_next = frame_now.saturating_add(500_000);
             dirty = true;
             damage = None;
@@ -518,8 +556,8 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
         // Fixed two columns; rows grow downward without a
         // height cap in content coordinates, pushing the
         // Mounted disks row down; the page scroll reaches it.
-        // Height arithmetic saturates so an unbounded total
-        // cannot overflow it.
+        // Height arithmetic saturates so an astronomical
+        // total cannot overflow it.
         let device_cols = 2usize;
         let device_rows = total_devices.max(1).div_ceil(device_cols as u64);
         // Full height of the open list, before animation. The
@@ -566,7 +604,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                 (boot_list.y + boot_list.h + 16 - content_top).max(0) as u64,
                 0,
             ),
-            content_height_px((288 - content_top).max(0) as u64, device_layout_h_px),
+            content_height_px(SYSTEM_CONTENT_BASE_H_PX, device_layout_h_px),
         ];
         let viewport_h = (content_bottom - content_top).max(1) as u64;
         let max_scroll = [
@@ -1023,7 +1061,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             && dialog.is_none()
             && devices_open
             && fake_count > 0
-            && fake_count < FAKE_COUNT_MAX
+            && fake_count < fake_count_max
         {
             // Wake when the next fake-device growth is due.
             input.wait_until(fake_next)
