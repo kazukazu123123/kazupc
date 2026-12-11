@@ -1,0 +1,20 @@
+#!/bin/sh
+# Fail the commit if the generated HAL files are stale relative to
+# devices.toml. Enable once per clone with:
+#   git config core.hooksPath .githooks
+# Git for Windows runs this with its bundled sh, so no extra shell
+# is needed there.
+
+set -u
+
+root=$(git rev-parse --show-toplevel 2>/dev/null) ||
+    root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$root" || exit 1
+
+if ! cargo --quiet xtask gen-hal --check; then
+    echo "" >&2
+    echo "pre-commit: generated HAL files are out of date." >&2
+    echo "Run 'cargo xtask gen-hal', stage the regenerated files," >&2
+    echo "then commit again." >&2
+    exit 1
+fi
