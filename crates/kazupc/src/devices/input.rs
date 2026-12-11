@@ -10,6 +10,15 @@ impl Mouse {
     pub(crate) fn reset(&self) {
         *self.state.lock().unwrap() = [0; 9];
     }
+    /// Park the pointer at the display center without raising an
+    /// interrupt. Used at machine construction and on reset, so
+    /// firmware and guests start from the same cursor position.
+    pub(crate) fn center(&self, x: i32, y: i32) {
+        let mut s = self.state.lock().unwrap();
+        s[0] = x;
+        s[1] = y;
+        s[4] = 0;
+    }
     pub(crate) fn connect_interrupt(&self, signal: Arc<InterruptSignal>) {
         *self.signal.lock().unwrap() = Some(signal);
     }

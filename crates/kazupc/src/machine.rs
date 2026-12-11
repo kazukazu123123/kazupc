@@ -70,6 +70,7 @@ pub struct KazuPC {
     bus: Arc<crate::devices::bus::Bus>,
     device_resets: Vec<Box<dyn Fn()>>,
     input_irq: Arc<crate::InterruptSignal>,
+    mouse: Option<Arc<crate::Mouse>>,
     timer: Option<Arc<crate::devices::timer::Timer>>,
     storage: Option<Arc<crate::StorageController>>,
     space: Arc<AddressSpace>,
@@ -148,6 +149,7 @@ impl KazuPC {
             frame_handlers: vec![],
             config,
             input_irq: Arc::default(),
+            mouse: None,
             timer: None,
             storage: None,
             cpu: Cpu::new(space.clone(), RAM_BASE, 0),
@@ -307,6 +309,15 @@ impl KazuPC {
             self.finish(StopReason::Requested);
         }
     }
+    /// Park the mouse at the center of display 0 (or the first
+    /// display) in absolute coordinates.
+    fn center_mouse(&self) {
+        let (Some(mouse), Some(display)) = (&self.mouse, self.displays.values().next()) else {
+            return;
+        };
+        let (width, height) = *display.mode.lock().unwrap();
+        mouse.center(width as i32 / 2, height as i32 / 2);
+    }
     /// Warm reset: retain RAM, ROM and NVRAM; reset built-in devices.
     pub fn reset(&mut self) {
         self.stop();
@@ -319,6 +330,7 @@ impl KazuPC {
             t.reset();
         }
         self.input_irq.reset();
+        self.center_mouse();
         if let Some(s) = &self.system {
             s.take();
         }
@@ -586,6 +598,9 @@ impl KazuPC {
                 present: None,
             },
         );
+        if self.displays.len() == 1 {
+            self.center_mouse();
+        }
         for f in &mut self.display_added {
             f(&info);
         }
@@ -739,6 +754,8 @@ impl KazuPC {
         self.add_device("mouse", address, 36, device.clone())?;
         let reset = device.clone();
         self.device_resets.push(Box::new(move || reset.reset()));
+        self.mouse = Some(device.clone());
+        self.center_mouse();
         Ok(device)
     }
     pub fn add_keyboard(&mut self, address: u64) -> Result<Arc<crate::Keyboard>, String> {
