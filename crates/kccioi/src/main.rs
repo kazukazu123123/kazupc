@@ -104,6 +104,52 @@ fn slot_label(slot: u32) -> &'static str {
     }
 }
 
+/// Slots with a disk present (nonzero capacity). Boot Menu and
+/// the Setup boot order list only these; unconnected slots are
+/// hidden rather than shown as empty rows.
+fn present_mask() -> u32 {
+    let mut mask = 0;
+    for slot in 0..8u32 {
+        if kazupc_hal::storage_capacity(slot) > 0 {
+            mask |= 1 << slot;
+        }
+    }
+    mask
+}
+
+/// Connected slots in saved boot order, plus their count. The
+/// returned array is only meaningful up to the count.
+fn visible_order(order: BootOrder, present: u32) -> (BootOrder, usize) {
+    let mut visible = [0; 8];
+    let mut n = 0;
+    for slot in order {
+        if present & (1 << slot) != 0 {
+            visible[n] = slot;
+            n += 1;
+        }
+    }
+    (visible, n)
+}
+
+/// Fold a reordered visible list back into the full NVRAM order:
+/// connected slots first in their new order, then hidden slots in
+/// their previous relative order at the end. NVRAM always stores
+/// all eight slots, so a disk connected later keeps a defined
+/// position (after every currently connected disk) until the user
+/// reorders again with it present.
+fn rebuild_order(visible: BootOrder, n: usize, old: BootOrder, present: u32) -> BootOrder {
+    let mut order = [0; 8];
+    order[..n].copy_from_slice(&visible[..n]);
+    let mut i = n;
+    for slot in old {
+        if present & (1 << slot) == 0 {
+            order[i] = slot;
+            i += 1;
+        }
+    }
+    order
+}
+
 /// Setup utility. Every exit reboots, except choosing a disk in
 /// the boot menu, which returns its entry for immediate handoff.
 /// Esc in that menu returns here with page and settings intact.
@@ -144,7 +190,11 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
         bounds: Rect::new(vx, 148, right - vx, 28),
         checked: l,
     };
-    let boot_list = Rect::new(left, 214, right - left, 8 * 23);
+    // Only connected disks are listed; boot_sel and drag rows
+    // index this visible list, not the full NVRAM order.
+    let present = present_mask();
+    let boot_n = present.count_ones() as usize;
+    let boot_list = Rect::new(left, 214, right - left, boot_n.max(1) as i32 * 23);
     let boot_row = |i: usize| Rect::new(boot_list.x, boot_list.y + i as i32 * 23, boot_list.w, 23);
     let mut boot_sel = 0usize;
     // Boot order drag: (from row, insertion row, grab offset
@@ -189,7 +239,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             return Some(3);
         }
         if page == 0 {
-            if let Some(i) = (0..8).find(|&i| boot_row(i).contains(x, y)) {
+            if let Some(i) = (0..boot_n).find(|&i| boot_row(i).contains(x, y)) {
                 return Some(i + 10);
             }
         }
@@ -270,7 +320,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                 // land: other rows shift to make room at the
                 // insertion row, and the dragged row floats at
                 // the pointer, offset and darkened.
-                let mut preview = order;
+                let (mut preview, _) = visible_order(order, present);
                 if let Some((from, insert, _, _)) = boot_drag {
                     let slot = preview[from];
                     if from < insert {
@@ -280,7 +330,16 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     }
                     preview[insert] = slot;
                 }
-                for (i, slot) in preview.iter().enumerate() {
+                if boot_n == 0 {
+                    ui.text_fit(
+                        boot_list.x + 8,
+                        boot_list.y + 2,
+                        "No disks connected",
+                        0xff666666,
+                        boot_list.w - 16,
+                    );
+                }
+                for (i, slot) in preview.iter().take(boot_n).enumerate() {
                     if boot_drag.is_some_and(|(_, insert, _, _)| insert == i) {
                         // Gap where the dragged row will land.
                         boot_row(i).fill(ui, 0xffc8c8c8);
@@ -312,7 +371,8 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     let base = boot_row(insert);
                     let r = Rect::new(
                         base.x + 8,
-                        (drag_y - grab_dy).clamp(boot_list.y, boot_list.y + 7 * 23),
+                        (drag_y - grab_dy)
+                            .clamp(boot_list.y, boot_list.y + (boot_n - 1) as i32 * 23),
                         base.w - 8,
                         base.h,
                     );
@@ -321,7 +381,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     ui.text_fit(
                         r.x + 36,
                         r.y + 2,
-                        slot_label(order[from]),
+                        slot_label(visible_order(order, present).0[from]),
                         0xffffffff,
                         r.w - 44,
                     );
@@ -434,19 +494,23 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     // Esc cancels the drag instead of leaving Setup.
                     boot_drag = None;
                 } else {
-                    let insert = ((y - boot_list.y).div_euclid(23)).clamp(0, 7) as usize;
+                    let insert =
+                        ((y - boot_list.y).div_euclid(23)).clamp(0, boot_n as i32 - 1) as usize;
                     if e.down {
                         boot_drag = Some((from, insert, grab_dy, y));
                     } else {
                         // Release: insert the dragged slot at the
-                        // previewed row, shifting the others.
-                        let slot = order[from];
+                        // previewed row, shifting the others, then
+                        // fold back into the full NVRAM order.
+                        let (mut visible, _) = visible_order(order, present);
+                        let slot = visible[from];
                         if from < insert {
-                            order.copy_within(from + 1..=insert, from);
+                            visible.copy_within(from + 1..=insert, from);
                         } else if insert < from {
-                            order.copy_within(insert..from, insert + 1);
+                            visible.copy_within(insert..from, insert + 1);
                         }
-                        order[insert] = slot;
+                        visible[insert] = slot;
+                        order = rebuild_order(visible, boot_n, order, present);
                         boot_sel = insert;
                         boot_drag = None;
                     }
@@ -502,7 +566,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     page = i;
                     focus.set(0);
                 } else if page == 0 {
-                    if let Some(i) = (0..8).find(|&i| boot_row(i).contains(x, y)) {
+                    if let Some(i) = (0..boot_n).find(|&i| boot_row(i).contains(x, y)) {
                         boot_sel = i;
                         focus.set(6);
                         boot_drag = Some((i, i, y - boot_row(i).y, y));
@@ -519,21 +583,31 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     }
                 }
                 43 => focus.advance(
-                    if page == 0 {
+                    if page == 0 && boot_n > 0 {
                         &[0, 1, 2, 6, 3, 4, 5]
+                    } else if page == 0 {
+                        &[0, 1, 2, 3, 4, 5]
                     } else {
                         &[0, 3, 4, 5]
                     },
                     e.shift,
                 ),
-                82 if page == 0 && focus.current() == 6 => boot_sel = (boot_sel + 7) % 8,
-                81 if page == 0 && focus.current() == 6 => boot_sel = (boot_sel + 1) % 8,
+                82 if page == 0 && focus.current() == 6 && boot_n > 0 => {
+                    boot_sel = (boot_sel + boot_n - 1) % boot_n
+                }
+                81 if page == 0 && focus.current() == 6 && boot_n > 0 => {
+                    boot_sel = (boot_sel + 1) % boot_n
+                }
                 80 if page == 0 && focus.current() == 6 && boot_sel > 0 => {
-                    order.swap(boot_sel, boot_sel - 1);
+                    let (mut visible, _) = visible_order(order, present);
+                    visible.swap(boot_sel, boot_sel - 1);
+                    order = rebuild_order(visible, boot_n, order, present);
                     boot_sel -= 1;
                 }
-                79 if page == 0 && focus.current() == 6 && boot_sel < 7 => {
-                    order.swap(boot_sel, boot_sel + 1);
+                79 if page == 0 && focus.current() == 6 && boot_sel + 1 < boot_n => {
+                    let (mut visible, _) = visible_order(order, present);
+                    visible.swap(boot_sel, boot_sel + 1);
+                    order = rebuild_order(visible, boot_n, order, present);
                     boot_sel += 1;
                 }
                 // The sidebar is a three-row list for keyboard
@@ -553,8 +627,10 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     focus.set(0);
                 }
                 82 | 81 => focus.advance(
-                    if page == 0 {
+                    if page == 0 && boot_n > 0 {
                         &[0, 1, 2, 6, 3, 4, 5]
+                    } else if page == 0 {
+                        &[0, 1, 2, 3, 4, 5]
                     } else {
                         &[0, 3, 4, 5]
                     },
@@ -726,8 +802,6 @@ fn boot_menu(ui: &Ui, translucent: bool) -> BootMenuResult {
     let w = ui.display.width;
     let hh = ui.display.height;
     let panel_w = (w - 48).min(560);
-    let panel = Rect::new((w - panel_w) / 2, ((hh - 378) / 2).max(12), panel_w, 378);
-    let row = |i: usize| Rect::new(panel.x + 16, panel.y + 62 + i as i32 * 36, panel.w - 32, 32);
     let probe_all = || {
         let mut entries: [Option<disk_boot::BootEntry>; 8] =
             [None, None, None, None, None, None, None, None];
@@ -740,11 +814,39 @@ fn boot_menu(ui: &Ui, translucent: bool) -> BootMenuResult {
         (entries, capacities)
     };
     let (mut entries, mut capacities) = probe_all();
-    let mut selected = entries
+    // Only connected disks are listed, in slot order; selected
+    // and hover index this visible list. Panel height follows
+    // the shown count (one row of height when none are present,
+    // for the empty message).
+    let shown = |capacities: &[u64; 8]| {
+        let mut slots = [0usize; 8];
+        let mut n = 0;
+        for (slot, capacity) in capacities.iter().enumerate() {
+            if *capacity > 0 {
+                slots[n] = slot;
+                n += 1;
+            }
+        }
+        (slots, n)
+    };
+    let (mut slots, mut n) = shown(&capacities);
+    let panel = |n: usize| {
+        let panel_h = 62 + n.max(1) as i32 * 36 + 26;
+        Rect::new(
+            (w - panel_w) / 2,
+            ((hh - panel_h) / 2).max(12),
+            panel_w,
+            panel_h,
+        )
+    };
+    let row = |panel: Rect, i: usize| {
+        Rect::new(panel.x + 16, panel.y + 62 + i as i32 * 36, panel.w - 32, 32)
+    };
+    let mut selected = slots[..n]
         .iter()
-        .position(|entry| entry.is_some())
+        .position(|&slot| entries[slot].is_some())
         .unwrap_or(0);
-    let mut hover = (0..8).find(|&i| row(i).contains(input.x, input.y));
+    let mut hover = (0..n).find(|&i| row(panel(n), i).contains(input.x, input.y));
     let mut failed = false;
     let mut dirty = true;
     // The translucent dim must be applied exactly once: the GPU
@@ -762,11 +864,22 @@ fn boot_menu(ui: &Ui, translucent: bool) -> BootMenuResult {
                 }
                 backdrop_done = true;
             }
+            let panel = panel(n);
             panel.fill(ui, 0xffeeeeea);
             ui.rect(panel.x, panel.y, panel.w, 42, 0xff333333);
             ui.text(panel.x + 16, panel.y + 13, "Boot Menu", 0xffffffff);
-            for i in 0..8usize {
-                let r = row(i);
+            if n == 0 {
+                ui.text_fit(
+                    panel.x + 16,
+                    panel.y + 70,
+                    "No disks connected",
+                    0xff666666,
+                    panel.w - 32,
+                );
+            }
+            for i in 0..n {
+                let slot = slots[i];
+                let r = row(panel, i);
                 let active = i == selected;
                 r.fill(
                     ui,
@@ -779,9 +892,9 @@ fn boot_menu(ui: &Ui, translucent: bool) -> BootMenuResult {
                     },
                 );
                 let color = if active { 0xffffffff } else { 0xff242424 };
-                ui.text_fit(r.x + 12, r.y + 8, slot_label(i as u32), color, 220);
+                ui.text_fit(r.x + 12, r.y + 8, slot_label(slot as u32), color, 220);
                 let status_x = r.x + 240;
-                match &entries[i] {
+                match &entries[slot] {
                     Some(entry) => {
                         ui.text(status_x, r.y + 8, "bootable,", color);
                         let bytes_x = status_x + Ui::text_width("bootable, ", false);
@@ -807,11 +920,7 @@ fn boot_menu(ui: &Ui, translucent: bool) -> BootMenuResult {
                         ui.text(
                             status_x,
                             r.y + 8,
-                            if capacities[i] == 0 {
-                                "empty"
-                            } else {
-                                "not bootable"
-                            },
+                            "not bootable",
                             if active { 0xffcccccc } else { 0xff555555 },
                         );
                     }
@@ -820,7 +929,7 @@ fn boot_menu(ui: &Ui, translucent: bool) -> BootMenuResult {
             if failed {
                 ui.text_fit(
                     panel.x + 16,
-                    panel.y + 352,
+                    panel.y + panel.h - 26,
                     "Boot failed. Choose another disk.",
                     0xff9b2020,
                     panel.w - 32,
@@ -828,7 +937,7 @@ fn boot_menu(ui: &Ui, translucent: bool) -> BootMenuResult {
             } else {
                 ui.text_fit(
                     panel.x + 16,
-                    panel.y + 352,
+                    panel.y + panel.h - 26,
                     "Up/Down: Select  Enter: Boot  Esc: Exit",
                     0xff666666,
                     panel.w - 32,
@@ -841,10 +950,10 @@ fn boot_menu(ui: &Ui, translucent: bool) -> BootMenuResult {
             ui,
             input.x,
             input.y,
-            hover.is_some_and(|i| entries[i].is_some()),
+            hover.is_some_and(|i| entries[slots[i]].is_some()),
         );
         let e = input.wait_frame();
-        let next_hover = (0..8).find(|&i| row(i).contains(input.x, input.y));
+        let next_hover = (0..n).find(|&i| row(panel(n), i).contains(input.x, input.y));
         if next_hover != hover {
             hover = next_hover;
             dirty = true;
@@ -855,12 +964,12 @@ fn boot_menu(ui: &Ui, translucent: bool) -> BootMenuResult {
                 cursor.hide(ui);
                 return BootMenuResult::Exit;
             }
-            82 => {
-                selected = (selected + 7) % 8;
+            82 if n > 0 => {
+                selected = (selected + n - 1) % n;
                 dirty = true;
             }
-            81 => {
-                selected = (selected + 1) % 8;
+            81 if n > 0 => {
+                selected = (selected + 1) % n;
                 dirty = true;
             }
             40 => attempt = true,
@@ -873,8 +982,8 @@ fn boot_menu(ui: &Ui, translucent: bool) -> BootMenuResult {
                 attempt = true;
             }
         }
-        if attempt {
-            if let Some(entry) = &entries[selected] {
+        if attempt && n > 0 {
+            if let Some(entry) = &entries[slots[selected]] {
                 let slot = entry.slot;
                 if let Some(booted) = disk_boot::boot_slot(slot) {
                     return BootMenuResult::Boot(booted);
@@ -882,6 +991,9 @@ fn boot_menu(ui: &Ui, translucent: bool) -> BootMenuResult {
                 // The disk changed or failed to load; refresh the
                 // list and let the user pick again.
                 (entries, capacities) = probe_all();
+                (slots, n) = shown(&capacities);
+                selected = selected.min(n.saturating_sub(1));
+                hover = None;
                 failed = true;
                 dirty = true;
             }
