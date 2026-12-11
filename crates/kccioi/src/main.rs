@@ -421,6 +421,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     // release so setup does not see it as a
                     // fresh exit key.
                     release(41);
+                    backdrop_ready = false;
                     input = Input::new();
                     hover = hit(input.x, input.y, page, &combo, &check, progress);
                     dirty = true;
@@ -639,7 +640,16 @@ enum BootMenuResult {
 fn boot_menu(ui: &Ui) -> BootMenuResult {
     use kccioi_ui::{Input, Rect};
     kazupc_hal::deadline(u64::MAX);
+    // The menu draws full screen; never inherit a damage clip
+    // from the setup utility.
+    ui.set_clip(None);
     release(69);
+    // Opening the menu from Setup uses Enter, which is still
+    // physically held here. A fresh Input starts with no held
+    // keys, so without waiting for release that same press is
+    // seen as a new Enter edge and boots the selected disk at
+    // once, leaving a black guest screen that ignores Esc.
+    release(40);
     let mut input = Input::new();
     let mut cursor = kccioi_ui::Cursor::new();
     let w = ui.display.width;
