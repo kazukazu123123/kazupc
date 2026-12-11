@@ -206,8 +206,11 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
     // pixels. Rows ease exponentially toward their preview row
     // while dragging (others shift aside) and settle into place
     // on drop or cancel; the dragged row itself follows the
-    // pointer until released.
+    // pointer until released. row_x is the dragged row's
+    // rightward offset, easing in on press and back out on
+    // drop or cancel.
     let mut row_y = [0i32; 8];
+    let mut row_x = [0i32; 8];
     for (i, slot) in visible_order(order, present)
         .0
         .iter()
@@ -295,7 +298,19 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             }
             rows_moving = false;
             for (i, slot) in preview.iter().take(boot_n).enumerate() {
-                if boot_drag.is_some_and(|(from, _, _, _)| visible[from] == *slot) {
+                let dragged = boot_drag.is_some_and(|(from, _, _, _)| visible[from] == *slot);
+                // The dragged row slides right on press and back
+                // left on drop or cancel, same easing as row_y.
+                let x_target = if dragged { 8 << 8 } else { 0 };
+                let x_diff = x_target - row_x[*slot as usize];
+                if x_diff.abs() <= 128 {
+                    row_x[*slot as usize] = x_target;
+                } else {
+                    let step = (i64::from(x_diff) * dt as i64 / (dt as i64 + 70_000)) as i32;
+                    row_x[*slot as usize] += if step == 0 { x_diff.signum() } else { step };
+                    rows_moving = true;
+                }
+                if dragged {
                     continue;
                 }
                 let target = boot_row(i).y << 8;
@@ -401,7 +416,15 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     if boot_drag.is_some_and(|(from, _, _, _)| visible[from] == *slot) {
                         continue;
                     }
-                    let r = Rect::new(boot_list.x, row_y[*slot as usize] >> 8, boot_list.w, 23);
+                    // row_x is nonzero only while this row is
+                    // settling back left after a drop or cancel.
+                    let x_off = row_x[*slot as usize] >> 8;
+                    let r = Rect::new(
+                        boot_list.x + x_off,
+                        row_y[*slot as usize] >> 8,
+                        boot_list.w - x_off,
+                        23,
+                    );
                     let selected = boot_drag.is_none() && i == boot_sel;
                     if selected || (boot_drag.is_none() && hover == Some(i + 10)) {
                         r.fill(
@@ -425,11 +448,12 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                 }
                 if let Some((from, insert, grab_dy, drag_y)) = boot_drag {
                     let base = boot_row(insert);
+                    let x_off = row_x[visible[from] as usize] >> 8;
                     let r = Rect::new(
-                        base.x + 8,
+                        base.x + x_off,
                         (drag_y - grab_dy)
                             .clamp(boot_list.y, boot_list.y + (boot_n - 1) as i32 * 23),
-                        base.w - 8,
+                        base.w - x_off,
                         base.h,
                     );
                     r.fill(ui, 0xff454545);
