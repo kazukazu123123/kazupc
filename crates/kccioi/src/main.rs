@@ -36,7 +36,7 @@ type BootOrder = [u32; 8];
 
 const DEFAULT_BOOT_ORDER: BootOrder = [0, 1, 2, 3, 4, 5, 6, 7];
 
-/// Saturation point for the debug fake-device count: doubling
+/// Saturation point for the debug fake-device count: growth
 /// stops here instead of overflowing, however long the list
 /// stays open.
 const FAKE_COUNT_MAX: u64 = u64::MAX / 2;
@@ -314,9 +314,10 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
     let mut devices_h = 0i64;
     let mut devices_moving = false;
     // Debug easter egg: expanding the list with Shift held adds
-    // fake devices that double every 500 ms without limit for as
-    // long as the list stays open. The count saturates at
-    // u64::MAX / 2 so the doubling can never overflow; drawing
+    // fake devices that grow by a factor of 1.2 every 500 ms
+    // without limit for as long as the list stays open. The
+    // count saturates at u64::MAX / 2 so growth can never
+    // overflow; drawing
     // is clipped to the visible rows regardless. Collapsing the
     // list removes them; a normal expand never creates any.
     let mut fake_count = 0u64;
@@ -463,7 +464,10 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             && fake_count < FAKE_COUNT_MAX
             && frame_now >= fake_next
         {
-            fake_count = fake_count.saturating_mul(2).min(FAKE_COUNT_MAX);
+            // ceil(count * 1.2), at least +1, saturating.
+            fake_count = fake_count
+                .saturating_add(fake_count.div_ceil(5))
+                .min(FAKE_COUNT_MAX);
             fake_next = frame_now.saturating_add(500_000);
             dirty = true;
             damage = None;
@@ -515,7 +519,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             content_h[1].saturating_sub(viewport_h),
         ];
         // Stick to the bottom while the content grows (fake
-        // devices doubling) if the user had scrolled there.
+        // devices growing) if the user had scrolled there.
         for p in 0..2 {
             if scroll[p] > 0
                 && scroll[p] >= prev_max_scroll[p]
@@ -926,7 +930,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             && fake_count > 0
             && fake_count < FAKE_COUNT_MAX
         {
-            // Wake when the next fake-device doubling is due.
+            // Wake when the next fake-device growth is due.
             input.wait_until(fake_next)
         } else {
             input.wait()
