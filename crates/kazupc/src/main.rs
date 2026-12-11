@@ -838,11 +838,13 @@ impl ApplicationHandler for App {
             }
             return;
         }
-        let index = self
+        let Some(index) = self
             .windows
             .iter()
             .position(|w| w.as_ref().is_some_and(|w| w.id() == id))
-            .unwrap_or(0);
+        else {
+            return;
+        };
         self.sync_mouse();
         match event {
             WindowEvent::Resized(_size) => {
@@ -864,12 +866,22 @@ impl ApplicationHandler for App {
                 if let (Some(w), Some(display)) = (&self.windows[index], self.displays.get(index)) {
                     let bar = if index == 0 { STATUS_BAR_HEIGHT } else { 0 };
                     let s = w.inner_size();
-                    if s.width > 0 && s.height > bar {
+                    // Only the guest frame area drives the guest
+                    // mouse. Moves over the status bar or outside
+                    // the client area (window border crossing can
+                    // report those) keep the last position instead
+                    // of clamping to an edge and firing a jump.
+                    let guest_height = s.height.saturating_sub(bar);
+                    if position.x >= 0.0
+                        && position.y >= 0.0
+                        && position.x < s.width as f64
+                        && position.y < guest_height as f64
+                    {
                         self.mouse.position(
                             (position.x * display.width as f64 / s.width as f64)
                                 .clamp(0.0, (display.width - 1) as f64)
                                 as i32,
-                            (position.y * display.height as f64 / (s.height - bar) as f64)
+                            (position.y * display.height as f64 / guest_height as f64)
                                 .clamp(0.0, (display.height - 1) as f64)
                                 as i32,
                             index as i32,
