@@ -150,6 +150,47 @@ fn rebuild_order(visible: BootOrder, n: usize, old: BootOrder, present: u32) -> 
     order
 }
 
+fn device_class_name(class: u32) -> &'static str {
+    match class {
+        1 => "Mouse",
+        2 => "Keyboard",
+        3 => "Timer",
+        4 => "Interrupt",
+        5 => "Present",
+        6 => "GPU",
+        7 => "Metrics",
+        8 => "NVRAM",
+        9 => "System",
+        10 => "SMP",
+        11 => "Storage",
+        0 => "Other",
+        _ => "Unknown",
+    }
+}
+
+fn hex_text<'a>(value: u64, buffer: &'a mut [u8; 18]) -> &'a str {
+    buffer[0] = b'0';
+    buffer[1] = b'x';
+    let mut end = 2;
+    let mut shift = 60;
+    loop {
+        let digit = ((value >> shift) & 0xf) as u8;
+        if digit != 0 || end > 2 || shift == 0 {
+            buffer[end] = if digit < 10 {
+                b'0' + digit
+            } else {
+                b'a' + digit - 10
+            };
+            end += 1;
+        }
+        if shift == 0 {
+            break;
+        }
+        shift -= 4;
+    }
+    core::str::from_utf8(&buffer[..end]).unwrap_or("")
+}
+
 /// Setup utility. Every exit reboots, except choosing a disk in
 /// the boot menu, which returns its entry for immediate handoff.
 /// Esc in that menu returns here with page and settings intact.
@@ -172,7 +213,8 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
     let by = hh - 70;
     let bw = ((right - left - 12) / 2).min(180);
     let mut page = 0usize;
-    // Focus: 0 sidebar, 1/2 settings, 3 save, 4 discard, 5 boot menu, 6 boot order.
+    // Focus: 0 sidebar, 1/2 settings, 3 save, 4 discard,
+    // 5 boot menu, 6 boot order, 7 detected devices.
     let mut focus = Focus::new(0);
     let sidebar = Sidebar {
         bounds: Rect::new(0, 42, nav, hh - 70),
@@ -221,6 +263,22 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
     }
     let mut row_time = kazupc_hal::timer();
     let mut rows_moving = false;
+    // Detected devices accordion on the System page. The list
+    // height eases exponentially (1/256 pixels, same 140 ms time
+    // constant as the boot rows) and the Mounted disks row below
+    // shifts with it. Columns keep the expanded list inside the
+    // page at 640x480: rows are 20 px and the column count grows
+    // only as far as the available height requires.
+    let device_count = kazupc_hal::device_count();
+    let device_row = Rect::new(left, 208, right - left, 32);
+    let device_list_top = 242;
+    let max_device_rows = ((by - 284) / 20).max(1) as usize;
+    let device_cols = device_count.max(1).div_ceil(max_device_rows);
+    let device_rows = device_count.max(1).div_ceil(device_cols);
+    let device_list_h = device_rows as i32 * 20;
+    let mut devices_open = false;
+    let mut devices_h = 0i32;
+    let mut devices_moving = false;
     let buttons = [
         Button {
             bounds: Rect::new(left, by, bw, 30),
@@ -246,7 +304,10 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             };
         }
         if boot_menu_button.bounds.contains(x, y) {
-            return Some(7);
+            return Some(8);
+        }
+        if page == 1 && device_row.contains(x, y) {
+            return Some(9);
         }
         if let Some(i) = sidebar.hit(x, y) {
             return Some(i);
@@ -279,7 +340,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
     loop {
         // Ease boot rows toward their preview positions. The
         // decay factor dt / (dt + tau) is the exponential
-        // approach with a 70 ms time constant, frame-rate
+        // approach with a 140 ms time constant, frame-rate
         // independent; rows snap the last half pixel.
         let frame_now = kazupc_hal::timer();
         let dt = frame_now.saturating_sub(row_time).min(50_000);
@@ -306,7 +367,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                 if x_diff.abs() <= 128 {
                     row_x[*slot as usize] = x_target;
                 } else {
-                    let step = (i64::from(x_diff) * dt as i64 / (dt as i64 + 70_000)) as i32;
+                    let step = (i64::from(x_diff) * dt as i64 / (dt as i64 + 140_000)) as i32;
                     row_x[*slot as usize] += if step == 0 { x_diff.signum() } else { step };
                     rows_moving = true;
                 }
@@ -318,13 +379,27 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                 if diff.abs() <= 128 {
                     row_y[*slot as usize] = target;
                 } else {
-                    let step = (i64::from(diff) * dt as i64 / (dt as i64 + 70_000)) as i32;
+                    let step = (i64::from(diff) * dt as i64 / (dt as i64 + 140_000)) as i32;
                     row_y[*slot as usize] += if step == 0 { diff.signum() } else { step };
                     rows_moving = true;
                 }
             }
         } else {
             rows_moving = false;
+        }
+        if page == 1 && dialog.is_none() {
+            let target = if devices_open { device_list_h << 8 } else { 0 };
+            let diff = target - devices_h;
+            if diff.abs() <= 128 {
+                devices_h = target;
+                devices_moving = false;
+            } else {
+                let step = (i64::from(diff) * dt as i64 / (dt as i64 + 140_000)) as i32;
+                devices_h += if step == 0 { diff.signum() } else { step };
+                devices_moving = true;
+            }
+        } else {
+            devices_moving = false;
         }
         ui.set_clip(damage);
         if dirty && !backdrop_ready {
@@ -333,10 +408,10 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             ui.text(20, 13, "KCCIOI Setup Utility", 0xffffffff);
             sidebar.draw(ui, page, focus.current() == 0, hover.filter(|i| *i < 2));
             ui.rect(8, boot_menu_button.bounds.y - 8, nav - 16, 1, 0xffaaaaaa);
-            if hover == Some(7) || focus.current() == 5 {
+            if hover == Some(8) || focus.current() == 5 {
                 boot_menu_button.bounds.fill(
                     ui,
-                    if hover == Some(7) {
+                    if hover == Some(8) {
                         0xff555555
                     } else {
                         0xff454545
@@ -347,7 +422,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                 boot_menu_button.bounds.x + 10,
                 boot_menu_button.bounds.y + 7,
                 boot_menu_button.label,
-                if hover == Some(7) || focus.current() == 5 {
+                if hover == Some(8) || focus.current() == 5 {
                     0xffffffff
                 } else {
                     0xff242424
@@ -467,6 +542,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     );
                 }
             } else {
+                let devices_h_px = devices_h >> 8;
                 for (i, label) in [
                     "Processor",
                     "CPU cores",
@@ -477,21 +553,100 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                 .iter()
                 .enumerate()
                 {
-                    let y = 108 + i as i32 * 36;
-                    ui.text_fit(left, y, label, 0xff242424, vx - left - 8);
+                    // Rows below the accordion shift with its
+                    // animated height.
+                    let y = 108 + i as i32 * 36 + if i > 3 { devices_h_px } else { 0 };
+                    let active = i == 3 && (hover == Some(9) || focus.current() == 7);
+                    if active {
+                        device_row.fill(
+                            ui,
+                            if focus.current() == 7 {
+                                0xff454545
+                            } else {
+                                0xffdddddd
+                            },
+                        );
+                    }
+                    let label_color = if i == 3 && focus.current() == 7 {
+                        0xffffffff
+                    } else {
+                        0xff242424
+                    };
+                    let value_color = if i == 3 && focus.current() == 7 {
+                        0xffffffff
+                    } else {
+                        0xff444444
+                    };
+                    ui.text_fit(left + 8, y, label, label_color, vx - left - 16);
                     match i {
-                        0 => ui.text_fit(vx, y, "RISC-V RV64GC", 0xff444444, right - vx),
+                        0 => ui.text_fit(vx, y, "RISC-V RV64GC", value_color, right - vx),
                         1 => ui.number(
                             vx,
                             y,
                             kazupc_hal::find(10).map_or(1, |a| kazupc_hal::read(a + 4)) as u64,
-                            0xff444444,
+                            value_color,
                         ),
-                        2 => ui.number(vx, y, kazupc_hal::metric(1) / 1048576, 0xff444444),
-                        3 => ui.number(vx, y, kazupc_hal::device_count() as u64, 0xff444444),
-                        _ => ui.number(vx, y, kazupc_hal::storage_count() as u64, 0xff444444),
+                        2 => ui.number(vx, y, kazupc_hal::metric(1) / 1048576, value_color),
+                        3 => {
+                            ui.number(vx, y, device_count as u64, value_color);
+                            ui.text(
+                                right - 16,
+                                y,
+                                if devices_open { "v" } else { ">" },
+                                value_color,
+                            );
+                        }
+                        _ => ui.number(vx, y, kazupc_hal::storage_count() as u64, value_color),
                     }
                     ui.rect(left, y + 24, right - left, 1, 0xffd5d5d0);
+                    if i == 3 && devices_h_px > 0 {
+                        // Reveal the list through the animated
+                        // height: entries are clipped to the
+                        // currently open part of the accordion.
+                        Rect::new(left, device_list_top, right - left, devices_h_px)
+                            .fill(ui, 0xffdddddd);
+                        let col_w = (right - left) / device_cols as i32;
+                        if device_count == 0 {
+                            ui.text_fit_clipped(
+                                left + 8,
+                                device_list_top,
+                                "No devices",
+                                0xff666666,
+                                right - left - 16,
+                                device_list_top,
+                                device_list_top + devices_h_px,
+                            );
+                        }
+                        for index in 0..device_count {
+                            let Some(device) = kazupc_hal::device(index) else {
+                                continue;
+                            };
+                            let x = left + (index % device_cols) as i32 * col_w;
+                            let entry_y = device_list_top + (index / device_cols) as i32 * 20;
+                            if entry_y >= device_list_top + devices_h_px {
+                                continue;
+                            }
+                            ui.text_fit_clipped(
+                                x + 8,
+                                entry_y,
+                                device_class_name(device.class),
+                                0xff242424,
+                                84.min(col_w - 8),
+                                device_list_top,
+                                device_list_top + devices_h_px,
+                            );
+                            let mut buffer = [0u8; 18];
+                            ui.text_fit_clipped(
+                                x + 92,
+                                entry_y,
+                                hex_text(device.base, &mut buffer),
+                                0xff666666,
+                                col_w - 100,
+                                device_list_top,
+                                device_list_top + devices_h_px,
+                            );
+                        }
+                    }
                 }
             }
             for (i, b) in buttons.iter().enumerate() {
@@ -535,6 +690,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
         let e = if animation.active(kazupc_hal::timer())
             || progress != animation.value(kazupc_hal::timer())
             || rows_moving
+            || devices_moving
         {
             input.wait_frame()
         } else {
@@ -564,6 +720,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             order,
             boot_sel,
             boot_drag,
+            devices_open,
         );
         let (x, y) = (input.x, input.y);
         let was_dragging = boot_drag.is_some();
@@ -623,6 +780,12 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
         } else if page == 0 && check.update(&e, x, y, focus.current() == 2) {
             focus.set(2);
             l = check.checked;
+        } else if page == 1
+            && ((e.click && device_row.contains(x, y))
+                || (focus.current() == 7 && (e.key == 40 || e.key == 44)))
+        {
+            devices_open = !devices_open;
+            focus.set(7);
         } else if buttons[0].activated(&e, x, y, focus.current() == 3) {
             save(d, l, order);
             kazupc_hal::reboot();
@@ -681,7 +844,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     } else if page == 0 {
                         &[0, 1, 2, 3, 4, 5]
                     } else {
-                        &[0, 3, 4, 5]
+                        &[0, 7, 3, 4, 5]
                     },
                     e.shift,
                 ),
@@ -727,11 +890,13 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     } else if page == 0 {
                         &[0, 1, 2, 3, 4, 5]
                     } else {
-                        &[0, 3, 4, 5]
+                        &[0, 7, 3, 4, 5]
                     },
                     e.key == 82,
                 ),
-                40 if focus.current() == 0 => focus.set(if page == 0 { 1 } else { 3 }),
+                79 if page == 1 && focus.current() == 7 => devices_open = true,
+                80 if page == 1 && focus.current() == 7 => devices_open = false,
+                40 if focus.current() == 0 => focus.set(if page == 0 { 1 } else { 7 }),
                 _ => {}
             }
         }
@@ -760,10 +925,12 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     order,
                     boot_sel,
                     boot_drag,
+                    devices_open,
                 )
             || hover != next_hover
             || progress != next_progress
-            || rows_moving;
+            || rows_moving
+            || devices_moving;
         damage = None;
         if dirty && dialog.is_none() && old.0 == page {
             let mut region = Rect::new(0, 0, 0, 0);
@@ -776,6 +943,9 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                 region = region
                     .union(combo.visible_bounds(progress))
                     .union(combo.visible_bounds(next_progress));
+            }
+            if page == 1 && (old.9 != devices_open || devices_moving) {
+                region = region.union(Rect::new(left, 200, right - left, by - 200));
             }
             if old.2 != d || old.4 != combo.open {
                 region = region.union(combo.bounds);
@@ -797,6 +967,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                         3..=4 => buttons[f - 3].bounds,
                         5 => boot_menu_button.bounds,
                         6 => boot_list,
+                        7 => Rect::new(left, 200, right - left, by - 200),
                         _ => Rect::new(0, 0, 0, 0),
                     };
                     region = region.union(r);
@@ -809,7 +980,8 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                         2 => combo.bounds,
                         3 => check.bounds,
                         4..=5 => buttons[item - 4].bounds,
-                        7 => boot_menu_button.bounds,
+                        8 => boot_menu_button.bounds,
+                        9 => device_row,
                         10..=17 => boot_row(item - 10),
                         _ => Rect::new(0, 0, 0, 0),
                     };
