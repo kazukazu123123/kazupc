@@ -466,7 +466,22 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     order.swap(boot_sel, boot_sel + 1);
                     boot_sel += 1;
                 }
-                82 | 81 if focus.current() == 0 => page = 1 - page,
+                // The sidebar is a three-row list for keyboard
+                // purposes: Main, System, then Boot Menu pinned
+                // at the bottom. Up/Down cycles through all
+                // three, so Boot Menu is reachable without Tab.
+                81 if focus.current() == 0 && page == 0 => page = 1,
+                81 if focus.current() == 0 => focus.set(5),
+                82 if focus.current() == 0 && page == 1 => page = 0,
+                82 if focus.current() == 0 => focus.set(5),
+                81 if focus.current() == 5 => {
+                    page = 0;
+                    focus.set(0);
+                }
+                82 if focus.current() == 5 => {
+                    page = 1;
+                    focus.set(0);
+                }
                 82 | 81 => focus.advance(
                     if page == 0 {
                         &[0, 1, 2, 6, 3, 4, 5]
