@@ -36,6 +36,11 @@ type BootOrder = [u32; 8];
 
 const DEFAULT_BOOT_ORDER: BootOrder = [0, 1, 2, 3, 4, 5, 6, 7];
 
+/// Saturation point for the debug fake-device count: doubling
+/// stops here instead of overflowing, however long the list
+/// stays open.
+const FAKE_COUNT_MAX: usize = (u32::MAX / 2) as usize;
+
 #[derive(Clone, Copy)]
 struct Settings {
     delay: u32,
@@ -266,11 +271,12 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
     // Detected devices accordion on the System page. The list
     // height eases exponentially (1/256 pixels, same 35 ms time
     // constant as the boot rows) and the Mounted disks row below
-    // shifts with it. Columns keep the expanded list inside the
-    // page at 640x480: rows are 20 px and the column count grows
-    // only as far as the available height requires. The column
-    // count is recomputed per frame because the debug fake
-    // devices below can change the total while the list is open.
+    // shifts with it. The list is always two columns of 20 px
+    // rows; as the total grows (the debug fake devices below can
+    // change it while the list is open) rows are added downward
+    // until the accordion reaches the page area, after which
+    // further entries are clipped from drawing while the count
+    // keeps growing.
     let device_count = kazupc_hal::device_count();
     let device_row = Rect::new(left, 208, right - left, 32);
     let device_list_top = 242;
@@ -279,8 +285,10 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
     let mut devices_h = 0i32;
     let mut devices_moving = false;
     // Debug easter egg: expanding the list with Shift held adds
-    // fake devices that double every 500 ms (1, 2, 4, then capped
-    // at 5) for as long as the list stays open. Collapsing the
+    // fake devices that double every 500 ms without limit for as
+    // long as the list stays open. The count saturates at
+    // u32::MAX / 2 so the doubling can never overflow; drawing
+    // is clipped to the visible rows regardless. Collapsing the
     // list removes them; a normal expand never creates any.
     let mut fake_count = 0usize;
     let mut fake_next = 0u64;
@@ -395,18 +403,23 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
         if page == 1
             && dialog.is_none()
             && devices_open
-            && (1..5).contains(&fake_count)
+            && fake_count > 0
+            && fake_count < FAKE_COUNT_MAX
             && frame_now >= fake_next
         {
-            fake_count = (fake_count * 2).min(5);
-            fake_next = frame_now + 500_000;
+            fake_count = fake_count.saturating_mul(2).min(FAKE_COUNT_MAX);
+            fake_next = frame_now.saturating_add(500_000);
             dirty = true;
             damage = None;
         }
-        let total_devices = device_count + fake_count;
-        let device_cols = total_devices.max(1).div_ceil(max_device_rows);
+        let total_devices = device_count.saturating_add(fake_count);
+        // Fixed two columns; rows grow downward but the
+        // accordion height is capped to the page area, so an
+        // unbounded total cannot push the rows below it (or the
+        // height arithmetic) off the page.
+        let device_cols = 2usize;
         let device_rows = total_devices.max(1).div_ceil(device_cols);
-        let device_list_h = device_rows as i32 * 20;
+        let device_list_h = device_rows.min(max_device_rows) as i32 * 20;
         if page == 1 && dialog.is_none() {
             let target = if devices_open { device_list_h << 8 } else { 0 };
             let diff = target - devices_h;
@@ -626,7 +639,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                         Rect::new(left, device_list_top, right - left, devices_h_px)
                             .fill(ui, 0xffdddddd);
                         let col_w = (right - left) / device_cols as i32;
-                        if device_count == 0 {
+                        if total_devices == 0 {
                             ui.text_fit_clipped(
                                 left + 8,
                                 device_list_top,
@@ -637,7 +650,14 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                                 device_list_top + devices_h_px,
                             );
                         }
-                        for index in 0..total_devices {
+                        // Only entries that fit the capped
+                        // accordion are drawn; the rest are
+                        // clipped no matter how large the total
+                        // grows, so this loop is bounded by the
+                        // visible area.
+                        let drawn_devices =
+                            total_devices.min(device_cols.saturating_mul(max_device_rows));
+                        for index in 0..drawn_devices {
                             // Entries past the real device count
                             // are the Shift-expand debug fakes.
                             let (name, base, name_color) = if index < device_count {
@@ -648,7 +668,9 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                             } else {
                                 (
                                     "Fake Device",
-                                    0xf000 + (index - device_count) as u64 * 0x1000,
+                                    0xf000u64.saturating_add(
+                                        ((index - device_count) as u64).saturating_mul(0x1000),
+                                    ),
                                     0xff9b2020,
                                 )
                             };
@@ -724,7 +746,12 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             || devices_moving
         {
             input.wait_frame()
-        } else if page == 1 && dialog.is_none() && devices_open && (1..5).contains(&fake_count) {
+        } else if page == 1
+            && dialog.is_none()
+            && devices_open
+            && fake_count > 0
+            && fake_count < FAKE_COUNT_MAX
+        {
             // Wake when the next fake-device doubling is due.
             input.wait_until(fake_next)
         } else {
@@ -822,7 +849,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             devices_open = !devices_open;
             if devices_open && e.shift {
                 fake_count = 1;
-                fake_next = kazupc_hal::timer() + 500_000;
+                fake_next = kazupc_hal::timer().saturating_add(500_000);
             } else if !devices_open {
                 fake_count = 0;
             }
@@ -938,7 +965,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                 79 if page == 1 && focus.current() == 7 => {
                     if !devices_open && e.shift {
                         fake_count = 1;
-                        fake_next = kazupc_hal::timer() + 500_000;
+                        fake_next = kazupc_hal::timer().saturating_add(500_000);
                     }
                     devices_open = true;
                 }
