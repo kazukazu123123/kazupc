@@ -12,7 +12,6 @@ softbuffer = "0.4"
 tinyfiledialogs = "3.9.1"
 winit = "0.30.13"
 
-
 [[test]]
 name = "cpu"
 path = "../../tests/cpu.rs"
