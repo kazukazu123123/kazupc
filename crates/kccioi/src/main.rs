@@ -100,7 +100,9 @@ fn slot_label(slot: u32) -> &'static str {
         _ => "Disk 7",
     }
 }
-fn setup(ui: &Ui, settings: Settings) -> ! {
+/// Setup utility. Every exit reboots, except choosing a disk in
+/// the boot menu, which returns its entry for immediate handoff.
+fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
     let (mut d, mut l, mut order) = (settings.delay, settings.logo, settings.order);
     use kccioi_ui::{
         Focus, Input, Rect,
@@ -118,9 +120,9 @@ fn setup(ui: &Ui, settings: Settings) -> ! {
     let right = w - 20;
     let vx = left + (right - left) * 55 / 100;
     let by = hh - 70;
-    let bw = ((right - left - 12) / 2).min(180);
+    let bw = ((right - left - 24) / 3).min(180);
     let mut page = 0usize;
-    // Focus: 0 sidebar, 1/2 settings, 3 save, 4 discard, 5 boot order.
+    // Focus: 0 sidebar, 1/2 settings, 3 save, 4 discard, 5 boot menu, 6 boot order.
     let mut focus = Focus::new(0);
     let sidebar = Sidebar {
         bounds: Rect::new(0, 42, nav, hh - 70),
@@ -150,11 +152,15 @@ fn setup(ui: &Ui, settings: Settings) -> ! {
             bounds: Rect::new(left + bw + 12, by, bw, 30),
             label: "Discard",
         },
+        Button {
+            bounds: Rect::new(left + 2 * (bw + 12), by, bw, 30),
+            label: "Boot Menu",
+        },
     ];
     let hit = |x, y, page, combo: &ComboBox, check: &CheckBox, progress| {
         if combo.open {
             return if combo.visible_bounds(progress).contains(x, y) {
-                combo.hit(x, y).map(|i| i + 6)
+                combo.hit(x, y).map(|i| i + 20)
             } else {
                 None
             };
@@ -181,6 +187,10 @@ fn setup(ui: &Ui, settings: Settings) -> ! {
     let mut hover = hit(input.x, input.y, page, &combo, &check, 0);
     let original = (d, l, order);
     let mut dialog: Option<ConfirmDialog> = None;
+    // True when the discard dialog guards opening the boot menu:
+    // confirming discards unsaved settings, then opens the menu
+    // instead of rebooting.
+    let mut dialog_boot_menu = false;
     let mut backdrop_ready = false;
     let mut dirty = true;
     let mut animation = kccioi_ui::Animation::new();
@@ -230,7 +240,7 @@ fn setup(ui: &Ui, settings: Settings) -> ! {
                     if selected || hover == Some(i + 10) {
                         r.fill(
                             ui,
-                            if selected && focus.current() == 5 {
+                            if selected && focus.current() == 6 {
                                 0xff454545
                             } else if selected {
                                 0xffbebeb9
@@ -239,7 +249,7 @@ fn setup(ui: &Ui, settings: Settings) -> ! {
                             },
                         );
                     }
-                    let color = if selected && focus.current() == 5 {
+                    let color = if selected && focus.current() == 6 {
                         0xffffffff
                     } else {
                         0xff242424
@@ -288,7 +298,7 @@ fn setup(ui: &Ui, settings: Settings) -> ! {
             );
         }
         if dirty && page == 0 && !backdrop_ready {
-            combo.popup_animated(ui, hover.and_then(|i| i.checked_sub(6)), progress);
+            combo.popup_animated(ui, hover.and_then(|i| i.checked_sub(20)), progress);
         }
         ui.set_clip(None);
         if let Some(ref modal) = dialog {
@@ -323,9 +333,16 @@ fn setup(ui: &Ui, settings: Settings) -> ! {
         // Hardware cursor is a separate plane: redraw underneath it without hiding.
         if let Some(ref mut modal) = dialog {
             match modal.update(&e, input.x, input.y) {
-                DialogResult::Confirm => kazupc_hal::reboot(),
+                DialogResult::Confirm => {
+                    if dialog_boot_menu {
+                        cursor.hide(ui);
+                        return boot_menu(ui);
+                    }
+                    kazupc_hal::reboot()
+                }
                 DialogResult::Cancel => {
                     dialog = None;
+                    dialog_boot_menu = false;
                     backdrop_ready = false;
                 }
                 DialogResult::Pending => {}
@@ -368,6 +385,13 @@ fn setup(ui: &Ui, settings: Settings) -> ! {
             } else {
                 dialog = Some(ConfirmDialog::new(Rect::new(0, 0, w, hh)));
             }
+        } else if buttons[2].activated(&e, x, y, focus.current() == 5) {
+            if (d, l, order) == original {
+                cursor.hide(ui);
+                return boot_menu(ui);
+            }
+            dialog_boot_menu = true;
+            dialog = Some(ConfirmDialog::new(Rect::new(0, 0, w, hh)));
         } else {
             if e.click {
                 if let Some(i) = sidebar.hit(x, y) {
@@ -376,7 +400,7 @@ fn setup(ui: &Ui, settings: Settings) -> ! {
                 } else if page == 0 {
                     if let Some(i) = (0..8).find(|&i| boot_row(i).contains(x, y)) {
                         boot_sel = i;
-                        focus.set(5);
+                        focus.set(6);
                     }
                 }
             }
@@ -390,28 +414,28 @@ fn setup(ui: &Ui, settings: Settings) -> ! {
                 }
                 43 => focus.advance(
                     if page == 0 {
-                        &[0, 1, 2, 5, 3, 4]
+                        &[0, 1, 2, 6, 3, 4, 5]
                     } else {
-                        &[0, 3, 4]
+                        &[0, 3, 4, 5]
                     },
                     false,
                 ),
-                82 if page == 0 && focus.current() == 5 => boot_sel = (boot_sel + 7) % 8,
-                81 if page == 0 && focus.current() == 5 => boot_sel = (boot_sel + 1) % 8,
-                80 if page == 0 && focus.current() == 5 && boot_sel > 0 => {
+                82 if page == 0 && focus.current() == 6 => boot_sel = (boot_sel + 7) % 8,
+                81 if page == 0 && focus.current() == 6 => boot_sel = (boot_sel + 1) % 8,
+                80 if page == 0 && focus.current() == 6 && boot_sel > 0 => {
                     order.swap(boot_sel, boot_sel - 1);
                     boot_sel -= 1;
                 }
-                79 if page == 0 && focus.current() == 5 && boot_sel < 7 => {
+                79 if page == 0 && focus.current() == 6 && boot_sel < 7 => {
                     order.swap(boot_sel, boot_sel + 1);
                     boot_sel += 1;
                 }
                 82 | 81 if focus.current() == 0 => page = 1 - page,
                 82 | 81 => focus.advance(
                     if page == 0 {
-                        &[0, 1, 2, 5, 3, 4]
+                        &[0, 1, 2, 6, 3, 4, 5]
                     } else {
-                        &[0, 3, 4]
+                        &[0, 3, 4, 5]
                     },
                     e.key == 82,
                 ),
@@ -470,8 +494,8 @@ fn setup(ui: &Ui, settings: Settings) -> ! {
                         0 => sidebar.bounds,
                         1 => combo.bounds,
                         2 => check.bounds,
-                        3 | 4 => buttons[f - 3].bounds,
-                        5 => boot_list,
+                        3..=5 => buttons[f - 3].bounds,
+                        6 => boot_list,
                         _ => Rect::new(0, 0, 0, 0),
                     };
                     region = region.union(r);
@@ -483,7 +507,7 @@ fn setup(ui: &Ui, settings: Settings) -> ! {
                         0 | 1 => sidebar.bounds,
                         2 => combo.bounds,
                         3 => check.bounds,
-                        4 | 5 => buttons[item - 4].bounds,
+                        4..=6 => buttons[item - 4].bounds,
                         10..=17 => boot_row(item - 10),
                         _ => Rect::new(0, 0, 0, 0),
                     };
@@ -551,8 +575,8 @@ fn wait(duration: u64) -> SplashAction {
 }
 
 /// F12 boot menu: pick one slot to boot once, ignoring the saved
-/// boot order. Returns the entry address, or None on Esc.
-fn boot_menu(ui: &Ui) -> Option<(usize, u32)> {
+/// boot order. Esc resets the machine instead of continuing.
+fn boot_menu(ui: &Ui) -> (usize, u32) {
     use kccioi_ui::{Input, Rect};
     kazupc_hal::deadline(u64::MAX);
     release(69);
@@ -676,7 +700,7 @@ fn boot_menu(ui: &Ui) -> Option<(usize, u32)> {
         match e.key {
             41 => {
                 cursor.hide(ui);
-                return None;
+                kazupc_hal::reboot();
             }
             82 => {
                 selected = (selected + 7) % 8;
@@ -700,7 +724,7 @@ fn boot_menu(ui: &Ui) -> Option<(usize, u32)> {
             if let Some(entry) = &entries[selected] {
                 let slot = entry.slot;
                 if let Some(booted) = disk_boot::boot_slot(slot) {
-                    return Some(booted);
+                    return booted;
                 }
                 // The disk changed or failed to load; refresh the
                 // list and let the user pick again.
@@ -733,11 +757,8 @@ extern "C" fn boot() -> usize {
     }
     splash(&ui, settings.logo);
     let entry = match wait(settings.delay as u64 * 1000000) {
-        SplashAction::Setup => setup(&ui, settings),
-        SplashAction::Menu => match boot_menu(&ui) {
-            Some(entry) => Some(entry),
-            None => disk_boot::boot_in_order(&settings.order),
-        },
+        SplashAction::Setup => Some(setup(&ui, settings)),
+        SplashAction::Menu => Some(boot_menu(&ui)),
         SplashAction::Normal => disk_boot::boot_in_order(&settings.order),
     };
     kazupc_hal::ack();
@@ -786,16 +807,14 @@ fn no_boot(ui: &Ui, settings: Settings) -> usize {
             kazupc_hal::ack();
             if kazupc_hal::find(9).is_some() && kazupc_hal::find(4).is_some() {
                 if kazupc_hal::key(59) {
-                    setup(ui, settings)
+                    let (entry, slot) = setup(ui, settings);
+                    clear_screen(ui);
+                    return entry | (slot as usize) << 56;
                 }
                 if kazupc_hal::key(69) {
-                    match boot_menu(ui) {
-                        Some((entry, slot)) => {
-                            clear_screen(ui);
-                            return entry | (slot as usize) << 56;
-                        }
-                        None => break,
-                    }
+                    let (entry, slot) = boot_menu(ui);
+                    clear_screen(ui);
+                    return entry | (slot as usize) << 56;
                 }
             }
             kazupc_hal::idle()
