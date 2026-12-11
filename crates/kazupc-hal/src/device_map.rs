@@ -2,11 +2,11 @@
 
 pub const BUS_BASE: usize = 0x300009000;
 
-pub const BUS_SIZE: usize = 0x10000;
+pub const BUS_SIZE: usize = 0x20000;
 
 pub const MMIO_WINDOW_BASE: usize = 0x300000000;
 
-pub const MMIO_WINDOW_SIZE: usize = 0x10000000;
+pub const MMIO_WINDOW_SIZE: usize = 0x20000000;
 
 pub const VRAM_WINDOW_BASE: usize = 0x200000000;
 
@@ -20,7 +20,7 @@ pub const BUS_RECORD_SIZE: u32 = 0x90;
 
 pub const BUS_HEADER_SIZE: u32 = 0x20;
 
-pub const BUS_MAX_DEVICES: u32 = 0x1c6;
+pub const BUS_MAX_DEVICES: u32 = 0x38e;
 
 pub const BUS_UUID_OFFSET: u32 = 0x20;
 

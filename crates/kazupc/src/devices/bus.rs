@@ -5,7 +5,7 @@ use std::sync::Mutex;
 /// PCI ECAM window, this is the discovery mechanism itself, so it
 /// cannot move; every device it enumerates is auto-assigned.
 pub const BUS_BASE: u64 = 0x3_0000_9000;
-pub const BUS_SIZE: u64 = 0x10000;
+pub const BUS_SIZE: u64 = 0x20000;
 
 /// MMIO window the host allocator assigns device BARs from.
 /// RAM, the console, firmware ROM and VRAM live outside it.

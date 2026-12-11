@@ -9,16 +9,16 @@
 # the host from the MMIO window, VRAM from its own window.
 [bus]
 base = 0x300009000
-size = 0x10000
+size = 0x20000
 window_base = 0x300000000
-window_size = 0x10000000
+window_size = 0x20000000
 vram_window_base = 0x200000000
 vram_window_size = 0x40000000
 magic = 0x4b425553
 version = 2
 record_size = 144
 header_size = 32
-max_devices = 454
+max_devices = 910
 uuid_offset = 32
 name_offset = 48
 name_size = 32
