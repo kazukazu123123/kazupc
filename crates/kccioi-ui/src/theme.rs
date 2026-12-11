@@ -5,4 +5,6 @@ pub const ACTIVE: u32 = 0xff454545;
 pub const HOVER: u32 = 0xff555555;
 pub const FIELD: u32 = 0xffdddddd;
 pub const FIELD_HOVER: u32 = 0xffbebeb9;
+pub const BORDER: u32 = 0xff999999;
+pub const BORDER_HOVER: u32 = 0xff666666;
 pub const WHITE: u32 = 0xffffffff;

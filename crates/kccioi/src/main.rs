@@ -247,7 +247,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     let y = 106 + i as i32 * 42;
                     ui.text_fit(left, y + 5, label, 0xff242424, vx - left - 8);
                     if i == 0 {
-                        combo.draw(ui, hover == Some(2));
+                        combo.draw(ui, hover == Some(2), focus.current() == 1);
                     } else {
                         check.draw(ui, hover == Some(3), focus.current() == 2);
                     }
@@ -528,7 +528,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     .union(combo.visible_bounds(progress))
                     .union(combo.visible_bounds(next_progress));
             }
-            if old.2 != d {
+            if old.2 != d || old.4 != combo.open {
                 region = region.union(combo.bounds);
             }
             if old.3 != l {

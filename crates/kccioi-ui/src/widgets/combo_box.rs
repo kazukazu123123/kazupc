@@ -42,16 +42,26 @@ impl ComboBox<'_> {
         }
     }
 
-    pub fn draw(&self, ui: &Ui, hover: bool) {
+    pub fn draw(&self, ui: &Ui, hover: bool, focus: bool) {
         let r = self.bounds;
-        r.fill(ui, if hover { t::FIELD_HOVER } else { t::FIELD });
-        ui.rect(r.x, r.y, r.w, 1, 0xff999999);
+        // 2px border inside the bounds, so layout and damage
+        // regions (which use bounds) already include it.
+        let border = if focus || self.open {
+            t::ACTIVE
+        } else if hover {
+            t::BORDER_HOVER
+        } else {
+            t::BORDER
+        };
+        r.fill(ui, border);
+        Rect::new(r.x + 2, r.y + 2, r.w - 4, r.h - 4)
+            .fill(ui, if hover { t::FIELD_HOVER } else { t::FIELD });
         ui.text_fit(
-            r.x + 8,
+            r.x + 10,
             r.y + 6,
             self.options.get(self.selected).copied().unwrap_or(""),
             t::TEXT,
-            r.w - 30,
+            r.w - 32,
         );
         ui.text(r.x + r.w - 20, r.y + 6, "v", t::TEXT);
     }
