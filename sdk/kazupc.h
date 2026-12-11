@@ -1,0 +1,227 @@
+/* KazuPC guest SDK, high-level API.
+ *
+ * One header for writing a guest program in a few lines:
+ *
+ *     #include "kazupc.h"
+ *
+ *     int main(void) {
+ *         kazupc_init();
+ *         for (;;) {
+ *             kazupc_clear(KAZUPC_DARK_BLUE);
+ *             kazupc_rect(kazupc_mouse_x(), kazupc_mouse_y(), 8, 8,
+ *                         KAZUPC_WHITE);
+ *             kazupc_present();
+ *             kazupc_wait_vsync();
+ *         }
+ *     }
+ *
+ * Colors are 0xAARRGGBB; an alpha of 0 is treated as opaque, so
+ * plain 0xRRGGBB works too. Drawing goes to display 0 through GPU
+ * commands (clipped to the screen); kazupc_present() queues the
+ * frame for the next vsync. Input is polled: read the mouse and
+ * keyboard state whenever you need it.
+ *
+ * This header is hand-written on top of the generated low-level
+ * HAL (kazupc_hal.h, included below). Everything from the HAL --
+ * bus enumeration, storage, NVRAM, reboot, mode setting -- stays
+ * available when you outgrow this layer.
+ */
+#ifndef KAZUPC_H
+#define KAZUPC_H
+
+#include "kazupc_hal.h"
+
+/* ---- Colors ---- */
+
+#define KAZUPC_RGB(r, g, b)                                                \
+    (0xff000000u | ((uint32_t)(r) << 16) | ((uint32_t)(g) << 8) |          \
+     (uint32_t)(b))
+#define KAZUPC_RGBA(r, g, b, a)                                            \
+    (((uint32_t)(a) << 24) | ((uint32_t)(r) << 16) |                       \
+     ((uint32_t)(g) << 8) | (uint32_t)(b))
+
+#define KAZUPC_BLACK 0xff000000u
+#define KAZUPC_WHITE 0xffffffffu
+#define KAZUPC_RED 0xffff0000u
+#define KAZUPC_GREEN 0xff00ff00u
+#define KAZUPC_BLUE 0xff0000ffu
+#define KAZUPC_YELLOW 0xffffff00u
+#define KAZUPC_CYAN 0xff00ffffu
+#define KAZUPC_MAGENTA 0xffff00ffu
+#define KAZUPC_ORANGE 0xffff8000u
+#define KAZUPC_GRAY 0xff808080u
+#define KAZUPC_DARK_BLUE 0xff002060u
+
+/* ---- Keys (USB HID usage codes for kazupc_key_down) ---- */
+/* Letters are 4 (A) to 29 (Z), digits 30 (1) to 39 (0). */
+
+#define KAZUPC_KEY_ENTER 40
+#define KAZUPC_KEY_ESC 41
+#define KAZUPC_KEY_BACKSPACE 42
+#define KAZUPC_KEY_TAB 43
+#define KAZUPC_KEY_SPACE 44
+#define KAZUPC_KEY_RIGHT 79
+#define KAZUPC_KEY_LEFT 80
+#define KAZUPC_KEY_DOWN 81
+#define KAZUPC_KEY_UP 82
+#define KAZUPC_KEY_F1 58
+#define KAZUPC_KEY_F2 59
+#define KAZUPC_KEY_F12 69
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Alpha 0 means "forgot the alpha byte": treat as opaque. */
+static inline uint32_t kazupc__color(uint32_t color) {
+    return (color >> 24) == 0 ? color | 0xff000000u : color;
+}
+
+/* Call once at startup. Enables the interrupts wait_vsync and
+ * sleep_ms rely on and brings the GPU to its drawing state.
+ * Returns 1 when a display is present, 0 otherwise. */
+static inline int kazupc_init(void) {
+    kazupc_interrupts(1);
+    uint64_t gpu = kazupc_find(KAZUPC_CLASS_GPU);
+    if (gpu) {
+        /* The GPU state register only accepts 0 or the next step
+         * up, and drawing commands run only in state 3. */
+        for (uint32_t state = 0; state <= 3; state++)
+            kazupc_write32(gpu + KAZUPC_GPU_STATE, state);
+    }
+    return kazupc_display_get().width > 0;
+}
+
+/* ---- Screen ---- */
+
+static inline int kazupc_screen_width(void) {
+    return kazupc_display_get().width;
+}
+
+static inline int kazupc_screen_height(void) {
+    return kazupc_display_get().height;
+}
+
+/* Filled rectangle, clipped to the screen. Alpha blends. */
+static inline void kazupc_rect(int x, int y, int w, int h,
+                               uint32_t color) {
+    kazupc_display d = kazupc_display_get();
+    if (x < 0) {
+        w += x;
+        x = 0;
+    }
+    if (y < 0) {
+        h += y;
+        y = 0;
+    }
+    if (x + w > d.width)
+        w = d.width - x;
+    if (y + h > d.height)
+        h = d.height - y;
+    if (w > 0 && h > 0)
+        kazupc_gpu_rect(x, y, w, h, kazupc__color(color));
+}
+
+static inline void kazupc_clear(uint32_t color) {
+    kazupc_rect(0, 0, kazupc_screen_width(), kazupc_screen_height(),
+                color);
+}
+
+static inline void kazupc_draw_pixel(int x, int y, uint32_t color) {
+    kazupc_display d = kazupc_display_get();
+    kazupc_pixel(&d, x, y, color & 0x00ffffffu);
+}
+
+/* 5x7 text through the GPU glyph command. Letters render in
+ * uppercase; digits and . / % : are available, anything else
+ * shows as ?. Each character advances 6 pixels, '\n' starts a
+ * new line 8 pixels down. Characters partly off the left or
+ * top edge are skipped. */
+static inline void kazupc_text(int x, int y, uint32_t color,
+                               const char *text) {
+    uint64_t gpu = kazupc_find(KAZUPC_CLASS_GPU);
+    if (!gpu || !text)
+        return;
+    int start_x = x;
+    for (const char *p = text; *p; p++) {
+        if (*p == '\n') {
+            x = start_x;
+            y += 8;
+            continue;
+        }
+        if (x >= 0 && y >= 0) {
+            kazupc_write32(gpu + KAZUPC_GPU_X, (uint32_t)x);
+            kazupc_write32(gpu + KAZUPC_GPU_Y, (uint32_t)y);
+            kazupc_write32(gpu + KAZUPC_GPU_W, (unsigned char)*p);
+            kazupc_write32(gpu + KAZUPC_GPU_COLOR,
+                           kazupc__color(color));
+            kazupc_write32(gpu + KAZUPC_GPU_COMMAND, KAZUPC_GPU_GLYPH);
+        }
+        x += 6;
+    }
+}
+
+/* kazupc_present() from the HAL queues the frame just drawn;
+ * it scans out at the next vsync. */
+
+/* Block until the next vsync of display 0. The usual frame
+ * pacing: draw, present, wait_vsync, repeat. Input edges that
+ * arrive while waiting are acknowledged (input is polled, so
+ * nothing is lost). */
+static inline void kazupc_wait_vsync(void) {
+    if (!kazupc_find(KAZUPC_CLASS_INTERRUPT))
+        return;
+    kazupc_interrupts(1);
+    const uint32_t vsync = 1u << KAZUPC_IRQ_VSYNC_BASE;
+    while ((kazupc_pending() & vsync) == 0) {
+        kazupc_ack_mask(kazupc_pending() & ~vsync);
+        kazupc_idle();
+    }
+    kazupc_ack_mask(vsync);
+}
+
+/* ---- Input ---- */
+
+/* kazupc_mouse_x(), kazupc_mouse_y() and kazupc_mouse_buttons()
+ * come from the HAL. Buttons is a bitmask; nonzero means some
+ * button is held. */
+
+/* 1 while the key with this HID usage code is held down. */
+static inline int kazupc_key_down(int hid_code) {
+    return hid_code >= 0 && kazupc_key((uint32_t)hid_code);
+}
+
+/* ---- Time ---- */
+
+/* Milliseconds since boot (the timer counts microseconds). */
+static inline uint64_t kazupc_time_ms(void) {
+    return kazupc_timer() / 1000;
+}
+
+/* Sleep for about ms milliseconds, waking on the timer instead
+ * of spinning. A vsync that lands during the sleep stays
+ * pending for the next kazupc_wait_vsync(). */
+static inline void kazupc_sleep_ms(uint32_t ms) {
+    if (!kazupc_find(KAZUPC_CLASS_TIMER))
+        return;
+    kazupc_interrupts(1);
+    uint64_t end = kazupc_timer() + (uint64_t)ms * 1000;
+    kazupc_deadline(end);
+#if defined(__riscv)
+    /* Mask the external interrupt while sleeping, or a pending
+     * vsync/input bit would wake wfi in a busy loop. */
+    __asm__ volatile("csrc mie, %0" ::"r"(1ULL << 11));
+#endif
+    while (kazupc_timer() < end)
+        kazupc_idle();
+#if defined(__riscv)
+    __asm__ volatile("csrs mie, %0" ::"r"(1ULL << 11));
+#endif
+    kazupc_deadline(~0ULL);
+}
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
+#endif /* KAZUPC_H */
