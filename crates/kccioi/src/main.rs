@@ -1477,7 +1477,8 @@ enum BootMenuResult {
 /// boot order. Esc returns Exit; the caller decides whether that
 /// resets the machine (F12, no-bootable screen) or goes back to
 /// the setup utility. With `from_setup`, the backdrop is a
-/// dimmed view of the setup utility instead of opaque black
+/// blurred, darkened view of the setup utility instead
+/// of opaque black
 /// (the panel stays opaque), an X button in the panel's
 /// top-right corner returns Exit, like Esc, and clicking
 /// outside the panel does the same. The F12 and
@@ -1546,22 +1547,23 @@ fn boot_menu(ui: &Ui, from_setup: bool) -> BootMenuResult {
     let mut close_hover = from_setup && close_button(panel(n)).contains(input.x, input.y);
     let mut failed = false;
     let mut dirty = true;
-    // The translucent dim must be applied exactly once: the GPU
-    // rect command alpha-blends, so repainting it on every dirty
-    // frame would darken the backdrop further each time. Later
-    // redraws only repaint the opaque panel.
-    let mut backdrop_done = false;
+    // From Setup, capture the Setup frame still in VRAM and
+    // blur it for the backdrop. The blurred copy is cached in
+    // VRAM scratch space, so later redraws only repaint the
+    // opaque panel; the backdrop is repainted from the cache
+    // only when the panel height changes (disk list refresh).
+    let backdrop = from_setup.then(|| kccioi_ui::effects::BlurredBackdrop::capture(ui));
+    let mut backdrop_panel_h = 0;
     loop {
         if dirty {
-            if !backdrop_done {
-                if from_setup {
-                    ui.rect(0, 0, w, hh, 0x66000000);
-                } else {
-                    ui.rect(0, 0, w, hh, 0xff000000);
-                }
-                backdrop_done = true;
-            }
             let panel = panel(n);
+            if panel.h != backdrop_panel_h {
+                match &backdrop {
+                    Some(backdrop) => backdrop.paint(ui, panel),
+                    None => ui.rect(0, 0, w, hh, 0xff000000),
+                }
+                backdrop_panel_h = panel.h;
+            }
             panel.fill(ui, 0xffeeeeea);
             ui.rect(panel.x, panel.y, panel.w, 42, 0xff333333);
             ui.text(panel.x + 16, panel.y + 13, "Boot Menu", 0xffffffff);

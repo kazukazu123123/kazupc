@@ -97,3 +97,7 @@ path = "../../tests/audio.rs"
 [[test]]
 name = "firmware_benchmark"
 path = "../../tests/firmware_benchmark.rs"
+
+[[test]]
+name = "effects"
+path = "../../tests/effects.rs"
