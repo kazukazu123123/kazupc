@@ -16,3 +16,7 @@ Setup uses the shared Focus traversal helper and a viewport-aware ComboBox popup
 Setup compares current settings with their original values. Escape or Discard opens a modal confirmation only when values differ. Cancel retains edits; Discard changes reboots without saving. Setting rows no longer draw a full-width focus background.
 
 The unsaved-settings confirmation uses a dimmed backdrop without blur; dialog and cursor remain sharp.
+
+## Test bench
+
+Open Setup with F2 and select **Test bench** in the sidebar. KCCIOI measures integer arithmetic, aligned RAM loads, and aligned RAM stores on hart 0. It runs fixed instruction batches for about 150 ms per workload and reports guest MIPS and elapsed milliseconds. The RAM tests access one stack word repeatedly. The measured rate uses the KazuPC wall clock and includes any configured CPU speed limit. Esc cancels a run. Back or Esc returns to Setup with the current settings.

@@ -1,5 +1,6 @@
 #![no_std]
 #![no_main]
+mod benchmark;
 mod disk_boot;
 use kccioi_ui::Ui;
 // The stack sits at the top of installed RAM so small-memory
@@ -273,7 +274,9 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
     };
     let mut page = 0usize;
     // Focus: 0 sidebar, 1/2 settings, 3 save, 4 discard,
-    // 5 boot menu, 6 boot order, 7 detected devices.
+    // 5 boot menu, 6 boot order, 7 detected devices, 8 test bench.
+    const BENCH_FOCUS: usize = 8;
+    const BENCH_HOVER: usize = 19;
     let mut focus = Focus::new(0);
     let sidebar = Sidebar {
         bounds: Rect::new(0, 42, nav, hh - 70),
@@ -345,18 +348,24 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             label: "Discard",
         },
     ];
-    // Boot Menu is an action, not a page: pinned to the bottom of
-    // the sidebar, separated from the page rows above.
+    // Setup actions sit at the bottom of the sidebar, below the page rows.
     let boot_menu_button = Button {
         bounds: Rect::new(8, hh - 28 - 38, nav - 16, 30),
         label: "Boot Menu",
     };
-    // Pointer hit testing: sidebar, Boot Menu and the button
+    let test_bench_button = Button {
+        bounds: Rect::new(8, boot_menu_button.bounds.y - 36, nav - 16, 30),
+        label: "Test bench",
+    };
+    // Pointer hit testing: sidebar actions and the button
     // row are fixed in screen coordinates; content controls are
     // in content coordinates, so the pointer is translated by
     // the page scroll offset and must be inside the viewport.
     let hit =
         |x, y, page, combo: &ComboBox, check: &CheckBox, progress, scroll: u64, max_scroll: u64| {
+            if test_bench_button.bounds.contains(x, y) {
+                return Some(BENCH_HOVER);
+            }
             if boot_menu_button.bounds.contains(x, y) {
                 return Some(8);
             }
@@ -529,7 +538,12 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             ui.rect(0, 0, w, 42, 0xff333333);
             ui.text(20, 13, "KCCIOI Setup Utility", 0xffffffff);
             sidebar.draw(ui, page, focus.current() == 0, hover.filter(|i| *i < 2));
-            ui.rect(8, boot_menu_button.bounds.y - 8, nav - 16, 1, 0xffaaaaaa);
+            ui.rect(8, test_bench_button.bounds.y - 8, nav - 16, 1, 0xffaaaaaa);
+            test_bench_button.draw(
+                ui,
+                hover == Some(BENCH_HOVER),
+                focus.current() == BENCH_FOCUS,
+            );
             if hover == Some(8) || focus.current() == 5 {
                 boot_menu_button.bounds.fill(
                     ui,
@@ -1088,6 +1102,27 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             } else {
                 dialog = Some(ConfirmDialog::new(Rect::new(0, 0, w, hh)));
             }
+        } else if test_bench_button.activated(&e, x, y, focus.current() == BENCH_FOCUS) {
+            cursor.hide(ui);
+            benchmark::show(ui);
+            focus.set(BENCH_FOCUS);
+            combo.open = false;
+            animation.reset();
+            progress = 0;
+            input = Input::new();
+            hover = hit(
+                input.x,
+                input.y,
+                page,
+                &combo,
+                &check,
+                progress,
+                scroll[page],
+                max_scroll[page],
+            );
+            dirty = true;
+            damage = None;
+            continue;
         } else if boot_menu_button.activated(&e, x, y, focus.current() == 5) {
             // No discard confirm here: Esc in the menu returns
             // with edits intact, and picking a disk boots at
@@ -1142,11 +1177,11 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                 }
                 43 => focus.advance(
                     if page == 0 && boot_n > 0 {
-                        &[0, 1, 2, 6, 3, 4, 5]
+                        &[0, 1, 2, 6, 3, 4, BENCH_FOCUS, 5]
                     } else if page == 0 {
-                        &[0, 1, 2, 3, 4, 5]
+                        &[0, 1, 2, 3, 4, BENCH_FOCUS, 5]
                     } else {
-                        &[0, 7, 3, 4, 5]
+                        &[0, 7, 3, 4, BENCH_FOCUS, 5]
                     },
                     e.shift,
                 ),
@@ -1170,29 +1205,28 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     boot_sel += 1;
                     rows_moving = true;
                 }
-                // The sidebar is a three-row list for keyboard
-                // purposes: Main, System, then Boot Menu pinned
-                // at the bottom. Up/Down cycles through all
-                // three, so Boot Menu is reachable without Tab.
+                // Up/Down traverses the sidebar pages and actions.
                 81 if focus.current() == 0 && page == 0 => page = 1,
-                81 if focus.current() == 0 => focus.set(5),
+                81 if focus.current() == 0 => focus.set(BENCH_FOCUS),
                 82 if focus.current() == 0 && page == 1 => page = 0,
                 82 if focus.current() == 0 => focus.set(5),
+                81 if focus.current() == BENCH_FOCUS => focus.set(5),
+                82 if focus.current() == BENCH_FOCUS => {
+                    page = 1;
+                    focus.set(0);
+                }
                 81 if focus.current() == 5 => {
                     page = 0;
                     focus.set(0);
                 }
-                82 if focus.current() == 5 => {
-                    page = 1;
-                    focus.set(0);
-                }
+                82 if focus.current() == 5 => focus.set(BENCH_FOCUS),
                 82 | 81 => focus.advance(
                     if page == 0 && boot_n > 0 {
-                        &[0, 1, 2, 6, 3, 4, 5]
+                        &[0, 1, 2, 6, 3, 4, BENCH_FOCUS, 5]
                     } else if page == 0 {
-                        &[0, 1, 2, 3, 4, 5]
+                        &[0, 1, 2, 3, 4, BENCH_FOCUS, 5]
                     } else {
-                        &[0, 7, 3, 4, 5]
+                        &[0, 7, 3, 4, BENCH_FOCUS, 5]
                     },
                     e.key == 82,
                 ),
@@ -1319,6 +1353,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                         5 => boot_menu_button.bounds,
                         6 => boot_list,
                         7 => Rect::new(left, 200, right - left, hh - 200),
+                        BENCH_FOCUS => test_bench_button.bounds,
                         _ => Rect::new(0, 0, 0, 0),
                     };
                     region = region.union(r);
@@ -1334,6 +1369,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                         8 => boot_menu_button.bounds,
                         9 => device_row,
                         10..=17 => boot_row(item - 10),
+                        BENCH_HOVER => test_bench_button.bounds,
                         _ => Rect::new(0, 0, 0, 0),
                     };
                     region = region.union(r);
