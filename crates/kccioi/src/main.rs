@@ -1453,9 +1453,10 @@ enum BootMenuResult {
 /// resets the machine (F12, no-bootable screen) or goes back to
 /// the setup utility. With `from_setup`, the backdrop is a
 /// dimmed view of the setup utility instead of opaque black
-/// (the panel stays opaque) and an X button in the panel's
-/// top-right corner returns Exit, like Esc. The F12 and
-/// no-bootable-device menus pass false and get no X button.
+/// (the panel stays opaque), an X button in the panel's
+/// top-right corner returns Exit, like Esc, and clicking
+/// outside the panel does the same. The F12 and
+/// no-bootable-device menus pass false and get neither.
 fn boot_menu(ui: &Ui, from_setup: bool) -> BootMenuResult {
     use kccioi_ui::{Input, Rect};
     kazupc_hal::deadline(u64::MAX);
@@ -1663,8 +1664,10 @@ fn boot_menu(ui: &Ui, from_setup: bool) -> BootMenuResult {
             40 => attempt = true,
             _ => {}
         }
-        if e.click && close_hover {
-            // Same as Esc: back to Setup with edits intact.
+        if e.click && from_setup && (close_hover || !panel(n).contains(input.x, input.y)) {
+            // X button or a click on the dimmed backdrop outside
+            // the panel. Same as Esc: back to Setup with edits
+            // intact. The F12 menu has no backdrop to dismiss.
             cursor.hide(ui);
             return BootMenuResult::Exit;
         }
