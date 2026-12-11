@@ -168,6 +168,7 @@ impl Display {
 
 pub const BUS: usize = BUS_BASE;
 
+#[derive(Clone, Copy)]
 pub struct Device {
     pub id: u32,
     pub class: u32,
@@ -243,17 +244,66 @@ pub fn find(class: u32) -> Option<usize> {
         .map(|address| record_base(address) as usize)
 }
 
-/// First device with this stable device-type UUID, if present.
-/// The `*_UUID` constants in `device_map` name the built-in
-/// device types.
+/// All devices with this stable device-type UUID, in bus
+/// enumeration order. A UUID identifies a device *type*, not a
+/// single instance: several devices (for example two units of
+/// the same model) may carry the same UUID, and that is not an
+/// error. Matching records are copied into `out` up to its
+/// length; the return value is the total number of matches,
+/// which may exceed `out.len()`. Pick an instance by its index
+/// in this enumeration order. The `*_UUID` constants in
+/// `device_map` name the built-in device types.
+pub fn devices_by_uuid(uuid: &[u8; 16], out: &mut [Device]) -> usize {
+    let mut total = 0;
+    for found in (0..device_count())
+        .filter_map(device)
+        .filter(|d| &d.uuid == uuid)
+    {
+        if total < out.len() {
+            out[total] = found;
+        }
+        total += 1;
+    }
+    total
+}
+
+/// BAR bases of all devices with this device-type UUID, in bus
+/// enumeration order. Fills `out` up to its length and returns
+/// the total number of matches (see `devices_by_uuid`).
+pub fn find_uuid_all(uuid: &[u8; 16], out: &mut [usize]) -> usize {
+    let mut total = 0;
+    for found in (0..device_count())
+        .filter_map(device)
+        .filter(|d| &d.uuid == uuid)
+    {
+        if total < out.len() {
+            out[total] = found.base as usize;
+        }
+        total += 1;
+    }
+    total
+}
+
+/// First device with this device-type UUID in enumeration
+/// order, if present. When several instances share the UUID
+/// this is simply instance 0; use `devices_by_uuid` to see
+/// them all.
 pub fn device_by_uuid(uuid: &[u8; 16]) -> Option<Device> {
     (0..device_count())
         .filter_map(device)
         .find(|d| &d.uuid == uuid)
 }
 
-pub fn find_uuid(uuid: &[u8; 16]) -> Option<usize> {
+/// BAR base of the first device with this device-type UUID.
+pub fn find_uuid_first(uuid: &[u8; 16]) -> Option<usize> {
     device_by_uuid(uuid).map(|d| d.base as usize)
+}
+
+/// Compatibility alias for `find_uuid_first`: only the first
+/// matching instance. Prefer `find_uuid_all` when duplicates
+/// are possible.
+pub fn find_uuid(uuid: &[u8; 16]) -> Option<usize> {
+    find_uuid_first(uuid)
 }
 
 pub fn mouse(offset: usize) -> u32 {
@@ -365,6 +415,17 @@ pub fn storage_flush(slot: u32) -> bool {
     storage_command(slot, STORAGE_FLUSH, 0, 0, 0)
 }
 
+/// Mask keys/buttons held right now out of the guest-visible
+/// input state until each is physically released and pressed
+/// again. Firmware calls this at boot handoff so the Enter or
+/// click that selected the boot entry is not seen by the guest
+/// as a fresh press; boot does not wait for the release.
+pub fn suppress_held_input() {
+    if let Some(a) = find(CLASS_SYSTEM) {
+        write(a, SYSTEM_SUPPRESS_HELD_INPUT);
+    }
+}
+
 pub fn shutdown() -> ! {
     if let Some(a) = find(CLASS_SYSTEM) {
         write(a, SYSTEM_SHUTDOWN);
@@ -391,8 +452,8 @@ pub fn gpu_rect(x: i32, y: i32, w: i32, h: i32, color: u32) {
     write(a + GPU_COMMAND as usize, GPU_RECT);
 }
 
-/// Start audio playback from a 1024-frame s16 stereo ring
-/// buffer at `dma` in guest RAM (4096 bytes, 4-byte aligned).
+/// Start audio playback from an 8192-frame s16 stereo ring
+/// buffer at `dma` in guest RAM (32768 bytes, 4-byte aligned).
 /// Fill frames ahead of `audio_write_pos` and publish them
 /// with `audio_set_write_pos`. Returns false if absent or the
 /// DMA address was rejected.

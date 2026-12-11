@@ -286,6 +286,8 @@ pub const SYSTEM_REBOOT: u32 = 0x1;
 
 pub const SYSTEM_SHUTDOWN: u32 = 0x2;
 
+pub const SYSTEM_SUPPRESS_HELD_INPUT: u32 = 0x3;
+
 pub const STORAGE_READ: u32 = 0x1;
 
 pub const STORAGE_WRITE: u32 = 0x2;
@@ -316,7 +318,7 @@ pub const AUDIO_FORMAT_CHANNELS: u32 = 0x2;
 
 pub const AUDIO_FORMAT_BITS_PER_SAMPLE: u32 = 0x10;
 
-pub const AUDIO_FORMAT_BUFFER_FRAMES: u32 = 0x400;
+pub const AUDIO_FORMAT_BUFFER_FRAMES: u32 = 0x2000;
 
 pub const AUDIO_STATUS_RUNNING: u32 = 0x1;
 

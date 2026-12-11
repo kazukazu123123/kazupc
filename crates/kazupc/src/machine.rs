@@ -9,7 +9,10 @@ use rsemu_core::{
 };
 use std::collections::BTreeMap;
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -77,16 +80,22 @@ pub struct KazuPC {
     device_resets: Vec<Box<dyn Fn()>>,
     input_irq: Arc<crate::InterruptSignal>,
     mouse: Option<Arc<crate::Mouse>>,
+    keyboard: Option<Arc<crate::Keyboard>>,
     timer: Option<Arc<crate::devices::timer::Timer>>,
     storage: Option<Arc<crate::StorageController>>,
     rtc: Option<Arc<crate::devices::rtc::Rtc>>,
     audio: Option<Arc<crate::devices::audio::Audio>>,
     space: Arc<AddressSpace>,
     _ram: Ram,
+    icache_gen: Arc<AtomicU64>,
     state: State,
     steps: usize,
     cycles: u64,
-    speed: u64,
+    /// Per-hart speed limit in instructions per second, shared
+    /// with every hart runner; zero means unlimited.
+    speed: Arc<AtomicU64>,
+    harts: Vec<Arc<crate::hart::HartShared>>,
+    hart0: crate::hart::HartRunner,
     exec_time: Duration,
     started: Vec<Handler<()>>,
     stopped: Vec<Handler<StoppedEvent>>,
@@ -143,8 +152,22 @@ impl KazuPC {
             crate::VRAM_WINDOW_BASE,
             crate::VRAM_WINDOW_SIZE,
         );
+        let speed = Arc::new(AtomicU64::new(config.speed));
+        let harts: Vec<_> = (0..config.cores)
+            .map(|id| Arc::new(crate::hart::HartShared::new(id, speed.clone())))
+            .collect();
+        let icache_gen = Arc::new(AtomicU64::new(0));
         let secondary = (1..config.cores)
-            .map(|id| crate::smp::Secondary::new(id, space.clone(), config.ram_size))
+            .map(|id| {
+                crate::smp::Secondary::new(
+                    id,
+                    space.clone(),
+                    config.ram_size,
+                    harts[id as usize].clone(),
+                    ram.store(),
+                    icache_gen.clone(),
+                )
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let smp = Arc::new(crate::smp::Smp::new(&secondary));
         let smp_base = mmio.allocate(crate::SMP_SIZE)?;
@@ -170,11 +193,19 @@ impl KazuPC {
             config,
             input_irq: Arc::default(),
             mouse: None,
+            keyboard: None,
             timer: None,
             storage: None,
             rtc: None,
             audio: None,
-            cpu: Cpu::new(space.clone(), RAM_BASE, 0, config.ram_size),
+            cpu: Cpu::new(
+                space.clone(),
+                RAM_BASE,
+                0,
+                config.ram_size,
+                ram.store(),
+                icache_gen.clone(),
+            ),
             reset_vector: RAM_BASE,
             system: None,
             bus,
@@ -183,10 +214,13 @@ impl KazuPC {
             device_resets: vec![],
             space,
             _ram: ram,
+            icache_gen,
             state: State::Stopped,
             steps: 0,
             cycles: 0,
-            speed: config.speed,
+            hart0: crate::hart::HartRunner::new(harts[0].clone()),
+            harts,
+            speed,
             exec_time: Duration::ZERO,
             started: vec![],
             stopped: vec![],
@@ -228,7 +262,14 @@ impl KazuPC {
             )
             .map_err(|e| format!("{e:?}"))?;
         self.reset_vector = address;
-        self.cpu = Cpu::new(self.space.clone(), address, 0, self.config.ram_size);
+        self.cpu = Cpu::new(
+            self.space.clone(),
+            address,
+            0,
+            self.config.ram_size,
+            self._ram.store(),
+            self.icache_gen.clone(),
+        );
         Ok(())
     }
 
@@ -240,6 +281,7 @@ impl KazuPC {
         if id == 0 {
             return Some(match self.state {
                 State::Stopped => crate::CoreState::Parked,
+                State::Running if self.cpu.is_waiting() => crate::CoreState::Waiting,
                 State::Running => crate::CoreState::Running,
                 State::Paused => crate::CoreState::Paused,
             });
@@ -310,6 +352,11 @@ impl KazuPC {
         }
         self.steps = 0;
         self.cycles = 0;
+        for hart in &self.harts {
+            hart.reset();
+        }
+        self.hart0.reset();
+        self.harts[0].set_state(crate::CoreState::Running);
         self.last_exit = None;
         self.state = State::Running;
         self.smp.enable(true);
@@ -324,6 +371,7 @@ impl KazuPC {
                 c.pause();
             }
             self.state = State::Paused;
+            self.harts[0].set_state(crate::CoreState::Paused);
             self.smp.enable(false);
             for f in &mut self.paused {
                 f(&());
@@ -337,6 +385,8 @@ impl KazuPC {
                 c.resume();
             }
             self.state = State::Running;
+            self.harts[0].set_state(crate::CoreState::Running);
+            self.hart0.reset();
             self.smp.enable(true);
             for f in &mut self.resumed {
                 f(&());
@@ -350,6 +400,7 @@ impl KazuPC {
             c.park();
         }
         self.state = State::Stopped;
+        self.harts[0].set_state(crate::CoreState::Parked);
         let event = StoppedEvent {
             steps: self.steps,
             cycles: self.cycles,
@@ -385,7 +436,17 @@ impl KazuPC {
             self.reset_vector,
             0,
             self.config.ram_size,
+            self._ram.store(),
+            self.icache_gen.clone(),
         );
+        // Displays return to their configured mode on reset;
+        // a guest-selected resolution does not survive a reboot.
+        // Present::reset below does the same for its scanout
+        // state, and displays without a present device rely on
+        // this alone.
+        for d in self.displays.values() {
+            *d.mode.lock().unwrap() = (d.info.width, d.info.height);
+        }
         for reset in &self.device_resets {
             reset();
         }
@@ -424,18 +485,77 @@ impl KazuPC {
         }
         self.steps = 0;
         self.cycles = 0;
+        for hart in &self.harts {
+            hart.reset();
+        }
+        self.hart0.reset();
         for f in &mut self.reset_handlers {
             f(&());
         }
     }
 
-    /// Target steps per second; zero means unlimited.
+    /// Per-hart speed limit in instructions per second, applied
+    /// independently to every hart; zero means unlimited. A
+    /// runtime change takes effect on all harts without letting
+    /// accumulated budget burst.
     pub fn set_speed(&mut self, steps_per_second: u64) {
-        self.speed = steps_per_second;
+        self.speed.store(steps_per_second, Ordering::Release);
     }
 
     pub fn speed(&self) -> u64 {
-        self.speed
+        self.speed.load(Ordering::Acquire)
+    }
+
+    /// Per-hart metrics over the interval since the previous
+    /// metrics snapshot. See `HartMetrics` for definitions.
+    pub fn hart_metrics(&self, id: u32) -> Option<crate::HartMetrics> {
+        self.harts
+            .get(id as usize)
+            .map(|hart| hart.snapshot(Instant::now()).0)
+    }
+
+    /// All-hart metrics sampled at one instant. Total IPS is the
+    /// summed instruction delta over the same interval.
+    pub fn machine_metrics(&self) -> crate::MachineMetrics {
+        let now = Instant::now();
+        let mut harts = Vec::with_capacity(self.harts.len());
+        let mut total_instructions = 0u64;
+        let mut interval = Duration::ZERO;
+        for hart in &self.harts {
+            let (metrics, delta, elapsed) = hart.snapshot(now);
+            total_instructions = total_instructions.saturating_add(delta);
+            interval = interval.max(elapsed);
+            harts.push(metrics);
+        }
+        let count = harts.len().max(1) as f64;
+        crate::MachineMetrics {
+            total_ips: if interval.is_zero() {
+                0.0
+            } else {
+                total_instructions as f64 / interval.as_secs_f64()
+            },
+            average_busy_percent: harts.iter().map(|h| h.busy_percent).sum::<f64>() / count,
+            running_harts: harts
+                .iter()
+                .filter(|h| h.state == crate::CoreState::Running)
+                .count(),
+            waiting_harts: harts
+                .iter()
+                .filter(|h| h.state == crate::CoreState::Waiting)
+                .count(),
+            stopped_harts: harts
+                .iter()
+                .filter(|h| {
+                    matches!(
+                        h.state,
+                        crate::CoreState::Parked
+                            | crate::CoreState::Paused
+                            | crate::CoreState::Halted
+                    )
+                })
+                .count(),
+            harts,
+        }
     }
 
     /// Host time spent executing guest code since the last call,
@@ -444,9 +564,14 @@ impl KazuPC {
         std::mem::take(&mut self.exec_time)
     }
 
-    /// Total guest steps executed since the last reset.
+    /// Total guest instructions executed by all harts since the
+    /// last reset or start.
     pub fn total_steps(&self) -> usize {
-        self.steps
+        self.harts
+            .iter()
+            .map(|hart| hart.instructions())
+            .sum::<u64>()
+            .min(usize::MAX as u64) as usize
     }
 
     /// Execute a cooperative slice; does not stop on slice exhaustion.
@@ -474,6 +599,12 @@ impl KazuPC {
             return Err("System controller already mapped".into());
         }
         let s = Arc::new(crate::devices::system::SystemController::default());
+        if let Some(keyboard) = &self.keyboard {
+            s.connect_keyboard(keyboard.clone());
+        }
+        if let Some(mouse) = &self.mouse {
+            s.connect_mouse(mouse.clone());
+        }
         let (_, base) = self.add_device("system", 4, s.clone())?;
         self.system = Some(s);
         Ok(base)
@@ -599,9 +730,18 @@ impl KazuPC {
         self.input_irq.wait(timeout);
     }
 
-    pub fn tick(&mut self, max_steps: usize) {
+    /// Execute one cooperative slice of hart 0 and return the
+    /// instructions executed. Secondary harts run on their own
+    /// threads under the same per-hart speed limit. When hart 0
+    /// is throttled, this waits at most 10 ms (waking early on
+    /// input) and may return zero; callers should loop.
+    pub fn tick(&mut self, max_steps: usize) -> usize {
+        self.tick_inner(max_steps).0
+    }
+
+    fn tick_inner(&mut self, max_steps: usize) -> (usize, bool) {
         if self.state != State::Running {
-            return;
+            return (0, false);
         }
         if let Some(storage) = &self.storage {
             storage.service();
@@ -616,32 +756,49 @@ impl KazuPC {
         let local = self.smp.pending(0);
         self.set_interrupt(8, local & 8 != 0);
         self.set_interrupt(1 << 7, timer || local & 128 != 0);
-        if self.is_waiting() && !input && !timer && local == 0 {
-            return;
+        let interrupt = input || timer || local != 0;
+        if self.is_waiting() && !interrupt {
+            self.harts[0].set_state(crate::CoreState::Waiting);
+            return (0, true);
         }
+        let batch = match self.hart0.begin(max_steps, interrupt) {
+            crate::hart::LimiterDecision::Run(batch) => batch,
+            crate::hart::LimiterDecision::Wait(wait) => {
+                // Sleep in a bounded slice so host commands and
+                // interrupts stay responsive at very low limits.
+                let slice = wait.min(Duration::from_millis(10));
+                let begin = Instant::now();
+                self.input_irq.wait(slice);
+                self.hart0.note_throttle(begin.elapsed());
+                return (0, false);
+            }
+        };
+        self.harts[0].set_state(crate::CoreState::Running);
         let begin = Instant::now();
-        let result = self.cpu.run(max_steps);
+        let result = self.cpu.run(batch);
+        let busy = begin.elapsed();
+        let waiting = self.cpu.is_waiting() && result.exit.is_none();
+        self.hart0.finish(result.steps, busy, waiting);
+        if waiting {
+            self.harts[0].set_state(crate::CoreState::Waiting);
+        }
         match self.system.as_ref().map_or(0, |s| s.take()) {
             1 => {
+                self.steps = self.steps.saturating_add(result.steps);
                 self.reset();
                 self.start();
-                return;
+                return (result.steps, false);
             }
             2 => {
+                self.steps = self.steps.saturating_add(result.steps);
                 self.reset();
-                return;
+                return (result.steps, false);
             }
             _ => {}
         }
         self.steps = self.steps.saturating_add(result.steps);
         self.cycles = self.cycles.saturating_add(result.cycles);
-        self.exec_time += begin.elapsed();
-        if self.speed != 0 {
-            let target = Duration::from_secs_f64(result.steps as f64 / self.speed as f64);
-            if let Some(wait) = target.checked_sub(begin.elapsed()) {
-                std::thread::sleep(wait);
-            }
-        }
+        self.exec_time += busy;
         if let Some(exit) = result.exit {
             for f in &mut self.exceptions {
                 f(&exit);
@@ -649,6 +806,7 @@ impl KazuPC {
             self.last_exit = Some(exit);
             self.finish(StopReason::CpuExit(exit));
         }
+        (result.steps, waiting)
     }
 
     pub fn run(&mut self) {
@@ -663,8 +821,13 @@ impl KazuPC {
         let mut left = max_steps;
         while left > 0 && self.state == State::Running {
             let chunk = left.min(1024);
-            self.tick(chunk);
-            left -= chunk;
+            let (steps, waiting) = self.tick_inner(chunk);
+            if steps == 0 && waiting {
+                // WFI with nothing to wake it: the budget is
+                // considered spent, as before.
+                break;
+            }
+            left -= steps.min(left);
         }
         if self.state == State::Running {
             self.finish(StopReason::StepBudget);
@@ -938,6 +1101,9 @@ impl KazuPC {
         self.add_device("mouse", 36, device.clone())?;
         let reset = device.clone();
         self.device_resets.push(Box::new(move || reset.reset()));
+        if let Some(system) = &self.system {
+            system.connect_mouse(device.clone());
+        }
         self.mouse = Some(device.clone());
         self.center_mouse();
         Ok(device)
@@ -958,6 +1124,10 @@ impl KazuPC {
         self.add_device("keyboard", 32, device.clone())?;
         let reset = device.clone();
         self.device_resets.push(Box::new(move || reset.reset()));
+        if let Some(system) = &self.system {
+            system.connect_keyboard(device.clone());
+        }
+        self.keyboard = Some(device.clone());
         Ok(device)
     }
 

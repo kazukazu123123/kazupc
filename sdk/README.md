@@ -36,6 +36,11 @@ the next vsync after `kazupc_present()`. Input is polled.
   a display is present.
 - `kazupc_screen_width()`, `kazupc_screen_height()` - display 0
   size in pixels.
+- `kazupc_get_resolution(&width, &height)` - read display 0
+  size into two `int`s; either pointer may be `NULL`.
+- `kazupc_set_resolution(width, height)` - change display 0
+  mode (64..=3840 x 64..=2160); takes effect immediately and
+  the host window resizes. Returns 1 on success.
 - `kazupc_clear(color)` - fill the screen.
 - `kazupc_rect(x, y, w, h, color)` - filled rectangle, alpha
   blended, clipped.
@@ -70,8 +75,13 @@ the next vsync after `kazupc_present()`. Input is polled.
 - `kazupc_device_by_uuid(KAZUPC_MOUSE_UUID, &dev)` - find a
   device by its stable device-type UUID; the record also carries
   its display name and description (`kazupc_device_name(&dev)`,
-  `kazupc_device_description(&dev)`). `kazupc_find_uuid(uuid)`
-  returns just the BAR base, and class lookup
+  `kazupc_device_description(&dev)`). A UUID names a device
+  type, not one instance, so several devices may share it:
+  `kazupc_devices_by_uuid(uuid, devs, max)` enumerates all of
+  them in bus order (returning the total count), and
+  `kazupc_find_uuid(uuid, bases, max)` does the same for BAR
+  bases only. `kazupc_find_uuid_first(uuid)` returns just the
+  first instance's BAR base, and class lookup
   (`kazupc_find(KAZUPC_CLASS_MOUSE)`) keeps working.
 
 When you outgrow this layer, the generated low-level HAL

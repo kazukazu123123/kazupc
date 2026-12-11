@@ -48,7 +48,12 @@ fn fmt_mips(v: f64) -> String {
 
 /// Render a CPU snapshot as fixed-width text for the CPU State window.
 #[cfg(windows)]
-fn format_cpu_state(snapshot: &CpuSnapshot, steps: usize, state: State) -> String {
+fn format_cpu_state(
+    snapshot: &CpuSnapshot,
+    steps: usize,
+    state: State,
+    metrics: &kazupc::MachineMetrics,
+) -> String {
     const ABI: [&str; 32] = [
         "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3", "a4",
         "a5", "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3", "t4",
@@ -78,6 +83,33 @@ fn format_cpu_state(snapshot: &CpuSnapshot, steps: usize, state: State) -> Strin
         snapshot.mcause,
         snapshot.mtval,
     );
+    out += &format!(
+        "total   {:.2} MIPS  busy {:.1}%  running {} waiting {} stopped {}\n",
+        metrics.total_mips(),
+        metrics.average_busy_percent,
+        metrics.running_harts,
+        metrics.waiting_harts,
+        metrics.stopped_harts,
+    );
+    out += "hart state    MIPS    busy%   wfi%  throttle%  limit MIPS  instructions\n";
+    for hart in &metrics.harts {
+        out += &format!(
+            "{:<4} {:<8?} {:>7.2} {:>6.1} {:>6.1} {:>9.1} {:>11} {:>13}\n",
+            hart.hart_id,
+            hart.state,
+            hart.mips(),
+            hart.busy_percent,
+            hart.wfi_percent,
+            hart.throttle_percent,
+            if hart.limit_ips == 0 {
+                "unlimited".to_string()
+            } else {
+                format!("{:.2}", hart.limit_ips as f64 / 1_000_000.0)
+            },
+            hart.instructions,
+        );
+    }
+    out += "\n";
     for i in 0..16 {
         out += &format!(
             "x{:<2} {:<4} {:#018x}   x{:<2} {:<4} {:#018x}\n",
@@ -100,6 +132,44 @@ enum MachineCommand {
 
 type SharedFrames = Arc<(Mutex<Vec<Option<kazupc::Frame>>>, Condvar)>;
 
+/// Map a cursor position in a display window's client area to
+/// guest pixels. The guest frame is scaled to fill the client
+/// area above the status bar (see draw_one), so the inverse
+/// scale uses the current guest mode, not the configured one:
+/// after a guest resolution change the window may still be
+/// settling, and a 3840x2160 guest in a smaller window (or a
+/// 640x480 guest in a larger one) must still track the pointer.
+/// Returns None over the status bar or outside the client area,
+/// so the last guest position is kept instead of clamping to an
+/// edge and firing a jump.
+fn map_cursor(
+    x: f64,
+    y: f64,
+    client_width: u32,
+    client_height: u32,
+    status_bar: u32,
+    guest_width: u32,
+    guest_height: u32,
+) -> Option<(i32, i32)> {
+    let guest_area_height = client_height.saturating_sub(status_bar);
+    if client_width == 0
+        || guest_area_height == 0
+        || guest_width == 0
+        || guest_height == 0
+        || x < 0.0
+        || y < 0.0
+        || x >= client_width as f64
+        || y >= guest_area_height as f64
+    {
+        return None;
+    }
+    Some((
+        (x * guest_width as f64 / client_width as f64).clamp(0.0, (guest_width - 1) as f64) as i32,
+        (y * guest_height as f64 / guest_area_height as f64).clamp(0.0, (guest_height - 1) as f64)
+            as i32,
+    ))
+}
+
 struct App {
     menu: Option<Menu>,
     speed: u64,
@@ -112,7 +182,7 @@ struct App {
     // Latest boot-hart snapshot from the worker, shown by the Windows
     // CPU State window.
     #[allow(dead_code)]
-    cpu_state: Arc<Mutex<Option<(CpuSnapshot, usize, State)>>>,
+    cpu_state: Arc<Mutex<Option<(CpuSnapshot, usize, State, kazupc::MachineMetrics)>>>,
     // Latest crash report (step count, text) from the worker; the CPU
     // State window opens automatically when a new one appears.
     #[allow(dead_code)]
@@ -383,8 +453,8 @@ impl App {
             "machine.speed" => {
                 self.uncapture();
                 if let Some(value) = tinyfiledialogs::input_box(
-                    "CPU speed",
-                    "MIPS (0 = Unlimited):",
+                    "CPU Speed per Hart",
+                    "MIPS per hart (0 = Unlimited):",
                     &format!("{}", self.speed as f64 / 1_000_000.0),
                 ) {
                     if let Ok(n) = value.trim().parse::<f64>() {
@@ -404,7 +474,7 @@ impl App {
                             if !self.speed_from_cli {
                                 if let Err(e) = host_config::write_speed(self.speed) {
                                     tinyfiledialogs::message_box_ok(
-                                        "CPU speed",
+                                        "CPU Speed per Hart",
                                         &format!(
                                             "Speed applied, but could not be saved to {}: {e}",
                                             host_config::CONFIG_FILE
@@ -663,14 +733,14 @@ impl App {
         let actual = self.actual_ips.load(Ordering::Relaxed) as f64 / 1_000_000.0;
         let cpu = if self.speed == 0 {
             format!(
-                "CPU: {} MIPS  {} fps (present {})",
+                "CPU: {} MIPS total (unlimited per hart)  {} fps (present {})",
                 fmt_mips(actual),
                 self.fps.load(Ordering::Relaxed),
                 self.present_fps.load(Ordering::Relaxed)
             )
         } else {
             format!(
-                "CPU: {} / {} MIPS  {} fps (present {})",
+                "CPU: {} MIPS total ({} MIPS/hart)  {} fps (present {})",
                 fmt_mips(actual),
                 fmt_mips(self.speed as f64 / 1_000_000.0),
                 self.fps.load(Ordering::Relaxed),
@@ -770,7 +840,7 @@ impl ApplicationHandler for App {
                     CheckMenuItem::with_id("machine.running", "Running", true, true, None);
                 let reset = MenuItem::with_id("machine.reset", "Reset...", true, None);
                 let exit = MenuItem::with_id("machine.exit", "Exit...", true, None);
-                let speed = MenuItem::with_id("machine.speed", "CPU Speed...", true, None);
+                let speed = MenuItem::with_id("machine.speed", "CPU Speed per Hart...", true, None);
                 let cpu_state = MenuItem::with_id("machine.cpu_state", "CPU State...", true, None);
                 let machine = Submenu::with_items(
                     "Machine",
@@ -887,26 +957,32 @@ impl ApplicationHandler for App {
                 if let (Some(w), Some(display)) = (&self.windows[index], self.displays.get(index)) {
                     let bar = if index == 0 { STATUS_BAR_HEIGHT } else { 0 };
                     let s = w.inner_size();
-                    // Only the guest frame area drives the guest
-                    // mouse. Moves over the status bar or outside
-                    // the client area (window border crossing can
-                    // report those) keep the last position instead
-                    // of clamping to an edge and firing a jump.
-                    let guest_height = s.height.saturating_sub(bar);
-                    if position.x >= 0.0
-                        && position.y >= 0.0
-                        && position.x < s.width as f64
-                        && position.y < guest_height as f64
-                    {
-                        self.mouse.position(
-                            (position.x * display.width as f64 / s.width as f64)
-                                .clamp(0.0, (display.width - 1) as f64)
-                                as i32,
-                            (position.y * display.height as f64 / guest_height as f64)
-                                .clamp(0.0, (display.height - 1) as f64)
-                                as i32,
-                            index as i32,
-                        );
+                    // Scale by the current guest mode (the latest
+                    // scanned-out frame), not the configured
+                    // display size: self.displays only follows
+                    // config reloads, so using it after a guest
+                    // resolution change scaled the pointer by
+                    // configured/guest and it drifted from the
+                    // host cursor. Before the first frame the
+                    // configured size is the mode.
+                    let (guest_width, guest_height) = self
+                        .frames
+                        .0
+                        .lock()
+                        .unwrap()
+                        .get(index)
+                        .and_then(|f| f.as_ref())
+                        .map_or((display.width, display.height), |f| (f.width, f.height));
+                    if let Some((x, y)) = map_cursor(
+                        position.x,
+                        position.y,
+                        s.width,
+                        s.height,
+                        bar,
+                        guest_width,
+                        guest_height,
+                    ) {
+                        self.mouse.position(x, y, index as i32);
                     }
                 }
             }
@@ -1049,13 +1125,13 @@ impl ApplicationHandler for App {
         if let Some((view, _)) = &self.cpu_window {
             if Instant::now() >= self.cpu_next_update {
                 self.cpu_next_update = Instant::now() + Duration::from_millis(200);
-                if let Some((snapshot, steps, state)) = *self.cpu_state.lock().unwrap() {
+                if let Some((snapshot, steps, state, metrics)) = &*self.cpu_state.lock().unwrap() {
                     let mut text = String::new();
                     if let Some((_, report)) = &*self.crash_report.lock().unwrap() {
                         text += report;
                         text += "\n";
                     }
-                    text += &format_cpu_state(&snapshot, steps, state);
+                    text += &format_cpu_state(snapshot, *steps, *state, metrics);
                     let _ = view.evaluate_script(&format!(
                         "document.getElementById('s').textContent = `{text}`"
                     ));
@@ -1220,8 +1296,19 @@ fn build_machine(
     )?;
     let frames = shared.frames.clone();
     let frame_proxy = shared.frame_proxy.clone();
+    let displays = shared.displays.clone();
     cpu.on_frame(move |f| {
         let _ = frame_proxy.send_event(());
+        // Keep the published display list at the current guest
+        // mode so the UI follows resolution changes (and the
+        // return to the configured mode on reset) instead of
+        // only config reloads.
+        if let Ok(mut infos) = displays.lock() {
+            if let Some(info) = infos.get_mut(f.display_id as usize) {
+                info.width = f.width;
+                info.height = f.height;
+            }
+        }
         if let Ok(mut slots) = frames.0.lock() {
             if let Some(slot) = slots.get_mut(f.display_id as usize) {
                 *slot = Some(kazupc::Frame {
@@ -1484,8 +1571,6 @@ fn main() -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         cpu.start();
         let mut sample = Instant::now();
-        let mut busy = Duration::ZERO;
-        let mut last_steps = 0usize;
         let mut last_generation = 0u64;
         while !worker_shutdown.load(Ordering::Acquire) {
             while let Ok(command) = command_rx.try_recv() {
@@ -1521,12 +1606,8 @@ fn main() -> Result<(), String> {
                 if cpu.is_waiting() {
                     cpu.wait_for_work(Duration::from_millis(16));
                 }
-                cpu.tick(if cpu.speed() == 0 {
-                    10000
-                } else {
-                    (cpu.speed() / 100).clamp(1, 10000) as usize
-                });
-                busy += cpu.take_exec_time();
+                cpu.tick(10000);
+                let _ = cpu.take_exec_time();
                 // Guest-initiated reset/shutdown: the machine has
                 // already reset inside tick; reload the config now,
                 // before any further guest execution.
@@ -1547,18 +1628,13 @@ fn main() -> Result<(), String> {
                 std::thread::sleep(Duration::from_millis(10));
             }
             if sample.elapsed() >= Duration::from_millis(500) {
+                let metrics = cpu.machine_metrics();
                 shared.metrics.busy.store(
-                    (busy.as_secs_f64() / sample.elapsed().as_secs_f64() * 10000.0).min(10000.0)
-                        as u64,
+                    (metrics.average_busy_percent * 100.0).min(10000.0) as u64,
                     Ordering::Relaxed,
                 );
                 let steps = cpu.total_steps();
-                worker_ips.store(
-                    (steps.saturating_sub(last_steps) as f64 / sample.elapsed().as_secs_f64())
-                        as u64,
-                    Ordering::Relaxed,
-                );
-                last_steps = steps;
+                worker_ips.store(metrics.total_ips as u64, Ordering::Relaxed);
                 let generation = worker_frames_sample
                     .0
                     .lock()
@@ -1573,8 +1649,8 @@ fn main() -> Result<(), String> {
                 );
                 last_generation = generation;
                 sample = Instant::now();
-                busy = Duration::ZERO;
-                *worker_cpu_state.lock().unwrap() = Some((cpu.cpu_snapshot(), steps, cpu.state()));
+                *worker_cpu_state.lock().unwrap() =
+                    Some((cpu.cpu_snapshot(), steps, cpu.state(), metrics));
                 *worker_crash_report.lock().unwrap() = cpu.last_exit().map(|exit| {
                     let instruction = cpu
                         .read_memory(exit.pc, 4)

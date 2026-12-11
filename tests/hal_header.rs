@@ -45,7 +45,8 @@ fn header_and_device_map_carry_key_constants() {
         assert!(header.contains(c_name), "header missing {c_name}");
         assert!(map.contains(rust_name), "device_map missing {rust_name}");
     }
-    assert!(header.contains("kazupc_find_uuid"));
+    assert!(header.contains("kazupc_find_uuid("));
+    assert!(header.contains("kazupc_find_uuid_first"));
     assert!(header.contains("kazupc_device_name"));
     assert!(header.contains("kazupc_storage_read"));
     assert!(header.contains("kazupc_present_rect"));

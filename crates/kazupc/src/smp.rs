@@ -1,8 +1,10 @@
 use crate::cpu::Cpu;
-use rsemu_core::space::AddressSpace;
+use crate::hart::{HartRunner, HartShared, LimiterDecision};
+use rsemu_core::space::{AddressSpace, RamStore};
 use std::{
     sync::{Arc, Condvar, Mutex},
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 #[repr(u32)]
@@ -19,105 +21,186 @@ struct Control {
     state: CoreState,
     entry: Option<u64>,
     quit: bool,
+    /// A batch is executing on the hart thread.
     busy: bool,
+    /// Park was requested but the current batch has not finished.
+    /// The reported state stays Running/Waiting until `busy`
+    /// clears, so Parked is never reported for a hart that can
+    /// still execute. MMIO park only sets this flag, which makes
+    /// self-park and mutual park deadlock-free.
+    stopping: bool,
+}
+
+impl Control {
+    fn reported_state(&self) -> CoreState {
+        if self.stopping && self.busy {
+            CoreState::Running
+        } else {
+            self.state
+        }
+    }
 }
 
 pub(crate) struct Secondary {
     irq: Arc<LocalIrq>,
     control: Arc<(Mutex<Control>, Condvar)>,
+    shared: Arc<HartShared>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Secondary {
-    pub fn new(id: u32, space: Arc<AddressSpace>, ram_size: u64) -> Result<Self, String> {
+    pub fn new(
+        id: u32,
+        space: Arc<AddressSpace>,
+        ram_size: u64,
+        shared: Arc<HartShared>,
+        ram_store: Arc<RamStore>,
+        icache_gen: Arc<AtomicU64>,
+    ) -> Result<Self, String> {
         let control = Arc::new((
             Mutex::new(Control {
                 state: CoreState::Parked,
                 entry: None,
                 quit: false,
                 busy: false,
+                stopping: false,
             }),
             Condvar::new(),
         ));
         let c = control.clone();
         let irq = Arc::new(LocalIrq::new());
         let local = irq.clone();
+        let thread_shared = shared.clone();
         let thread = thread::Builder::new()
             .name(format!("kazupc-hart-{id}"))
             .spawn(move || {
                 let mut cpu = None;
+                let mut runner = HartRunner::new(thread_shared.clone());
                 let (lock, wake) = &*c;
                 loop {
                     let mut s = lock.lock().unwrap();
-                    while !s.quit && s.state != CoreState::Running {
-                        if s.state == CoreState::Waiting {
-                            if local.pending() != 0 {
-                                s.state = CoreState::Running;
-                                break;
-                            }
-                            s = wake
-                                .wait_timeout(s, std::time::Duration::from_millis(1))
-                                .unwrap()
-                                .0;
+                    // Wait until runnable, servicing WFI wakeups.
+                    while !s.quit && (s.state != CoreState::Running || s.stopping) {
+                        if s.stopping && !s.busy {
+                            s.state = CoreState::Parked;
+                            s.stopping = false;
+                            s.entry = None;
+                            thread_shared.set_state(CoreState::Parked);
+                            wake.notify_all();
                             continue;
                         }
+                        if s.state == CoreState::Waiting && !s.stopping {
+                            if local.pending() != 0 {
+                                s.state = CoreState::Running;
+                                thread_shared.set_state(CoreState::Running);
+                                break;
+                            }
+                            let begin = Instant::now();
+                            s = wake.wait_timeout(s, Duration::from_millis(1)).unwrap().0;
+                            runner.note_wfi(begin.elapsed());
+                            continue;
+                        }
+                        thread_shared.set_state(s.reported_state());
                         s = wake.wait(s).unwrap();
                     }
                     if s.quit {
                         break;
                     }
                     if let Some(entry) = s.entry.take() {
-                        cpu = Some(Cpu::new(space.clone(), entry, id as u64, ram_size));
+                        cpu = Some(Cpu::new(
+                            space.clone(),
+                            entry,
+                            id as u64,
+                            ram_size,
+                            ram_store.clone(),
+                            icache_gen.clone(),
+                        ));
+                        runner.reset();
                     }
                     let core = cpu.as_ref().expect("started core");
+                    // Speed limiting is shared with hart 0 through
+                    // HartRunner. While throttled, sleep on the
+                    // condvar in 1 ms slices so park, pause, quit,
+                    // and interrupts stay responsive.
+                    let pending = local.pending();
+                    let batch = match runner.begin(4096, pending != 0) {
+                        LimiterDecision::Run(batch) => batch,
+                        LimiterDecision::Wait(wait) => {
+                            let slice = wait.min(Duration::from_millis(1));
+                            let begin = Instant::now();
+                            let (guard, _) = wake.wait_timeout(s, slice).unwrap();
+                            s = guard;
+                            runner.note_throttle(begin.elapsed());
+                            drop(s);
+                            continue;
+                        }
+                    };
                     s.busy = true;
+                    thread_shared.set_state(CoreState::Running);
                     drop(s);
                     let pending = local.pending();
                     core.set_interrupt(8, pending & 8 != 0);
                     core.set_interrupt(128, pending & 128 != 0);
-                    let result = core.run(256);
+                    let begin = Instant::now();
+                    let result = core.run(batch);
+                    let busy_time = begin.elapsed();
+                    let waiting = core.is_waiting() && result.exit.is_none();
+                    runner.finish(result.steps, busy_time, waiting);
                     let mut s = lock.lock().unwrap();
                     s.busy = false;
-                    wake.notify_all();
-                    if s.state == CoreState::Running && result.exit.is_some() {
+                    if s.stopping {
+                        s.state = CoreState::Parked;
+                        s.stopping = false;
+                        s.entry = None;
+                    } else if s.state == CoreState::Running && result.exit.is_some() {
                         s.state = CoreState::Halted;
-                    } else if s.state == CoreState::Running && core.is_waiting() {
+                    } else if s.state == CoreState::Running && waiting {
                         s.state = CoreState::Waiting;
                     }
+                    thread_shared.set_state(s.reported_state());
+                    wake.notify_all();
                     drop(s);
-                    thread::yield_now();
+                    if !waiting {
+                        thread::yield_now();
+                    }
                 }
             })
             .map_err(|e| e.to_string())?;
         Ok(Self {
             irq,
             control,
+            shared,
             thread: Some(thread),
         })
     }
 
     pub fn state(&self) -> CoreState {
-        self.control.0.lock().unwrap().state
+        self.control.0.lock().unwrap().reported_state()
     }
 
     pub fn start(&self, entry: u64) -> Result<(), String> {
         let mut s = self.control.0.lock().unwrap();
-        if !matches!(s.state, CoreState::Parked | CoreState::Halted) {
+        if s.stopping || !matches!(s.state, CoreState::Parked | CoreState::Halted) {
             return Err("Core already active".into());
         }
         s.entry = Some(entry);
         s.state = CoreState::Running;
+        self.shared.set_state(CoreState::Running);
+        self.shared
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.control.1.notify_one();
         Ok(())
     }
 
     pub fn pause(&self) {
         let mut s = self.control.0.lock().unwrap();
-        if matches!(s.state, CoreState::Running | CoreState::Waiting) {
+        if matches!(s.state, CoreState::Running | CoreState::Waiting) && !s.stopping {
             s.state = CoreState::Paused;
             while s.busy {
                 s = self.control.1.wait(s).unwrap();
             }
+            self.shared.set_state(CoreState::Paused);
         }
     }
 
@@ -125,17 +208,34 @@ impl Secondary {
         let mut s = self.control.0.lock().unwrap();
         if s.state == CoreState::Paused {
             s.state = CoreState::Running;
+            self.shared.set_state(CoreState::Running);
+            // Drop any budget that could have accumulated.
+            self.shared
+                .generation
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             self.control.1.notify_one();
         }
     }
 
+    /// Host park: request the stop and wait for the current
+    /// batch to finish, so Parked means no longer executing.
     pub fn park(&self) {
         let mut s = self.control.0.lock().unwrap();
-        s.state = CoreState::Parked;
+        if s.state == CoreState::Parked && !s.busy {
+            s.stopping = false;
+            self.shared.set_state(CoreState::Parked);
+            return;
+        }
+        s.stopping = true;
         s.entry = None;
+        self.control.1.notify_all();
         while s.busy {
             s = self.control.1.wait(s).unwrap();
         }
+        s.state = CoreState::Parked;
+        s.stopping = false;
+        self.shared.set_state(CoreState::Parked);
+        self.control.1.notify_all();
     }
 }
 
@@ -144,7 +244,8 @@ impl Drop for Secondary {
         {
             let mut s = self.control.0.lock().unwrap();
             s.quit = true;
-            self.control.1.notify_one();
+            s.stopping = true;
+            self.control.1.notify_all();
         }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -229,7 +330,7 @@ impl MemOps for Smp {
                         .and_then(Weak::upgrade)
                         .ok_or(BusError::BadAccess)?;
                     match reg {
-                        0 => c.0.lock().unwrap().state as u32,
+                        0 => c.0.lock().unwrap().reported_state() as u32,
                         4 => self.entries.lock().unwrap()[id - 1] as u32,
                         8 => (self.entries.lock().unwrap()[id - 1] >> 32) as u32,
                         12 => 0,
@@ -281,13 +382,20 @@ impl MemOps for Smp {
                         {
                             return Err(BusError::BadAccess);
                         }
+                        if s.stopping {
+                            return Err(BusError::BadAccess);
+                        }
                         s.entry = Some(entry);
                         s.state = CoreState::Running;
                         c.1.notify_one();
                     }
                     2 => {
-                        s.state = CoreState::Parked;
+                        // Request only; the hart thread reports
+                        // Parked after its current batch. Waiting
+                        // here would deadlock on self-park.
+                        s.stopping = true;
                         s.entry = None;
+                        c.1.notify_all();
                     }
                     _ => return Err(BusError::BadAccess),
                 }
@@ -299,7 +407,6 @@ impl MemOps for Smp {
 }
 
 use std::sync::atomic::AtomicU64;
-use std::time::Instant;
 
 struct LocalIrq {
     ipi: AtomicBool,

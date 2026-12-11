@@ -152,6 +152,7 @@
 #define KAZUPC_GPU_BITBLT 0x4u
 #define KAZUPC_SYSTEM_REBOOT 0x1u
 #define KAZUPC_SYSTEM_SHUTDOWN 0x2u
+#define KAZUPC_SYSTEM_SUPPRESS_HELD_INPUT 0x3u
 #define KAZUPC_STORAGE_READ 0x1u
 #define KAZUPC_STORAGE_WRITE 0x2u
 #define KAZUPC_STORAGE_FLUSH 0x3u
@@ -167,7 +168,7 @@
 #define KAZUPC_AUDIO_FORMAT_SAMPLE_RATE 0xbb80u
 #define KAZUPC_AUDIO_FORMAT_CHANNELS 0x2u
 #define KAZUPC_AUDIO_FORMAT_BITS_PER_SAMPLE 0x10u
-#define KAZUPC_AUDIO_FORMAT_BUFFER_FRAMES 0x400u
+#define KAZUPC_AUDIO_FORMAT_BUFFER_FRAMES 0x2000u
 #define KAZUPC_AUDIO_STATUS_RUNNING 0x1u
 #define KAZUPC_AUDIO_STATUS_HALF_EMPTY 0x2u
 #define KAZUPC_AUDIO_STATUS_HOST_OUTPUT 0x4u
@@ -310,12 +311,21 @@ static inline const char *kazupc_device_description(
     return dev ? dev->description : "";
 }
 
-/* Base address of the first device with this UUID, or 0. UUIDs
- * identify a device type across machines, unlike the assigned
- * BAR base or the enumeration ID. */
-static inline uint64_t kazupc_find_uuid(const uint8_t uuid[16]) {
+/* Enumerate every device with this UUID, in bus enumeration
+ * order. A UUID identifies a device type across machines,
+ * unlike the assigned BAR base or the enumeration ID, so
+ * several instances (for example two units of the same model)
+ * may share one UUID; that is not an error. Matching BAR
+ * bases are stored into out_bases up to max entries (out_bases
+ * may be NULL when max is 0, to just count). Returns the total
+ * number of matches, which may exceed max. Pick an instance
+ * by its index in this enumeration order. */
+static inline uint32_t kazupc_find_uuid(const uint8_t uuid[16],
+                                        uint64_t *out_bases,
+                                        uint32_t max) {
     if (!uuid)
         return 0;
+    uint32_t total = 0;
     uint32_t count = kazupc_device_count();
     for (uint32_t i = 0; i < count; i++) {
         kazupc_device dev;
@@ -324,10 +334,22 @@ static inline uint64_t kazupc_find_uuid(const uint8_t uuid[16]) {
         int equal = 1;
         for (uint32_t j = 0; j < 16; j++)
             equal &= dev.uuid[j] == uuid[j];
-        if (equal)
-            return dev.base;
+        if (!equal)
+            continue;
+        if (out_bases && total < max)
+            out_bases[total] = dev.base;
+        total++;
     }
-    return 0;
+    return total;
+}
+
+/* Base address of the first device with this UUID in
+ * enumeration order (instance 0 when duplicates exist), or 0
+ * when absent. */
+static inline uint64_t kazupc_find_uuid_first(
+    const uint8_t uuid[16]) {
+    uint64_t base = 0;
+    return kazupc_find_uuid(uuid, &base, 1) ? base : 0;
 }
 
 /* Base address of the first device of a class, or 0. Results
@@ -535,6 +557,17 @@ static inline void kazupc_reboot(void) {
         kazupc_idle();
 }
 
+/* Mask keys/buttons held right now out of the guest-visible
+   input state until each is physically released and pressed
+   again. Firmware calls this at boot handoff so the Enter or
+   click that selected the boot entry is not seen by the guest
+   as a fresh press; boot does not wait for the release. */
+static inline void kazupc_suppress_held_input(void) {
+    uint64_t base = kazupc_find(KAZUPC_CLASS_SYSTEM);
+    if (base)
+        kazupc_write32(base, KAZUPC_SYSTEM_SUPPRESS_HELD_INPUT);
+}
+
 static inline void kazupc_shutdown(void) {
     uint64_t base = kazupc_find(KAZUPC_CLASS_SYSTEM);
     if (base)
@@ -608,11 +641,13 @@ static inline int kazupc_storage_flush(uint32_t slot) {
 
 /* ---- Audio (s16 stereo 48 kHz ring buffer in guest RAM) ---- */
 
-/* Point the device at a 1024-frame ring buffer in guest RAM
- * (4096 bytes, 4-byte aligned) and start playback. Fill frames
+/* Point the device at an 8192-frame ring buffer in guest RAM
+ * (32768 bytes, 4-byte aligned) and start playback. Fill frames
  * ahead of kazupc_audio_write_pos(), then publish them with
  * kazupc_audio_set_write_pos(). One frame is always kept empty,
- * so at most 1023 frames can be queued. Returns 0 on success. */
+ * so at most 8191 frames (~171 ms) can be queued; read
+ * buffer_frames/free_frames instead of assuming a size.
+ * Returns 0 on success. */
 static inline int kazupc_audio_start(uint64_t dma) {
     uint64_t base = kazupc_find(KAZUPC_CLASS_AUDIO);
     if (!base)

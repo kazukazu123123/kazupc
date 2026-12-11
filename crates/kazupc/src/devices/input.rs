@@ -5,12 +5,27 @@ use std::sync::{Arc, Mutex};
 #[derive(Debug, Default)]
 pub struct Mouse {
     state: Mutex<[i32; 9]>,
+    /// Buttons held at the last suppress_held() snapshot. They
+    /// read as released until physically released, so a click
+    /// that selected a firmware boot entry cannot leak into the
+    /// guest as a fresh press; the next real press reads
+    /// normally.
+    suppressed_buttons: Mutex<i32>,
     signal: Mutex<Option<Arc<InterruptSignal>>>,
 }
 
 impl Mouse {
     pub(crate) fn reset(&self) {
         *self.state.lock().unwrap() = [0; 9];
+        *self.suppressed_buttons.lock().unwrap() = 0;
+    }
+
+    /// Mask every currently held button out of the guest-visible
+    /// state until it is physically released. Boot proceeds
+    /// immediately; nothing waits for the release.
+    pub(crate) fn suppress_held(&self) {
+        let s = self.state.lock().unwrap();
+        *self.suppressed_buttons.lock().unwrap() = s[2];
     }
 
     /// Park the pointer at the display center without raising an
@@ -60,6 +75,7 @@ impl Mouse {
             s[6] = 0;
             s[7] = 0;
             s[2] = 0;
+            *self.suppressed_buttons.lock().unwrap() = 0;
             self.notify();
         }
     }
@@ -79,12 +95,22 @@ impl Mouse {
             return;
         }
         let mut s = self.state.lock().unwrap();
+        let mut suppressed = self.suppressed_buttons.lock().unwrap();
+        let visible_before = s[2] & !*suppressed;
         if down {
             s[2] |= 1 << bit;
         } else {
             s[2] &= !(1 << bit);
+            // Physical release ends suppression for this button,
+            // so the next press is visible again.
+            *suppressed &= !(1 << bit);
         }
-        self.notify();
+        // Only guest-visible changes raise the input IRQ; a
+        // suppressed button coming up changes nothing the guest
+        // can see.
+        if s[2] & !*suppressed != visible_before {
+            self.notify();
+        }
     }
 
     pub fn wheel(&self, delta: i32) {
@@ -94,7 +120,10 @@ impl Mouse {
     }
 
     pub fn release(&self) {
-        self.state.lock().unwrap()[2] = 0;
+        let mut s = self.state.lock().unwrap();
+        s[2] = 0;
+        *self.suppressed_buttons.lock().unwrap() = 0;
+        drop(s);
         self.notify();
     }
 }
@@ -106,7 +135,12 @@ impl MemOps for Mouse {
         }
         let mut s = self.state.lock().unwrap();
         let i = (o / 4) as usize;
-        d.copy_from_slice(&s[i].to_le_bytes());
+        let value = if i == 2 {
+            s[2] & !*self.suppressed_buttons.lock().unwrap()
+        } else {
+            s[i]
+        };
+        d.copy_from_slice(&value.to_le_bytes());
         if matches!(i, 3 | 6 | 7) && !a.debug {
             s[i] = 0;
         }
@@ -128,6 +162,7 @@ impl MemOps for Mouse {
             s[7] = 0;
             s[8] = 0;
             s[2] = 0;
+            *self.suppressed_buttons.lock().unwrap() = 0;
             s[3] = 0;
             self.notify();
         }
@@ -138,12 +173,26 @@ impl MemOps for Mouse {
 #[derive(Debug, Default)]
 pub struct Keyboard {
     keys: Mutex<[u32; 8]>,
+    /// Keys held at the last suppress_held() snapshot. They read
+    /// as released until physically released, so the Enter that
+    /// picked a firmware boot entry cannot leak into the guest
+    /// as a fresh press; the next real press reads normally.
+    suppressed_keys: Mutex<[u32; 8]>,
     signal: Mutex<Option<Arc<InterruptSignal>>>,
 }
 
 impl Keyboard {
     pub(crate) fn reset(&self) {
         *self.keys.lock().unwrap() = [0; 8];
+        *self.suppressed_keys.lock().unwrap() = [0; 8];
+    }
+
+    /// Mask every currently held key out of the guest-visible
+    /// state until it is physically released. Boot proceeds
+    /// immediately; nothing waits for the release.
+    pub(crate) fn suppress_held(&self) {
+        let k = self.keys.lock().unwrap();
+        *self.suppressed_keys.lock().unwrap() = *k;
     }
 
     pub(crate) fn connect_interrupt(&self, signal: Arc<InterruptSignal>) {
@@ -158,18 +207,31 @@ impl Keyboard {
 
     pub fn key(&self, code: u8, down: bool) {
         let mut k = self.keys.lock().unwrap();
+        let mut suppressed = self.suppressed_keys.lock().unwrap();
         let i = code as usize / 32;
         let b = 1u32 << (code % 32);
+        let visible_before = k[i] & !suppressed[i];
         if down {
             k[i] |= b;
         } else {
             k[i] &= !b;
+            // Physical release ends suppression for this key, so
+            // the next press is visible again.
+            suppressed[i] &= !b;
         }
-        self.notify();
+        // Only guest-visible changes raise the input IRQ; a
+        // suppressed key coming up (or host key-repeat while it
+        // is held) changes nothing the guest can see.
+        if k[i] & !suppressed[i] != visible_before {
+            self.notify();
+        }
     }
 
     pub fn release(&self) {
-        *self.keys.lock().unwrap() = [0; 8];
+        let mut k = self.keys.lock().unwrap();
+        *k = [0; 8];
+        *self.suppressed_keys.lock().unwrap() = [0; 8];
+        drop(k);
         self.notify();
     }
 }
@@ -179,7 +241,10 @@ impl MemOps for Keyboard {
         if o % 4 != 0 || o >= 32 || d.len() != 4 {
             return Err(BusError::BadAccess);
         }
-        d.copy_from_slice(&self.keys.lock().unwrap()[(o / 4) as usize].to_le_bytes());
+        let i = (o / 4) as usize;
+        let keys = self.keys.lock().unwrap();
+        let value = keys[i] & !self.suppressed_keys.lock().unwrap()[i];
+        d.copy_from_slice(&value.to_le_bytes());
         Ok(())
     }
 

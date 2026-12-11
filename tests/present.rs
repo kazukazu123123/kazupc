@@ -187,3 +187,52 @@ fn reset_clears_queued_flip() {
     flip(&mut cpu);
     assert_eq!(cpu.capture_frame(id).unwrap().pixels, vec![0; 16]);
 }
+
+#[test]
+fn reset_restores_configured_mode() {
+    let mut cpu = kazupc::KazuPC::default();
+    let id = cpu
+        .add_display(kazupc::DisplayConfig {
+            width: 128,
+            height: 96,
+            refresh_rate: 1000,
+        })
+        .unwrap();
+    let present = cpu.enable_present(id).unwrap();
+    let gpu = cpu.enable_gpu(id).unwrap();
+    let read32 = |cpu: &kazupc::KazuPC, addr: u64| {
+        u32::from_le_bytes(cpu.read_memory(addr, 4).unwrap().try_into().unwrap())
+    };
+    // Guest selects a different resolution, then leaves a
+    // different pending mode unapplied.
+    cpu.write_memory(present + 1568, &256u32.to_le_bytes())
+        .unwrap();
+    cpu.write_memory(present + 1572, &192u32.to_le_bytes())
+        .unwrap();
+    cpu.write_memory(present + 1576, &1u32.to_le_bytes())
+        .unwrap();
+    assert_eq!(cpu.get_display(id).unwrap().width, 256);
+    cpu.write_memory(present + 1568, &320u32.to_le_bytes())
+        .unwrap();
+    cpu.write_memory(present + 1572, &240u32.to_le_bytes())
+        .unwrap();
+
+    cpu.reset();
+
+    // Mode, GPU geometry, display info and scanout all return
+    // to the configured mode; the pending mode is gone too, so
+    // applying now keeps the configured mode.
+    assert_eq!(read32(&cpu, present + 1568), 128);
+    assert_eq!(read32(&cpu, present + 1572), 96);
+    assert_eq!(read32(&cpu, gpu + 28), 128);
+    assert_eq!(read32(&cpu, gpu + 32), 96);
+    let info = cpu.get_display(id).unwrap();
+    assert_eq!((info.width, info.height), (128, 96));
+    let frame = cpu.capture_frame(id).unwrap();
+    assert_eq!((frame.width, frame.height), (128, 96));
+    assert_eq!(frame.pixels.len(), 128 * 96 * 4);
+    cpu.write_memory(present + 1576, &1u32.to_le_bytes())
+        .unwrap();
+    assert_eq!(read32(&cpu, present + 1568), 128);
+    assert_eq!(read32(&cpu, present + 1572), 96);
+}

@@ -98,6 +98,9 @@ pub(crate) struct Present {
     space: std::sync::Weak<rsemu_core::space::AddressSpace>,
     address: u64,
     mode: DisplayMode,
+    /// Configured mode restored on reset, like a real display
+    /// returning to its firmware/default mode after a reboot.
+    initial: (u32, u32),
     /// Pending mode from the mode width/height registers; applied
     /// (and validated) when the guest writes 1 to the apply register.
     pending: std::sync::Mutex<(u32, u32)>,
@@ -127,6 +130,7 @@ impl Present {
             space: Arc::downgrade(space),
             address,
             mode,
+            initial,
             pending: std::sync::Mutex::new(initial),
             rect: std::sync::Mutex::new([0; 4]),
             cursor: std::sync::Mutex::new([0; 387]),
@@ -168,15 +172,18 @@ impl Present {
         f.0 = f.0.wrapping_add(1);
     }
 
-    /// Reset scanout state: black front buffer, no queued flip,
-    /// cursor hidden. Returns the new flip counter.
+    /// Reset scanout state: configured mode restored, black front
+    /// buffer, no queued flip, cursor hidden. Returns the new
+    /// flip counter.
     pub fn reset(&self) -> u64 {
+        *self.mode.lock().unwrap() = self.initial;
+        *self.pending.lock().unwrap() = self.initial;
         self.cursor.lock().unwrap().fill(0);
         self.shown_cursor.lock().unwrap().fill(0);
         *self.cursor_dirty.lock().unwrap() = false;
         *self.pending_flip.lock().unwrap() = None;
         let mut f = self.front.lock().unwrap();
-        f.1.fill(0);
+        f.1 = vec![0; mode_len(self.initial)];
         f.0 = f.0.wrapping_add(1);
         f.0
     }

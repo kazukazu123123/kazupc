@@ -102,6 +102,33 @@ static inline int kazupc_screen_height(void) {
     return kazupc_display_get().height;
 }
 
+/* Read display 0 resolution into *width and *height. Either
+ * pointer may be NULL to skip that dimension. */
+static inline void kazupc_get_resolution(int *width, int *height) {
+    kazupc_display d = kazupc_display_get();
+    if (width)
+        *width = d.width;
+    if (height)
+        *height = d.height;
+}
+
+/* Change display 0 resolution. Valid modes are 64..=3840 wide
+ * and 64..=2160 high; an invalid mode is ignored. Takes effect
+ * immediately: the host window resizes and the next frame
+ * should be drawn at the new size. Returns 1 when the new
+ * mode is in effect, 0 otherwise. */
+static inline int kazupc_set_resolution(int width, int height) {
+    uint64_t base = kazupc_find(KAZUPC_CLASS_PRESENT);
+    if (!base || width < 64 || width > 3840 || height < 64 ||
+        height > 2160)
+        return 0;
+    kazupc_write32(base + KAZUPC_PRESENT_MODE_WIDTH, (uint32_t)width);
+    kazupc_write32(base + KAZUPC_PRESENT_MODE_HEIGHT, (uint32_t)height);
+    kazupc_write32(base + KAZUPC_PRESENT_MODE_APPLY, 1);
+    return kazupc_screen_width() == width &&
+           kazupc_screen_height() == height;
+}
+
 /* Filled rectangle, clipped to the screen. Alpha blends. */
 static inline void kazupc_rect(int x, int y, int w, int h,
                                uint32_t color) {
@@ -182,10 +209,12 @@ static inline void kazupc_wait_vsync(void) {
 
 /* ---- Devices ---- */
 
-/* Fill *out with the first device carrying this stable
- * device-type UUID (the KAZUPC_<DEVICE>_UUID constants), or
- * return 0 when absent. kazupc_find_uuid() from the HAL returns
- * just its BAR base; kazupc_device_name() and
+/* A UUID identifies a device type (the KAZUPC_<DEVICE>_UUID
+ * constants), not a single instance: several devices may carry
+ * the same UUID, and that is not an error. Fill *out with the
+ * first such device in bus enumeration order, or return 0 when
+ * absent. kazupc_find_uuid_first() from the HAL returns just
+ * its BAR base; kazupc_device_name() and
  * kazupc_device_description() read the record strings. Class
  * lookup (kazupc_find(KAZUPC_CLASS_MOUSE)) keeps working. */
 static inline int kazupc_device_by_uuid(const uint8_t uuid[16],
@@ -203,6 +232,35 @@ static inline int kazupc_device_by_uuid(const uint8_t uuid[16],
             return 1;
     }
     return 0;
+}
+
+/* Fill out[] with the records of every device carrying this
+ * device-type UUID, in bus enumeration order, up to max
+ * entries (out may be NULL when max is 0, to just count).
+ * Returns the total number of matches, which may exceed max;
+ * pick an instance by its index in this order. For BAR bases
+ * only, kazupc_find_uuid(uuid, bases, max) from the HAL does
+ * the same enumeration. */
+static inline uint32_t kazupc_devices_by_uuid(
+    const uint8_t uuid[16], kazupc_device *out, uint32_t max) {
+    if (!uuid)
+        return 0;
+    uint32_t total = 0;
+    uint32_t count = kazupc_device_count();
+    for (uint32_t i = 0; i < count; i++) {
+        kazupc_device dev;
+        if (!kazupc_device_get(i, &dev))
+            continue;
+        int equal = 1;
+        for (uint32_t j = 0; j < 16; j++)
+            equal &= dev.uuid[j] == uuid[j];
+        if (!equal)
+            continue;
+        if (out && total < max)
+            out[total] = dev;
+        total++;
+    }
+    return total;
 }
 
 /* ---- Input ---- */
@@ -275,8 +333,9 @@ static inline void kazupc_sleep_ms(uint32_t ms) {
 
 /* Queue interleaved s16 stereo samples for playback, starting
  * the device on first use. Blocks (polling) until every frame
- * is queued; the ring holds 1023 frames (~21 ms), so feed it
- * in small chunks from your frame loop. Returns frames queued,
+ * is queued; the ring holds 8191 frames (~171 ms), so a
+ * frame-loop feed has several frames of underrun slack.
+ * Returns frames queued,
  * or 0 if there is no audio device. The HAL also exposes the
  * raw ring (kazupc_audio_start/free_frames/write_pos) for
  * interrupt-driven feeding; the half-empty IRQ is pending
