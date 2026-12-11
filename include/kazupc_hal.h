@@ -50,6 +50,8 @@
 #define KAZUPC_STORAGE_SIZE 0x1000u
 #define KAZUPC_CLASS_RTC 0xcu
 #define KAZUPC_RTC_SIZE 0x30u
+#define KAZUPC_CLASS_AUDIO 0xeu
+#define KAZUPC_AUDIO_SIZE 0x40u
 #define KAZUPC_CLASS_CUSTOM 0xdu
 #define KAZUPC_MOUSE_X 0x0u
 #define KAZUPC_MOUSE_Y 0x4u
@@ -105,6 +107,22 @@
 #define KAZUPC_RTC_SECOND 0x24u
 #define KAZUPC_RTC_WEEKDAY 0x28u
 #define KAZUPC_RTC_DAY_OF_YEAR 0x2cu
+#define KAZUPC_AUDIO_STATUS 0x0u
+#define KAZUPC_AUDIO_CONTROL 0x4u
+#define KAZUPC_AUDIO_DMA_LO 0x8u
+#define KAZUPC_AUDIO_DMA_HI 0xcu
+#define KAZUPC_AUDIO_WRITE_POS 0x10u
+#define KAZUPC_AUDIO_READ_POS 0x14u
+#define KAZUPC_AUDIO_FREE_FRAMES 0x18u
+#define KAZUPC_AUDIO_UNDERRUN_COUNT 0x1cu
+#define KAZUPC_AUDIO_SAMPLE_RATE 0x20u
+#define KAZUPC_AUDIO_CHANNELS 0x24u
+#define KAZUPC_AUDIO_BITS_PER_SAMPLE 0x28u
+#define KAZUPC_AUDIO_BUFFER_FRAMES 0x2cu
+#define KAZUPC_AUDIO_IRQ_ENABLE 0x30u
+#define KAZUPC_AUDIO_IRQ_STATUS 0x34u
+#define KAZUPC_AUDIO_FRAMES_PLAYED_LO 0x38u
+#define KAZUPC_AUDIO_FRAMES_PLAYED_HI 0x3cu
 #define KAZUPC_STORAGE_VERSION 0x0u
 #define KAZUPC_STORAGE_FEATURES 0x4u
 #define KAZUPC_STORAGE_STATUS 0x8u
@@ -146,10 +164,20 @@
 #define KAZUPC_STORAGE_MAX_SECTORS 0x80u
 #define KAZUPC_MOUSE_MODE_ABSOLUTE 0x0u
 #define KAZUPC_MOUSE_MODE_RELATIVE 0x1u
+#define KAZUPC_AUDIO_FORMAT_SAMPLE_RATE 0xbb80u
+#define KAZUPC_AUDIO_FORMAT_CHANNELS 0x2u
+#define KAZUPC_AUDIO_FORMAT_BITS_PER_SAMPLE 0x10u
+#define KAZUPC_AUDIO_FORMAT_BUFFER_FRAMES 0x400u
+#define KAZUPC_AUDIO_STATUS_RUNNING 0x1u
+#define KAZUPC_AUDIO_STATUS_HALF_EMPTY 0x2u
+#define KAZUPC_AUDIO_STATUS_HOST_OUTPUT 0x4u
+#define KAZUPC_AUDIO_CONTROL_ENABLE 0x1u
+#define KAZUPC_AUDIO_IRQ_HALF_EMPTY 0x1u
 #define KAZUPC_IRQ_MOUSE 0x0u
 #define KAZUPC_IRQ_KEYBOARD 0x1u
 #define KAZUPC_IRQ_STORAGE 0x2u
 #define KAZUPC_IRQ_VSYNC_BASE 0x3u
+#define KAZUPC_IRQ_AUDIO 0x7u
 
 static const uint8_t KAZUPC_OTHER_UUID[16] = {0x9f, 0xfe, 0x68, 0xd2, 0x04, 0x52, 0x57, 0x38, 0xa6, 0xe6, 0x28, 0xba, 0xd4, 0xee, 0x46, 0xab};
 #define KAZUPC_OTHER_NAME "KazuPC Other Device"
@@ -190,6 +218,9 @@ static const uint8_t KAZUPC_STORAGE_UUID[16] = {0x08, 0x70, 0x1d, 0xe4, 0x2c, 0x
 static const uint8_t KAZUPC_RTC_UUID[16] = {0x0e, 0x27, 0x96, 0xdf, 0xd4, 0xcf, 0x5c, 0xad, 0x89, 0xec, 0x1b, 0xba, 0xe4, 0xe1, 0x3f, 0x53};
 #define KAZUPC_RTC_NAME "KazuPC RTC"
 #define KAZUPC_RTC_DESCRIPTION "Host wall-clock date and time in UTC"
+static const uint8_t KAZUPC_AUDIO_UUID[16] = {0xbe, 0xba, 0x11, 0xd2, 0x49, 0xc9, 0x41, 0x20, 0xb2, 0x25, 0x8b, 0x90, 0xa0, 0xeb, 0xa5, 0x3e};
+#define KAZUPC_AUDIO_NAME "KazuPC Audio"
+#define KAZUPC_AUDIO_DESCRIPTION "Stereo PCM output, 48 kHz s16 ring buffer"
 static const uint8_t KAZUPC_CUSTOM_UUID[16] = {0x85, 0xb7, 0x47, 0x45, 0xb2, 0x57, 0x53, 0xbb, 0x81, 0xca, 0x91, 0x2b, 0xa1, 0xee, 0x15, 0xab};
 #define KAZUPC_CUSTOM_NAME "KazuPC Custom Device"
 #define KAZUPC_CUSTOM_DESCRIPTION "User-defined device identified by UUID"
@@ -573,6 +604,69 @@ static inline int kazupc_storage_write(uint32_t slot, uint64_t lba,
 
 static inline int kazupc_storage_flush(uint32_t slot) {
     return kazupc_storage_command(slot, KAZUPC_STORAGE_FLUSH, 0, 0, 0);
+}
+
+/* ---- Audio (s16 stereo 48 kHz ring buffer in guest RAM) ---- */
+
+/* Point the device at a 1024-frame ring buffer in guest RAM
+ * (4096 bytes, 4-byte aligned) and start playback. Fill frames
+ * ahead of kazupc_audio_write_pos(), then publish them with
+ * kazupc_audio_set_write_pos(). One frame is always kept empty,
+ * so at most 1023 frames can be queued. Returns 0 on success. */
+static inline int kazupc_audio_start(uint64_t dma) {
+    uint64_t base = kazupc_find(KAZUPC_CLASS_AUDIO);
+    if (!base)
+        return -1;
+    kazupc_write32(base + KAZUPC_AUDIO_CONTROL, 0);
+    kazupc_write32(base + KAZUPC_AUDIO_DMA_LO, (uint32_t)dma);
+    kazupc_write32(base + KAZUPC_AUDIO_DMA_HI, (uint32_t)(dma >> 32));
+    kazupc_write32(base + KAZUPC_AUDIO_WRITE_POS, 0);
+    kazupc_write32(base + KAZUPC_AUDIO_CONTROL,
+                   KAZUPC_AUDIO_CONTROL_ENABLE);
+    return (kazupc_read32(base + KAZUPC_AUDIO_STATUS) &
+            KAZUPC_AUDIO_STATUS_RUNNING)
+               ? 0
+               : -1;
+}
+
+static inline void kazupc_audio_stop(void) {
+    uint64_t base = kazupc_find(KAZUPC_CLASS_AUDIO);
+    if (base)
+        kazupc_write32(base + KAZUPC_AUDIO_CONTROL, 0);
+}
+
+static inline uint32_t kazupc_audio_status(void) {
+    uint64_t base = kazupc_find(KAZUPC_CLASS_AUDIO);
+    return base ? kazupc_read32(base + KAZUPC_AUDIO_STATUS) : 0;
+}
+
+static inline uint32_t kazupc_audio_write_pos(void) {
+    uint64_t base = kazupc_find(KAZUPC_CLASS_AUDIO);
+    return base ? kazupc_read32(base + KAZUPC_AUDIO_WRITE_POS) : 0;
+}
+
+static inline void kazupc_audio_set_write_pos(uint32_t pos) {
+    uint64_t base = kazupc_find(KAZUPC_CLASS_AUDIO);
+    if (base)
+        kazupc_write32(base + KAZUPC_AUDIO_WRITE_POS,
+                       pos % KAZUPC_AUDIO_FORMAT_BUFFER_FRAMES);
+}
+
+static inline uint32_t kazupc_audio_read_pos(void) {
+    uint64_t base = kazupc_find(KAZUPC_CLASS_AUDIO);
+    return base ? kazupc_read32(base + KAZUPC_AUDIO_READ_POS) : 0;
+}
+
+/* Frames that can still be queued before the ring is full. */
+static inline uint32_t kazupc_audio_free_frames(void) {
+    uint64_t base = kazupc_find(KAZUPC_CLASS_AUDIO);
+    return base ? kazupc_read32(base + KAZUPC_AUDIO_FREE_FRAMES) : 0;
+}
+
+static inline uint32_t kazupc_audio_underruns(void) {
+    uint64_t base = kazupc_find(KAZUPC_CLASS_AUDIO);
+    return base ? kazupc_read32(base + KAZUPC_AUDIO_UNDERRUN_COUNT)
+                : 0;
 }
 
 #ifdef __cplusplus

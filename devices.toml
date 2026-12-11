@@ -138,6 +138,14 @@ class = 12
 size = 48
 
 [[device]]
+id = "audio"
+name = "KazuPC Audio"
+description = "Stereo PCM output, 48 kHz s16 ring buffer"
+uuid = "beba11d2-49c9-4120-b225-8b90a0eba53e"
+class = 14
+size = 64
+
+[[device]]
 id = "custom"
 name = "KazuPC Custom Device"
 description = "User-defined device identified by UUID"
@@ -216,6 +224,24 @@ second = 36
 weekday = 40
 day_of_year = 44
 
+[registers.audio]
+status = 0
+control = 4
+dma_lo = 8
+dma_hi = 12
+write_pos = 16
+read_pos = 20
+free_frames = 24
+underrun_count = 28
+sample_rate = 32
+channels = 36
+bits_per_sample = 40
+buffer_frames = 44
+irq_enable = 48
+irq_status = 52
+frames_played_lo = 56
+frames_played_hi = 60
+
 [registers.storage]
 version = 0
 features = 4
@@ -262,6 +288,15 @@ storage_max_disks = 8
 storage_max_sectors = 128
 mouse_mode_absolute = 0
 mouse_mode_relative = 1
+audio_format_sample_rate = 48000
+audio_format_channels = 2
+audio_format_bits_per_sample = 16
+audio_format_buffer_frames = 1024
+audio_status_running = 1
+audio_status_half_empty = 2
+audio_status_host_output = 4
+audio_control_enable = 1
+audio_irq_half_empty = 1
 
 # Pending-interrupt bits in the interrupt controller.
 
@@ -270,3 +305,4 @@ mouse = 0
 keyboard = 1
 storage = 2
 vsync_base = 3
+audio = 7

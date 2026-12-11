@@ -52,6 +52,7 @@ kccioi-ui = { path = "../kccioi-ui" }
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.101.0", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm"] }
 wry = "0.58.2"
+cpal = "0.18.2"
 
 [[test]]
 name = "widgets"
@@ -88,3 +89,7 @@ path = "../../tests/rtc.rs"
 [[test]]
 name = "bus_records"
 path = "../../tests/bus_records.rs"
+
+[[test]]
+name = "audio"
+path = "../../tests/audio.rs"

@@ -3,6 +3,10 @@ mod devices;
 mod machine;
 mod smp;
 pub use cpu::{CpuSnapshot, format_crash_report, trap_cause_name};
+pub use devices::audio::{
+    AUDIO_BITS_PER_SAMPLE, AUDIO_BUFFER_FRAMES, AUDIO_CHANNELS, AUDIO_IRQ, AUDIO_SAMPLE_RATE,
+    AUDIO_SIZE, Audio,
+};
 pub use devices::bus::{
     BUS_BASE, BUS_SIZE, DeviceClass, DeviceInfo, MMIO_WINDOW_BASE, MMIO_WINDOW_SIZE,
     VRAM_WINDOW_BASE, VRAM_WINDOW_SIZE,

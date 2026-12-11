@@ -384,3 +384,56 @@ pub fn gpu_rect(x: i32, y: i32, w: i32, h: i32, color: u32) {
     write(a + GPU_COLOR as usize, color);
     write(a + GPU_COMMAND as usize, GPU_RECT);
 }
+
+/// Start audio playback from a 1024-frame s16 stereo ring
+/// buffer at `dma` in guest RAM (4096 bytes, 4-byte aligned).
+/// Fill frames ahead of `audio_write_pos` and publish them
+/// with `audio_set_write_pos`. Returns false if absent or the
+/// DMA address was rejected.
+pub fn audio_start(dma: usize) -> bool {
+    let Some(a) = find(CLASS_AUDIO) else {
+        return false;
+    };
+    write(a + AUDIO_CONTROL as usize, 0);
+    write(a + AUDIO_DMA_LO as usize, dma as u32);
+    write(a + AUDIO_DMA_HI as usize, ((dma as u64) >> 32) as u32);
+    write(a + AUDIO_WRITE_POS as usize, 0);
+    write(a + AUDIO_CONTROL as usize, AUDIO_CONTROL_ENABLE);
+    read(a + AUDIO_STATUS as usize) & AUDIO_STATUS_RUNNING != 0
+}
+
+pub fn audio_stop() {
+    if let Some(a) = find(CLASS_AUDIO) {
+        write(a + AUDIO_CONTROL as usize, 0);
+    }
+}
+
+pub fn audio_status() -> u32 {
+    find(CLASS_AUDIO).map_or(0, |a| read(a + AUDIO_STATUS as usize))
+}
+
+pub fn audio_write_pos() -> u32 {
+    find(CLASS_AUDIO).map_or(0, |a| read(a + AUDIO_WRITE_POS as usize))
+}
+
+pub fn audio_set_write_pos(pos: u32) {
+    if let Some(a) = find(CLASS_AUDIO) {
+        write(
+            a + AUDIO_WRITE_POS as usize,
+            pos % AUDIO_FORMAT_BUFFER_FRAMES,
+        );
+    }
+}
+
+pub fn audio_read_pos() -> u32 {
+    find(CLASS_AUDIO).map_or(0, |a| read(a + AUDIO_READ_POS as usize))
+}
+
+/// Frames that can still be queued before the ring is full.
+pub fn audio_free_frames() -> u32 {
+    find(CLASS_AUDIO).map_or(0, |a| read(a + AUDIO_FREE_FRAMES as usize))
+}
+
+pub fn audio_underruns() -> u32 {
+    find(CLASS_AUDIO).map_or(0, |a| read(a + AUDIO_UNDERRUN_COUNT as usize))
+}

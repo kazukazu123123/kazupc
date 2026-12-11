@@ -740,6 +740,69 @@ static inline int kazupc_storage_flush(uint32_t slot) {
     return kazupc_storage_command(slot, KAZUPC_STORAGE_FLUSH, 0, 0, 0);
 }
 
+/* ---- Audio (s16 stereo 48 kHz ring buffer in guest RAM) ---- */
+
+/* Point the device at a 1024-frame ring buffer in guest RAM
+ * (4096 bytes, 4-byte aligned) and start playback. Fill frames
+ * ahead of kazupc_audio_write_pos(), then publish them with
+ * kazupc_audio_set_write_pos(). One frame is always kept empty,
+ * so at most 1023 frames can be queued. Returns 0 on success. */
+static inline int kazupc_audio_start(uint64_t dma) {
+    uint64_t base = kazupc_find(KAZUPC_CLASS_AUDIO);
+    if (!base)
+        return -1;
+    kazupc_write32(base + KAZUPC_AUDIO_CONTROL, 0);
+    kazupc_write32(base + KAZUPC_AUDIO_DMA_LO, (uint32_t)dma);
+    kazupc_write32(base + KAZUPC_AUDIO_DMA_HI, (uint32_t)(dma >> 32));
+    kazupc_write32(base + KAZUPC_AUDIO_WRITE_POS, 0);
+    kazupc_write32(base + KAZUPC_AUDIO_CONTROL,
+                   KAZUPC_AUDIO_CONTROL_ENABLE);
+    return (kazupc_read32(base + KAZUPC_AUDIO_STATUS) &
+            KAZUPC_AUDIO_STATUS_RUNNING)
+               ? 0
+               : -1;
+}
+
+static inline void kazupc_audio_stop(void) {
+    uint64_t base = kazupc_find(KAZUPC_CLASS_AUDIO);
+    if (base)
+        kazupc_write32(base + KAZUPC_AUDIO_CONTROL, 0);
+}
+
+static inline uint32_t kazupc_audio_status(void) {
+    uint64_t base = kazupc_find(KAZUPC_CLASS_AUDIO);
+    return base ? kazupc_read32(base + KAZUPC_AUDIO_STATUS) : 0;
+}
+
+static inline uint32_t kazupc_audio_write_pos(void) {
+    uint64_t base = kazupc_find(KAZUPC_CLASS_AUDIO);
+    return base ? kazupc_read32(base + KAZUPC_AUDIO_WRITE_POS) : 0;
+}
+
+static inline void kazupc_audio_set_write_pos(uint32_t pos) {
+    uint64_t base = kazupc_find(KAZUPC_CLASS_AUDIO);
+    if (base)
+        kazupc_write32(base + KAZUPC_AUDIO_WRITE_POS,
+                       pos % KAZUPC_AUDIO_FORMAT_BUFFER_FRAMES);
+}
+
+static inline uint32_t kazupc_audio_read_pos(void) {
+    uint64_t base = kazupc_find(KAZUPC_CLASS_AUDIO);
+    return base ? kazupc_read32(base + KAZUPC_AUDIO_READ_POS) : 0;
+}
+
+/* Frames that can still be queued before the ring is full. */
+static inline uint32_t kazupc_audio_free_frames(void) {
+    uint64_t base = kazupc_find(KAZUPC_CLASS_AUDIO);
+    return base ? kazupc_read32(base + KAZUPC_AUDIO_FREE_FRAMES) : 0;
+}
+
+static inline uint32_t kazupc_audio_underruns(void) {
+    uint64_t base = kazupc_find(KAZUPC_CLASS_AUDIO);
+    return base ? kazupc_read32(base + KAZUPC_AUDIO_UNDERRUN_COUNT)
+                : 0;
+}
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

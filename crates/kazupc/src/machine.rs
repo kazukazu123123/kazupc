@@ -80,6 +80,7 @@ pub struct KazuPC {
     timer: Option<Arc<crate::devices::timer::Timer>>,
     storage: Option<Arc<crate::StorageController>>,
     rtc: Option<Arc<crate::devices::rtc::Rtc>>,
+    audio: Option<Arc<crate::devices::audio::Audio>>,
     space: Arc<AddressSpace>,
     _ram: Ram,
     state: State,
@@ -172,6 +173,7 @@ impl KazuPC {
             timer: None,
             storage: None,
             rtc: None,
+            audio: None,
             cpu: Cpu::new(space.clone(), RAM_BASE, 0),
             reset_vector: RAM_BASE,
             system: None,
@@ -501,6 +503,25 @@ impl KazuPC {
         Ok(base)
     }
 
+    /// Add the audio device; returns its handle for host
+    /// playback/tests. The assigned BAR base is discoverable
+    /// through the bus (class Audio).
+    pub fn add_audio(&mut self) -> Result<Arc<crate::devices::audio::Audio>, String> {
+        if self.audio.is_some() {
+            return Err("Audio already mapped".into());
+        }
+        let audio = Arc::new(crate::devices::audio::Audio::new(
+            &self.space,
+            self.config.ram_size,
+            self.input_irq.clone(),
+        ));
+        self.add_device("audio", crate::AUDIO_SIZE, audio.clone())?;
+        self.audio = Some(audio.clone());
+        let reset = audio.clone();
+        self.device_resets.push(Box::new(move || reset.reset()));
+        Ok(audio)
+    }
+
     pub fn enable_storage(&mut self) -> Result<Arc<crate::StorageController>, String> {
         if self.storage.is_some() {
             return Err("Storage controller already enabled".into());
@@ -554,6 +575,13 @@ impl KazuPC {
             .unwrap_or(limit)
             .min(limit)
             .min(vsync.unwrap_or(limit));
+        // Silent (timed) audio consumption drains the ring in
+        // service(); wake often enough to keep it paced.
+        let timeout = if self.audio.as_ref().is_some_and(|a| a.is_running()) {
+            timeout.min(Duration::from_millis(10))
+        } else {
+            timeout
+        };
         // An expired timer the guest ignores (wfi with MTIE clear)
         // would otherwise make the worker spin at full CPU: the
         // deadline is already visible to the guest, so a short wait
@@ -572,6 +600,9 @@ impl KazuPC {
         }
         if let Some(storage) = &self.storage {
             storage.service();
+        }
+        if let Some(audio) = &self.audio {
+            audio.service();
         }
         self.service_vsync();
         let input = self.input_irq.pending();
@@ -948,6 +979,7 @@ impl KazuPC {
             "system" => (crate::DeviceClass::System, 0),
             "storage" => (crate::DeviceClass::Storage, crate::STORAGE_IRQ),
             "rtc" => (crate::DeviceClass::Rtc, 0),
+            "audio" => (crate::DeviceClass::Audio, crate::AUDIO_IRQ),
             _ => (crate::DeviceClass::Other, 0),
         };
         let address = self.mmio.allocate(size)?;

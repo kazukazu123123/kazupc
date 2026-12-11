@@ -60,6 +60,13 @@ the next vsync after `kazupc_present()`. Input is polled.
   `kazupc_date` struct (year, month, day, hour, minute, second,
   weekday with 0 = Sunday).
 - `kazupc_sleep_ms(ms)` - sleep on the timer instead of spinning.
+- `kazupc_audio_write(samples, frames)` - queue interleaved s16
+  stereo 48 kHz samples for playback (starts the device on
+  first use, blocks until queued; feed small chunks per frame).
+  `kazupc_audio_stop_playback()` stops it. The low-level HAL
+  ring API (`kazupc_audio_start`, `kazupc_audio_free_frames`,
+  `kazupc_audio_write_pos`, half-empty IRQ bit
+  `KAZUPC_IRQ_AUDIO`) is there for interrupt-driven feeding.
 - `kazupc_device_by_uuid(KAZUPC_MOUSE_UUID, &dev)` - find a
   device by its stable device-type UUID; the record also carries
   its display name and description (`kazupc_device_name(&dev)`,

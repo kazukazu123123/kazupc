@@ -102,6 +102,7 @@ pub enum DeviceClass {
     Rtc = 12,
     /// User-defined device; identified by its UUID, not class.
     Custom = 13,
+    Audio = 14,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -158,6 +159,7 @@ fn metadata(class: DeviceClass) -> ([u8; 16], &'static str, &'static str) {
         ),
         DeviceClass::Rtc => (map::RTC_UUID, map::RTC_NAME, map::RTC_DESCRIPTION),
         DeviceClass::Custom => (map::CUSTOM_UUID, map::CUSTOM_NAME, map::CUSTOM_DESCRIPTION),
+        DeviceClass::Audio => (map::AUDIO_UUID, map::AUDIO_NAME, map::AUDIO_DESCRIPTION),
     }
 }
 

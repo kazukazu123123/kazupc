@@ -270,6 +270,52 @@ static inline void kazupc_sleep_ms(uint32_t ms) {
     kazupc_deadline(~0ULL);
 }
 
+
+/* ---- Audio (s16 stereo 48 kHz) ---- */
+
+/* Queue interleaved s16 stereo samples for playback, starting
+ * the device on first use. Blocks (polling) until every frame
+ * is queued; the ring holds 1023 frames (~21 ms), so feed it
+ * in small chunks from your frame loop. Returns frames queued,
+ * or 0 if there is no audio device. The HAL also exposes the
+ * raw ring (kazupc_audio_start/free_frames/write_pos) for
+ * interrupt-driven feeding; the half-empty IRQ is pending
+ * bit KAZUPC_IRQ_AUDIO. */
+static inline uint32_t kazupc_audio_write(const int16_t *samples,
+                                          uint32_t frames) {
+    static int16_t ring[KAZUPC_AUDIO_FORMAT_BUFFER_FRAMES * 2];
+    static int started;
+    if (!kazupc_find(KAZUPC_CLASS_AUDIO) || !samples)
+        return 0;
+    if (!started) {
+        if (kazupc_audio_start((uint64_t)(uintptr_t)ring) != 0)
+            return 0;
+        started = 1;
+    }
+    uint32_t done = 0;
+    while (done < frames) {
+        uint32_t free_frames = kazupc_audio_free_frames();
+        if (free_frames == 0)
+            continue;
+        uint32_t chunk = frames - done;
+        if (chunk > free_frames)
+            chunk = free_frames;
+        uint32_t pos = kazupc_audio_write_pos();
+        for (uint32_t i = 0; i < chunk; i++) {
+            uint32_t at = (pos + i) % KAZUPC_AUDIO_FORMAT_BUFFER_FRAMES;
+            ring[at * 2] = samples[(done + i) * 2];
+            ring[at * 2 + 1] = samples[(done + i) * 2 + 1];
+        }
+        kazupc_audio_set_write_pos(pos + chunk);
+        done += chunk;
+    }
+    return done;
+}
+
+static inline void kazupc_audio_stop_playback(void) {
+    kazupc_audio_stop();
+}
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

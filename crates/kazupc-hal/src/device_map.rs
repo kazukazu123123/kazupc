@@ -82,6 +82,10 @@ pub const CLASS_RTC: u32 = 0xc;
 
 pub const RTC_SIZE: u32 = 0x30;
 
+pub const CLASS_AUDIO: u32 = 0xe;
+
+pub const AUDIO_SIZE: u32 = 0x40;
+
 pub const CLASS_CUSTOM: u32 = 0xd;
 
 pub const MOUSE_X: u32 = 0x0;
@@ -192,6 +196,38 @@ pub const RTC_WEEKDAY: u32 = 0x28;
 
 pub const RTC_DAY_OF_YEAR: u32 = 0x2c;
 
+pub const AUDIO_STATUS: u32 = 0x0;
+
+pub const AUDIO_CONTROL: u32 = 0x4;
+
+pub const AUDIO_DMA_LO: u32 = 0x8;
+
+pub const AUDIO_DMA_HI: u32 = 0xc;
+
+pub const AUDIO_WRITE_POS: u32 = 0x10;
+
+pub const AUDIO_READ_POS: u32 = 0x14;
+
+pub const AUDIO_FREE_FRAMES: u32 = 0x18;
+
+pub const AUDIO_UNDERRUN_COUNT: u32 = 0x1c;
+
+pub const AUDIO_SAMPLE_RATE: u32 = 0x20;
+
+pub const AUDIO_CHANNELS: u32 = 0x24;
+
+pub const AUDIO_BITS_PER_SAMPLE: u32 = 0x28;
+
+pub const AUDIO_BUFFER_FRAMES: u32 = 0x2c;
+
+pub const AUDIO_IRQ_ENABLE: u32 = 0x30;
+
+pub const AUDIO_IRQ_STATUS: u32 = 0x34;
+
+pub const AUDIO_FRAMES_PLAYED_LO: u32 = 0x38;
+
+pub const AUDIO_FRAMES_PLAYED_HI: u32 = 0x3c;
+
 pub const STORAGE_VERSION: u32 = 0x0;
 
 pub const STORAGE_FEATURES: u32 = 0x4;
@@ -274,6 +310,24 @@ pub const MOUSE_MODE_ABSOLUTE: u32 = 0x0;
 
 pub const MOUSE_MODE_RELATIVE: u32 = 0x1;
 
+pub const AUDIO_FORMAT_SAMPLE_RATE: u32 = 0xbb80;
+
+pub const AUDIO_FORMAT_CHANNELS: u32 = 0x2;
+
+pub const AUDIO_FORMAT_BITS_PER_SAMPLE: u32 = 0x10;
+
+pub const AUDIO_FORMAT_BUFFER_FRAMES: u32 = 0x400;
+
+pub const AUDIO_STATUS_RUNNING: u32 = 0x1;
+
+pub const AUDIO_STATUS_HALF_EMPTY: u32 = 0x2;
+
+pub const AUDIO_STATUS_HOST_OUTPUT: u32 = 0x4;
+
+pub const AUDIO_CONTROL_ENABLE: u32 = 0x1;
+
+pub const AUDIO_IRQ_HALF_EMPTY: u32 = 0x1;
+
 pub const IRQ_MOUSE: u32 = 0x0;
 
 pub const IRQ_KEYBOARD: u32 = 0x1;
@@ -281,6 +335,8 @@ pub const IRQ_KEYBOARD: u32 = 0x1;
 pub const IRQ_STORAGE: u32 = 0x2;
 
 pub const IRQ_VSYNC_BASE: u32 = 0x3;
+
+pub const IRQ_AUDIO: u32 = 0x7;
 
 pub const OTHER_UUID: [u8; 16] = [
     0x9f, 0xfe, 0x68, 0xd2, 0x04, 0x52, 0x57, 0x38, 0xa6, 0xe6, 0x28, 0xba, 0xd4, 0xee, 0x46, 0xab,
@@ -385,6 +441,14 @@ pub const RTC_UUID: [u8; 16] = [
 pub const RTC_NAME: &str = "KazuPC RTC";
 
 pub const RTC_DESCRIPTION: &str = "Host wall-clock date and time in UTC";
+
+pub const AUDIO_UUID: [u8; 16] = [
+    0xbe, 0xba, 0x11, 0xd2, 0x49, 0xc9, 0x41, 0x20, 0xb2, 0x25, 0x8b, 0x90, 0xa0, 0xeb, 0xa5, 0x3e,
+];
+
+pub const AUDIO_NAME: &str = "KazuPC Audio";
+
+pub const AUDIO_DESCRIPTION: &str = "Stereo PCM output, 48 kHz s16 ring buffer";
 
 pub const CUSTOM_UUID: [u8; 16] = [
     0x85, 0xb7, 0x47, 0x45, 0xb2, 0x57, 0x53, 0xbb, 0x81, 0xca, 0x91, 0x2b, 0xa1, 0xee, 0x15, 0xab,
