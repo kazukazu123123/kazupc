@@ -267,6 +267,13 @@ fn draw_one(
     if display_height == 0 {
         return Ok(());
     }
+    // Rows below the guest frame belong to the status bar child
+    // window; paint them black so any part it does not cover is
+    // not leftover white buffer.
+    let guest_rows = display_height as usize * size.width as usize;
+    if guest_rows < b.len() {
+        b[guest_rows..].fill(0);
+    }
     if size.width == *frame_width && display_height == *frame_height {
         // Native size: straight copy, no per-pixel scaling math.
         for (dst, src) in b.iter_mut().zip(pixels.chunks_exact(4)) {
@@ -523,14 +530,25 @@ impl App {
                     // the status bar, as at creation).
                     if let Some((_, width, height, _)) = frame {
                         if frame_dims[index] != Some((*width, *height)) {
-                            let bar = if index == 0 {
-                                STATUS_BAR_HEIGHT + MENU_BAR_HEIGHT
-                            } else {
-                                0
-                            };
-                            let _ = windows[index].request_inner_size(
-                                winit::dpi::PhysicalSize::new(*width, height + bar),
-                            );
+                            // The menu bar eats MENU_BAR_HEIGHT of
+                            // the requested inner height on Windows,
+                            // so the settled client height is the
+                            // frame plus the status bar only. Skip
+                            // the request when already settled:
+                            // re-requesting the compensated size
+                            // grows the window by the menu height.
+                            let status = if index == 0 { STATUS_BAR_HEIGHT } else { 0 };
+                            let inner = windows[index].inner_size();
+                            if inner.width != *width || inner.height != height + status {
+                                let bar = if index == 0 {
+                                    STATUS_BAR_HEIGHT + MENU_BAR_HEIGHT
+                                } else {
+                                    0
+                                };
+                                let _ = windows[index].request_inner_size(
+                                    winit::dpi::PhysicalSize::new(*width, height + bar),
+                                );
+                            }
                         }
                         frame_dims[index] = Some((*width, *height));
                     }
@@ -556,6 +574,50 @@ impl App {
     fn fail(&mut self, e: String, el: &ActiveEventLoop) {
         self.error = Some(e);
         el.exit();
+    }
+    /// Pin the status bar to the bottom of display 0's client
+    /// area. Position comes from the real client rect, not winit's
+    /// inner size: the menu bar makes the two disagree by
+    /// MENU_BAR_HEIGHT, which pushed the bar partly below the
+    /// client area and clipped its text. Only moves the bar when
+    /// it is actually out of place.
+    #[cfg(windows)]
+    fn sync_status_bar(&self) {
+        let Some(bar) = self.status_bar else {
+            return;
+        };
+        // SAFETY: bar is the live status bar child window; its
+        // parent is the live display 0 window.
+        unsafe {
+            use windows_sys::Win32::{
+                Foundation::{HWND, POINT, RECT},
+                Graphics::Gdi::ClientToScreen,
+                UI::WindowsAndMessaging::{GetClientRect, GetParent, GetWindowRect, MoveWindow},
+            };
+            let bar = bar as HWND;
+            let parent = GetParent(bar);
+            if parent.is_null() {
+                return;
+            }
+            let mut client = RECT::default();
+            GetClientRect(parent, &mut client);
+            let width = client.right - client.left;
+            let top = client.bottom - STATUS_BAR_HEIGHT as i32;
+            let mut origin = POINT {
+                x: client.left,
+                y: top,
+            };
+            ClientToScreen(parent, &mut origin);
+            let mut current = RECT::default();
+            GetWindowRect(bar, &mut current);
+            if current.left != origin.x
+                || current.top != origin.y
+                || current.right - current.left != width
+                || current.bottom - current.top != STATUS_BAR_HEIGHT as i32
+            {
+                MoveWindow(bar, 0, top, width, STATUS_BAR_HEIGHT as i32, 1);
+            }
+        }
     }
     #[cfg(windows)]
     fn update_status(&mut self) {
@@ -766,23 +828,15 @@ impl ApplicationHandler for App {
             .unwrap_or(0);
         self.sync_mouse();
         match event {
-            WindowEvent::Resized(size) => {
+            WindowEvent::Resized(_size) => {
+                // Only display 0 owns the status bar. The hidden
+                // preallocated display windows also report Resized
+                // at startup; honoring those moved the bar up by
+                // the status height and left a white strip below.
                 #[cfg(windows)]
-                if let Some(bar) = self.status_bar {
-                    // SAFETY: bar is the live status bar child window.
-                    unsafe {
-                        windows_sys::Win32::UI::WindowsAndMessaging::MoveWindow(
-                            bar as windows_sys::Win32::Foundation::HWND,
-                            0,
-                            size.height.saturating_sub(STATUS_BAR_HEIGHT) as i32,
-                            size.width as i32,
-                            STATUS_BAR_HEIGHT as i32,
-                            1,
-                        );
-                    }
+                if index == 0 {
+                    self.sync_status_bar();
                 }
-                #[cfg(not(windows))]
-                let _ = size;
             }
             WindowEvent::CloseRequested => self.menu_event("machine.exit", el),
             WindowEvent::RedrawRequested => {
@@ -888,15 +942,19 @@ impl ApplicationHandler for App {
                     let display = self.displays.get(index);
                     window.set_visible(display.is_some());
                     if let Some(display) = display {
-                        let bar = if index == 0 {
-                            STATUS_BAR_HEIGHT + MENU_BAR_HEIGHT
-                        } else {
-                            0
-                        };
-                        let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(
-                            display.width,
-                            display.height + bar,
-                        ));
+                        let status = if index == 0 { STATUS_BAR_HEIGHT } else { 0 };
+                        let inner = window.inner_size();
+                        if inner.width != display.width || inner.height != display.height + status {
+                            let bar = if index == 0 {
+                                STATUS_BAR_HEIGHT + MENU_BAR_HEIGHT
+                            } else {
+                                0
+                            };
+                            let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(
+                                display.width,
+                                display.height + bar,
+                            ));
+                        }
                     }
                 }
             }
@@ -916,6 +974,8 @@ impl ApplicationHandler for App {
         if let Some(item) = &self.running_item {
             item.set_checked(self.running_state.load(Ordering::Acquire));
         }
+        #[cfg(windows)]
+        self.sync_status_bar();
         #[cfg(windows)]
         self.update_status();
         #[cfg(windows)]
