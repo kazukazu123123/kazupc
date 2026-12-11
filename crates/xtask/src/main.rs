@@ -622,13 +622,56 @@ fn gen_hal(check: bool) -> Result<(), String> {
     Ok(())
 }
 
+const HELP: &str = "\
+Usage: cargo xtask <task> [options]
+
+Tasks:
+  gen-hal [--check]  Regenerate the Rust device map and the C HAL
+                     header from devices.toml. With --check, only
+                     verify that the generated files are up to date.
+  help               Show this help.
+
+Options:
+  -h, --help         Show this help.";
+
+const GEN_HAL_HELP: &str = "\
+Usage: cargo xtask gen-hal [--check]
+
+Regenerate crates/kazupc-hal/src/device_map.rs and
+include/kazupc_hal.h from devices.toml, the single source of
+truth for the device map.
+
+Options:
+      --check        Do not write files; fail if the generated
+                     files differ from devices.toml.
+  -h, --help         Show this help.";
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let check = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] | ["help"] | ["--help"] | ["-h"] => {
+            println!("{HELP}");
+            return ExitCode::SUCCESS;
+        }
+        ["gen-hal", "--help"] | ["gen-hal", "-h"] | ["help", "gen-hal"] => {
+            println!("{GEN_HAL_HELP}");
+            return ExitCode::SUCCESS;
+        }
         ["gen-hal"] => false,
         ["gen-hal", "--check"] => true,
+        ["gen-hal", ..] => {
+            eprintln!("xtask: unknown arguments: {}\n", args.join(" "));
+            eprintln!("{GEN_HAL_HELP}");
+            return ExitCode::from(2);
+        }
+        [task, ..] if !task.starts_with('-') => {
+            eprintln!("xtask: unknown task {task:?}\n");
+            eprintln!("{HELP}");
+            return ExitCode::from(2);
+        }
         _ => {
-            eprintln!("usage: cargo xtask gen-hal [--check]");
+            eprintln!("xtask: unknown arguments: {}\n", args.join(" "));
+            eprintln!("{HELP}");
             return ExitCode::from(2);
         }
     };
