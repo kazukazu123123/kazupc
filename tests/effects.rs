@@ -1,4 +1,4 @@
-use kccioi_ui::effects::{box_blur, darken_pixel};
+use kccioi_ui::effects::{blur_radius, box_blur, darken_pixel, scale_pixel};
 
 #[test]
 fn constant_image_is_unchanged_by_blur() {
@@ -39,4 +39,25 @@ fn darken_scales_channels() {
     assert_eq!(darken_pixel(0xffffff), 0xbfbfbf);
     assert_eq!(darken_pixel(0x000000), 0);
     assert_eq!(darken_pixel(0x804020), 0x603018);
+}
+
+#[test]
+fn blur_radius_scales_with_strength() {
+    // Levels 0..=5 in permille at the usual factor of 4.
+    assert_eq!(blur_radius(0, 4), 0);
+    assert_eq!(blur_radius(1000, 4), 3);
+    let radii: Vec<usize> = (0..=5).map(|level| blur_radius(level * 200, 4)).collect();
+    assert!(radii.windows(2).all(|pair| pair[0] <= pair[1]));
+    // A bigger downsample factor keeps the full-resolution
+    // radius near 12 pixels, and strength clamps at level 5.
+    assert_eq!(blur_radius(1000, 8), 1);
+    assert_eq!(blur_radius(5000, 4), 3);
+}
+
+#[test]
+fn scale_pixel_brightness() {
+    assert_eq!(scale_pixel(0x804020, 256), 0x804020);
+    assert_eq!(scale_pixel(0xffffff, 128), 0x7f7f7f);
+    assert_eq!(scale_pixel(0xffffff, 0), 0);
+    assert_eq!(scale_pixel(0xffffff, 999), 0xffffff);
 }

@@ -1479,10 +1479,14 @@ enum BootMenuResult {
 /// the setup utility. With `from_setup`, the backdrop is a
 /// blurred, darkened view of the setup utility instead
 /// of opaque black
-/// (the panel stays opaque), an X button in the panel's
-/// top-right corner returns Exit, like Esc, and clicking
-/// outside the panel does the same. The F12 and
-/// no-bootable-device menus pass false and get neither.
+/// (the panel stays opaque): every animation frame re-captures
+/// the whole backdrop and eases the blur strength from level 0
+/// to 5 while a thin progress bar under the panel header fills,
+/// and Esc, the X button in the panel's top-right corner, or
+/// clicking outside the panel plays the same animation in
+/// reverse (5 to 0, bar draining) before returning Exit. The
+/// F12 and no-bootable-device menus pass false and get neither
+/// the blur nor the bar, and Esc there returns at once.
 fn boot_menu(ui: &Ui, from_setup: bool) -> BootMenuResult {
     use kccioi_ui::{Input, Rect};
     kazupc_hal::deadline(u64::MAX);
@@ -1547,22 +1551,58 @@ fn boot_menu(ui: &Ui, from_setup: bool) -> BootMenuResult {
     let mut close_hover = from_setup && close_button(panel(n)).contains(input.x, input.y);
     let mut failed = false;
     let mut dirty = true;
-    // From Setup, capture the Setup frame still in VRAM and
-    // blur it for the backdrop. The blurred copy is cached in
-    // VRAM scratch space, so later redraws only repaint the
-    // opaque panel; the backdrop is repainted from the cache
-    // only when the panel height changes (disk list refresh).
+    // From Setup, capture the Setup frame still in VRAM for
+    // the backdrop. While the opening (or closing) animation
+    // runs, every frame re-captures the whole backdrop and
+    // re-blurs it at the eased strength (level 0 to 5, in
+    // permille); once settled, redraws only repaint the opaque
+    // panel, and the backdrop is repainted only when the panel
+    // height changes (disk list refresh).
     let backdrop = from_setup.then(|| kccioi_ui::effects::BlurredBackdrop::capture(ui));
     let mut backdrop_panel_h = 0;
+    const ANIM_US: u64 = 300_000;
+    // Ease-out cubic in permille over ANIM_US.
+    let ease = |elapsed: u64| -> u32 {
+        let t = (elapsed.min(ANIM_US) * 1000 / ANIM_US) as u32;
+        let inv = 1000 - t;
+        1000 - inv * inv * inv / 1_000_000
+    };
+    let anim_start = kazupc_hal::timer();
+    // Closing state: (start time, strength when closing began),
+    // so Esc mid-opening reverses from the current level.
+    let mut closing: Option<(u64, u32)> = None;
+    let mut strength: u32 = if from_setup { 0 } else { 1000 };
+    let mut backdrop_dirty = true;
     loop {
+        let now = kazupc_hal::timer();
+        let animating = from_setup
+            && match closing {
+                Some((start, _)) => now.saturating_sub(start) < ANIM_US,
+                None => now.saturating_sub(anim_start) < ANIM_US,
+            };
+        if from_setup {
+            let next = match closing {
+                Some((start, from)) => from * (1000 - ease(now.saturating_sub(start))) / 1000,
+                None => ease(now.saturating_sub(anim_start)),
+            };
+            if next != strength || animating || closing.is_some() {
+                // The closing check also forces the final
+                // level-0 frame even if strength already
+                // rounded to 0 before the duration elapsed.
+                strength = next;
+                dirty = true;
+                backdrop_dirty = true;
+            }
+        }
         if dirty {
             let panel = panel(n);
-            if panel.h != backdrop_panel_h {
+            if panel.h != backdrop_panel_h || backdrop_dirty {
                 match &backdrop {
-                    Some(backdrop) => backdrop.paint(ui, panel),
+                    Some(backdrop) => backdrop.paint_strength(ui, panel, strength),
                     None => ui.rect(0, 0, w, hh, 0xff000000),
                 }
                 backdrop_panel_h = panel.h;
+                backdrop_dirty = false;
             }
             panel.fill(ui, 0xffeeeeea);
             ui.rect(panel.x, panel.y, panel.w, 42, 0xff333333);
@@ -1578,6 +1618,24 @@ fn boot_menu(ui: &Ui, from_setup: bool) -> BootMenuResult {
                     "X",
                     0xffffffff,
                 );
+            }
+            if from_setup {
+                // Progress bar under the header: fills with the
+                // blur strength while opening, drains while
+                // closing, and rests as a thin divider at full.
+                // A lighter segment sweeps the filled part while
+                // the animation runs.
+                ui.rect(panel.x, panel.y + 42, panel.w, 3, 0xffdddddd);
+                let filled = panel.w * strength as i32 / 1000;
+                ui.rect(panel.x, panel.y + 42, filled, 3, 0xff454545);
+                if animating && filled > 0 {
+                    let sweep = ((now / 1000) % (panel.w.max(1) as u64)) as i32;
+                    let seg_x = panel.x + sweep.min(filled);
+                    let seg_w = 40.min(panel.x + filled - seg_x);
+                    if seg_w > 0 {
+                        ui.rect(seg_x, panel.y + 42, seg_w, 3, 0xff9a9a94);
+                    }
+                }
             }
             if n == 0 {
                 ui.text_fit(
@@ -1656,6 +1714,12 @@ fn boot_menu(ui: &Ui, from_setup: bool) -> BootMenuResult {
             }
             kazupc_hal::present();
             dirty = false;
+            if closing.is_some() && !animating {
+                // Closing animation finished at level 0; hand
+                // the sharp Setup screen back to the caller.
+                cursor.hide(ui);
+                return BootMenuResult::Exit;
+            }
         }
         cursor.show(
             ui,
@@ -1674,9 +1738,19 @@ fn boot_menu(ui: &Ui, from_setup: bool) -> BootMenuResult {
             close_hover = next_close_hover;
             dirty = true;
         }
+        if closing.is_some() {
+            // Input is ignored while the closing animation
+            // plays; the loop head returns once it settles.
+            continue;
+        }
         let mut attempt = false;
         match e.key {
             41 => {
+                if from_setup && strength > 0 {
+                    closing = Some((kazupc_hal::timer(), strength));
+                    dirty = true;
+                    continue;
+                }
                 cursor.hide(ui);
                 return BootMenuResult::Exit;
             }
@@ -1692,9 +1766,15 @@ fn boot_menu(ui: &Ui, from_setup: bool) -> BootMenuResult {
             _ => {}
         }
         if e.click && from_setup && (close_hover || !panel(n).contains(input.x, input.y)) {
-            // X button or a click on the dimmed backdrop outside
-            // the panel. Same as Esc: back to Setup with edits
-            // intact. The F12 menu has no backdrop to dismiss.
+            // X button or a click on the blurred backdrop
+            // outside the panel. Same as Esc: play the closing
+            // animation, then back to Setup with edits intact.
+            // The F12 menu has no backdrop to dismiss.
+            if strength > 0 {
+                closing = Some((kazupc_hal::timer(), strength));
+                dirty = true;
+                continue;
+            }
             cursor.hide(ui);
             return BootMenuResult::Exit;
         }
