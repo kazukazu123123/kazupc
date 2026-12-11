@@ -274,13 +274,16 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
     // shifts with it. The list is always two columns of 20 px
     // rows; as the total grows (the debug fake devices below can
     // change it while the list is open) rows are added downward
-    // until the accordion reaches the page area, after which
-    // further entries are clipped from drawing while the count
-    // keeps growing.
+    // without a page-area cap: the list grows over the rows and
+    // buttons below it and is clipped only by the screen bottom,
+    // while the count keeps growing.
     let device_count = kazupc_hal::device_count();
     let device_row = Rect::new(left, 208, right - left, 32);
     let device_list_top = 242;
-    let max_device_rows = ((by - 284) / 20).max(1) as usize;
+    // Rows that fit from the list top to the screen bottom.
+    // This only bounds drawing and height arithmetic; the
+    // accordion itself has no height cap.
+    let screen_device_rows = (((hh - device_list_top) / 20) + 1).max(1) as usize;
     let mut devices_open = false;
     let mut devices_h = 0i32;
     let mut devices_moving = false;
@@ -413,13 +416,14 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             damage = None;
         }
         let total_devices = device_count.saturating_add(fake_count);
-        // Fixed two columns; rows grow downward but the
-        // accordion height is capped to the page area, so an
-        // unbounded total cannot push the rows below it (or the
-        // height arithmetic) off the page.
+        // Fixed two columns; rows grow downward without a
+        // height cap, pushing the Mounted disks row down and
+        // eventually offscreen. Height arithmetic saturates at
+        // the screen bottom so an unbounded total cannot
+        // overflow it.
         let device_cols = 2usize;
         let device_rows = total_devices.max(1).div_ceil(device_cols);
-        let device_list_h = device_rows.min(max_device_rows) as i32 * 20;
+        let device_list_h = device_rows.min(screen_device_rows) as i32 * 20;
         if page == 1 && dialog.is_none() {
             let target = if devices_open { device_list_h << 8 } else { 0 };
             let diff = target - devices_h;
@@ -650,13 +654,13 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                                 device_list_top + devices_h_px,
                             );
                         }
-                        // Only entries that fit the capped
-                        // accordion are drawn; the rest are
-                        // clipped no matter how large the total
-                        // grows, so this loop is bounded by the
-                        // visible area.
+                        // Only entries visible on screen are
+                        // drawn; the rest are clipped by the
+                        // screen bottom no matter how large the
+                        // total grows, so this loop is bounded
+                        // by the visible area.
                         let drawn_devices =
-                            total_devices.min(device_cols.saturating_mul(max_device_rows));
+                            total_devices.min(device_cols.saturating_mul(screen_device_rows));
                         for index in 0..drawn_devices {
                             // Entries past the real device count
                             // are the Shift-expand debug fakes.
@@ -1023,7 +1027,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     .union(combo.visible_bounds(next_progress));
             }
             if page == 1 && (old.9 != devices_open || old.10 != fake_count || devices_moving) {
-                region = region.union(Rect::new(left, 200, right - left, by - 200));
+                region = region.union(Rect::new(left, 200, right - left, hh - 200));
             }
             if old.2 != d || old.4 != combo.open {
                 region = region.union(combo.bounds);
@@ -1045,7 +1049,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                         3..=4 => buttons[f - 3].bounds,
                         5 => boot_menu_button.bounds,
                         6 => boot_list,
-                        7 => Rect::new(left, 200, right - left, by - 200),
+                        7 => Rect::new(left, 200, right - left, hh - 200),
                         _ => Rect::new(0, 0, 0, 0),
                     };
                     region = region.union(r);
