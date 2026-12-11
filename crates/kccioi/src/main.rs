@@ -94,7 +94,7 @@ fn setup(ui: &Ui, settings: Settings) -> ! {
     };
     kazupc_hal::deadline(u64::MAX);
     release(59);
-    let mut input = Input::new();
+    let mut input = Input::centered(ui.display.width, ui.display.height);
     let mut cursor = kccioi_ui::Cursor::new();
     let w = ui.display.width;
     let hh = ui.display.height;
@@ -542,7 +542,7 @@ fn boot_menu(ui: &Ui) -> Option<usize> {
     use kccioi_ui::{Input, Rect};
     kazupc_hal::deadline(u64::MAX);
     release(69);
-    let mut input = Input::new();
+    let mut input = Input::centered(ui.display.width, ui.display.height);
     let mut cursor = kccioi_ui::Cursor::new();
     let w = ui.display.width;
     let hh = ui.display.height;

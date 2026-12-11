@@ -255,6 +255,10 @@ pub struct Input {
     pub y: i32,
     down: bool,
     held: u64,
+    // True until the host pointer first reports a position: the
+    // mouse registers read (0, 0) before that, which would park
+    // the cursor in the corner instead of the screen center.
+    awaiting_pointer: bool,
 }
 impl Input {
     pub fn new() -> Self {
@@ -263,7 +267,19 @@ impl Input {
             y: kazupc_hal::mouse(4) as i32,
             down: kazupc_hal::mouse(8) & 1 != 0,
             held: 0,
+            awaiting_pointer: false,
         }
+    }
+    /// Start with the cursor centered; it follows the host pointer
+    /// once that first reports a non-origin position.
+    pub fn centered(width: i32, height: i32) -> Self {
+        let mut input = Self::new();
+        if input.x == 0 && input.y == 0 {
+            input.x = width / 2;
+            input.y = height / 2;
+            input.awaiting_pointer = true;
+        }
+        input
     }
     pub fn wait(&mut self) -> Event {
         self.wait_inner(u64::MAX, false)
@@ -291,15 +307,14 @@ impl Input {
             // The firmware UI lives on display 0: pointer input over
             // another display must not move its cursor or click it.
             let on_display0 = kazupc_hal::mouse(16) == 0;
-            let x = if on_display0 {
-                kazupc_hal::mouse(0) as i32
+            let reported = (kazupc_hal::mouse(0) as i32, kazupc_hal::mouse(4) as i32);
+            if self.awaiting_pointer && reported != (0, 0) {
+                self.awaiting_pointer = false;
+            }
+            let (x, y) = if on_display0 && !self.awaiting_pointer {
+                reported
             } else {
-                self.x
-            };
-            let y = if on_display0 {
-                kazupc_hal::mouse(4) as i32
-            } else {
-                self.y
+                (self.x, self.y)
             };
             let down = on_display0 && kazupc_hal::mouse(8) & 1 != 0;
             let click = down && !self.down;
