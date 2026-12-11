@@ -5,7 +5,7 @@ use core::{
 use kazupc_hal::device_map::{CLASS_KEYBOARD, CLASS_TIMER};
 use kccioi_ui::{Cursor, Input, Rect, Ui, theme, widgets::Button};
 
-const SAMPLE_US: u64 = 150_000;
+const SAMPLE_US: u64 = 5_000_000;
 const ESCAPE: usize = 41;
 const ITERATIONS: u64 = 4096;
 const BATCH_INSTRUCTIONS: u64 = ITERATIONS * 4;
