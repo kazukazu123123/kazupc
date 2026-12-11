@@ -4,3 +4,5 @@
 *.nvram.tmp
 *.kvd
 *.kazupc
+/kazupc-machine.toml
+*.exe.WebView2/
