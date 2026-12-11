@@ -30,13 +30,23 @@ struct Registers {
     pending: Option<Request>,
 }
 
+/// Mounted disks plus their per-slot write-protect flags. Slot 0
+/// (the fixed internal disk) is read-only by default and the disk
+/// manager reasserts that on every apply, so guests can boot from
+/// it but never modify it; installers target a removable slot.
+#[derive(Debug)]
+struct Slots {
+    disks: Vec<Option<VirtualDisk>>,
+    read_only: [bool; MAX_DISKS],
+}
+
 /// KazuPC Storage Controller: queued commands, bounded RAM-only DMA, completion IRQ.
 #[derive(Debug)]
 pub struct StorageController {
     space: Weak<AddressSpace>,
     ram_size: u64,
     irq: Arc<InterruptSignal>,
-    disks: Mutex<Vec<Option<VirtualDisk>>>,
+    slots: Mutex<Slots>,
     regs: Mutex<Registers>,
 }
 impl StorageController {
@@ -45,7 +55,10 @@ impl StorageController {
             space: Arc::downgrade(space),
             ram_size,
             irq,
-            disks: Mutex::new(std::iter::repeat_with(|| None).take(MAX_DISKS).collect()),
+            slots: Mutex::new(Slots {
+                disks: std::iter::repeat_with(|| None).take(MAX_DISKS).collect(),
+                read_only: [true, false, false, false, false, false, false, false],
+            }),
             regs: Mutex::new(Registers::default()),
         }
     }
@@ -56,12 +69,22 @@ impl StorageController {
             return Err("Too many disk slots".into());
         }
         disks.resize_with(MAX_DISKS, || None);
-        let mut current = self.disks.lock().unwrap();
-        for disk in current.iter_mut().flatten() {
+        let mut slots = self.slots.lock().unwrap();
+        for disk in slots.disks.iter_mut().flatten() {
             disk.flush().map_err(|e| e.to_string())?;
         }
-        *current = disks;
+        slots.disks = disks;
         Ok(())
+    }
+
+    /// Set the write-protect flag for one slot. Writes to a
+    /// read-only slot fail with ERROR 6 and leave the image
+    /// untouched; reads and flush (a no-op, nothing is dirty)
+    /// still succeed.
+    pub fn set_read_only(&self, slot: usize, read_only: bool) {
+        if slot < MAX_DISKS {
+            self.slots.lock().unwrap().read_only[slot] = read_only;
+        }
     }
 
     pub fn reset(&self) {
@@ -85,8 +108,15 @@ impl StorageController {
                 }
                 let space = self.space.upgrade().ok_or(3u32)?;
                 let mut buf = vec![0; size as usize];
-                let mut disks = self.disks.lock().unwrap();
-                let disk = disks
+                let mut slots = self.slots.lock().unwrap();
+                if r.operation == 2 && slots.disks[r.select].is_some() && slots.read_only[r.select]
+                {
+                    // Reject before any DMA or file access so a
+                    // read-only image is never partially written.
+                    return Err(6);
+                }
+                let disk = slots
+                    .disks
                     .get_mut(r.select)
                     .and_then(Option::as_mut)
                     .ok_or(1u32)?;
@@ -110,8 +140,17 @@ impl StorageController {
                 Ok(())
             }
             3 => {
-                let mut disks = self.disks.lock().unwrap();
-                let disk = disks
+                let mut slots = self.slots.lock().unwrap();
+                if slots.read_only[r.select] {
+                    // Nothing can be dirty on a read-only slot.
+                    return if slots.disks[r.select].is_some() {
+                        Ok(())
+                    } else {
+                        Err(1)
+                    };
+                }
+                let disk = slots
+                    .disks
                     .get_mut(r.select)
                     .and_then(Option::as_mut)
                     .ok_or(1u32)?;
@@ -119,9 +158,10 @@ impl StorageController {
             }
             4 => {
                 if self
-                    .disks
+                    .slots
                     .lock()
                     .unwrap()
+                    .disks
                     .get(r.select)
                     .is_some_and(Option::is_some)
                 {
@@ -155,7 +195,8 @@ impl MemOps for StorageController {
             return Err(BusError::BadAccess);
         }
         let r = self.regs.lock().unwrap();
-        let disks = self.disks.lock().unwrap();
+        let slots = self.slots.lock().unwrap();
+        let disks = &slots.disks;
         let selected = disks.get(r.select).and_then(Option::as_ref);
         let capacity = selected.map_or(0, VirtualDisk::sectors);
         let value = match offset {
@@ -181,8 +222,9 @@ impl MemOps for StorageController {
                 }
             }
             60 => {
+                // Bit 0 present, bit 1 writable.
                 if selected.is_some() {
-                    3
+                    if slots.read_only[r.select] { 1 } else { 3 }
                 } else {
                     0
                 }

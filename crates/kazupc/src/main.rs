@@ -952,7 +952,7 @@ fn main() -> Result<(), String> {
                 .parse::<u64>()
                 .map_err(|_| "Invalid speed")?;
         } else {
-            return Err("Usage: kazupc [--disk image.kvd]... [--cores N] [--displays N] [--max | --speed N] (slot 0 is the fixed internal.kvd)".into());
+            return Err("Usage: kazupc [--disk image.kvd]... [--cores N] [--displays N] [--max | --speed N] (slot 0 is the fixed read-only internal.kvd)".into());
         }
     }
     // The internal disk is always present in slot 0, created on first

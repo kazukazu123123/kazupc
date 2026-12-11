@@ -2,7 +2,7 @@
 
 ## KVD v2 binary disk image
 
-The native disk format uses `KVD\0` (4 bytes) and a little-endian u32 version (2) at offset 4, followed at offsets 8 and 16 by little-endian 64-bit sector count and block size (65536). The file header is 4096 bytes. Blocks are allocated only when written: each physical record is an 8-byte `KZBLOCK2` marker, a 64-bit logical block index and a 65536-byte data block. A record maps 128 consecutive 512-byte sectors. Missing records read as zero. The disk is a grow-only file; no discard, compaction, snapshots, write-protect or crash transactions yet. Incomplete, duplicate and corrupt records are rejected on open. Legacy KAZUKVD headers are not accepted.
+The native disk format uses `KVD\0` (4 bytes) and a little-endian u32 version (2) at offset 4, followed at offsets 8 and 16 by little-endian 64-bit sector count and block size (65536). The file header is 4096 bytes. Blocks are allocated only when written: each physical record is an 8-byte `KZBLOCK2` marker, a 64-bit logical block index and a 65536-byte data block. A record maps 128 consecutive 512-byte sectors. Missing records read as zero. The disk is a grow-only file; no discard, compaction, snapshots or crash transactions yet. Write protection is a per-slot controller property (below), not stored in the image. Incomplete, duplicate and corrupt records are rejected on open. Legacy KAZUKVD headers are not accepted.
 
 `VirtualDisk::create(path, capacity_bytes)` requires a nonzero capacity divisible by 512 and refuses to overwrite an existing file. `VirtualDisk::open`, `read(lba,buffer)`, `write(lba,buffer)`, `flush`, `sectors` and `allocated_blocks` are available from Rust. The backing file grows by 65552 bytes for each newly allocated block, regardless of logical disk size.
 
@@ -20,22 +20,22 @@ The KazuPC Storage Controller is a bus-discoverable MMIO device, class 11, defau
 | 0x14 | COMMAND | Write command number |
 | 0x18, 0x1C | LBA | Low and high 32 bits |
 | 0x20 | SECTOR_COUNT | 1–128 per READ/WRITE |
-| 0x24 | ERROR | 0 none, 1 no disk, 2 invalid range/count, 3 invalid DMA, 4 I/O, 5 bad command |
+| 0x24 | ERROR | 0 none, 1 no disk, 2 invalid range/count, 3 invalid DMA, 4 I/O, 5 bad command, 6 read-only slot |
 | 0x28, 0x2C | DMA_ADDRESS | Low and high 32 bits |
 | 0x30, 0x34 | CAPACITY | Selected disk's sector count |
 | 0x38 | SECTOR_SIZE | 512 if mounted, otherwise 0 |
-| 0x3C | DISK_FLAGS | 3 if present+writable, otherwise 0 |
+| 0x3C | DISK_FLAGS | Bit 0 present, bit 1 writable: 3 present+writable, 1 present read-only, 0 empty |
 | 0x40 | IRQ_STATUS | Bit 0 completion |
 | 0x44 | IRQ_ENABLE | Bit 0 enables completion IRQ |
 | 0x48 | IRQ_ACK | Write bit 0 to clear |
 
-Commands: READ (1), WRITE (2), FLUSH (3), IDENTIFY (4). A command is queued by its MMIO write and serviced later on the CPU emulation thread (`KazuPC::tick` or `StorageController::service`), not inside MMIO; one command may be outstanding. The completion interrupt uses bit 4 of the shared interrupt controller (also reported in the Bus device record). The controller and general interrupt controller can both be acknowledged; writing KPSC IRQ_ACK clears its bit from both.
+Commands: READ (1), WRITE (2), FLUSH (3), IDENTIFY (4). WRITE to a read-only slot is rejected before any DMA or file access with STATUS 3 (error) and ERROR 6, leaving the image untouched; READ works normally and FLUSH succeeds as a no-op because nothing can be dirty. A command is queued by its MMIO write and serviced later on the CPU emulation thread (`KazuPC::tick` or `StorageController::service`), not inside MMIO; one command may be outstanding. The completion interrupt uses bit 4 of the shared interrupt controller (also reported in the Bus device record). The controller and general interrupt controller can both be acknowledged; writing KPSC IRQ_ACK clears its bit from both.
 
 DMA targets are restricted to RAM (not VRAM or device MMIO), with 4-byte aligned addresses, checked ranges and at most 64 KiB per READ/WRITE. Interrupts are delivered when a queued command completes or fails. Reset clears controller state but retains mounted disks. The emulation thread performs host file I/O when servicing a command: it is queued/asynchronous from the guest's view, but does not run on a separate host I/O thread.
 
 ## Host disk management
 
-Slot 0 is the fixed internal disk: `internal.kvd` in the working directory, created at 64 MiB on first run and always mounted. It cannot be inserted or ejected from the Disk menu. `kazupc --disk installer.kvd --disk data.kvd` assigns removable disks to slots 1 and 2, in command-line order, with a maximum of 7 removable disks.
+Slot 0 is the fixed internal disk: `internal.kvd` in the working directory, created at 64 MiB on first run and always mounted. It cannot be inserted or ejected from the Disk menu, and it is always read-only for the guest (DISK_FLAGS reads 1, WRITE fails with ERROR 6), so guests can boot from it but never modify it. The host `kvd install-boot` CLI can still rewrite the file offline while the machine is not running. Removable slots 1-7 are writable. `kazupc --disk installer.kvd --disk data.kvd` assigns removable disks to slots 1 and 2, in command-line order, with a maximum of 7 removable disks.
 
 The Windows **Disk** menu offers **Create Disk...** (size in MiB) and **Manage Disks** (native submenus with Insert and Eject for slots 0 through 7). Create only writes an image; it doesn't attach it. Insertions and ejections are queued; the active machine continues to see its existing disks until a machine reset (host menu or guest firmware/OS). Reset reopens and validates the selected images, flushes previous disks and applies all pending slot changes. Failed opens preserve the prior configuration and are reported in a host dialog. Disk paths cannot be assigned to more than one slot.
 
@@ -67,6 +67,8 @@ cargo run -p kazupc --release -- --disk system.kvd
 
 The `kvd install-boot` command also accepts optional decimal or `0x` hexadecimal LOAD_ADDR and ENTRY_ADDR arguments. For example: `kazupc kvd install-boot system.kvd guest.kazupc 0x10000 0x10000`. Do not modify a KVD image from the CLI while it is mounted by a running virtual machine.
 
-Raw disk boot does not add a bundled operating system. Disk filesystems, partition tables, ELF loading, snapshots, write protection and transactional storage remain out of scope.
+The bundled installer guest (`guests/installer.kvd`, built from `guests/installer.c`) follows the same rule: it lists slots 1-7 with capacity and bootable state, lets the user pick the target disk, and writes the embedded payload there. Installing therefore requires attaching a writable target disk first (Disk menu Insert, or `--disk target.kvd` alongside `--disk guests/installer.kvd`); with no writable disk attached the installer shows a message screen instead. After installation the saved boot order (internal disk first, then removable slots) falls through the read-only internal disk to the installed disk, unless the internal disk itself carries a boot record.
+
+Raw disk boot does not add a bundled operating system. Disk filesystems, partition tables, ELF loading, snapshots and transactional storage remain out of scope.
 
 The host Create Disk dialog explicitly confirms replacement of existing files (default No). Mounted or pending disk paths in this machine cannot be overwritten. CLI create still refuses existing files.

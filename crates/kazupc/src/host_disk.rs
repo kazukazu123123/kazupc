@@ -20,7 +20,12 @@ impl HostDiskUi {
         ))
         .map_err(|e| e.to_string())?;
         let manage = Submenu::new("Manage Disks", true);
-        let internal = MenuItem::with_id("disk.internal", "internal.kvd (fixed)", false, None);
+        let internal = MenuItem::with_id(
+            "disk.internal",
+            "internal.kvd (fixed, read-only)",
+            false,
+            None,
+        );
         let internal_sub =
             Submenu::with_items("Internal Disk", true, &[&internal]).map_err(|e| e.to_string())?;
         manage.append(&internal_sub).map_err(|e| e.to_string())?;

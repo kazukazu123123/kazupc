@@ -26,6 +26,11 @@ fn controller_dma_irq_and_bounds() {
     storage
         .replace_disks(vec![Some(VirtualDisk::create(&path, 1024 * 1024).unwrap())])
         .unwrap();
+    // Slot 0 is read-only by default; this test exercises DMA
+    // writes, so opt out explicitly (see internal_disk_is_read_only).
+    assert_eq!(get(&pc, 60), 1);
+    storage.set_read_only(0, false);
+    assert_eq!(get(&pc, 60), 3);
     assert_eq!(get(&pc, 0), 1);
     assert_eq!(get(&pc, 12), 1);
     assert_eq!(get(&pc, 48), 2048);
@@ -124,4 +129,57 @@ fn host_and_guest_reset_apply_staged_disks() {
     assert_eq!(get(&pc, 12), 0);
     drop(pc);
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn internal_disk_is_read_only() {
+    let internal = std::env::temp_dir().join(format!("kazupc-ro0-{}.kvd", std::process::id()));
+    let target = std::env::temp_dir().join(format!("kazupc-ro1-{}.kvd", std::process::id()));
+    VirtualDisk::create(&internal, 1024 * 1024).unwrap();
+    VirtualDisk::create(&target, 1024 * 1024).unwrap();
+    let mut pc = KazuPC::new(KazuPCConfig {
+        ram_size: 1024 * 1024,
+        ..Default::default()
+    })
+    .unwrap();
+    let controller = pc.enable_storage(BASE).unwrap();
+    let mut manager = DiskManager::new();
+    manager.stage(0, Some(&internal)).unwrap();
+    manager.stage(1, Some(&target)).unwrap();
+    manager.apply(&controller).unwrap();
+
+    let command = |slot: u32, operation: u32, lba: u32, dma: u32| {
+        put(&pc, 16, slot);
+        put(&pc, 24, lba);
+        put(&pc, 32, 1);
+        put(&pc, 40, dma);
+        put(&pc, 20, operation);
+        controller.service();
+        (get(&pc, 8), get(&pc, 36))
+    };
+
+    // DISK_FLAGS: slot 0 present but not writable, slot 1 both.
+    put(&pc, 16, 0);
+    assert_eq!(get(&pc, 60), 1);
+    put(&pc, 16, 1);
+    assert_eq!(get(&pc, 60), 3);
+
+    pc.write_memory(0x2000, &[0xa5u8; 512]).unwrap();
+    // WRITE to the internal disk is rejected with ERROR 6 and the
+    // image is untouched (sector still reads back as zeros).
+    assert_eq!(command(0, 2, 0, 0x2000), (3, 6));
+    assert_eq!(command(0, 1, 0, 0x3000), (2, 0));
+    assert_eq!(pc.read_memory(0x3000, 512).unwrap(), vec![0; 512]);
+    // FLUSH on the read-only slot succeeds as a no-op.
+    assert_eq!(command(0, 3, 0, 0), (2, 0));
+    // The removable slot accepts the same write.
+    assert_eq!(command(1, 2, 0, 0x2000), (2, 0));
+    assert_eq!(command(1, 3, 0, 0), (2, 0));
+    assert_eq!(command(1, 1, 0, 0x3000), (2, 0));
+    assert_eq!(pc.read_memory(0x3000, 512).unwrap(), vec![0xa5; 512]);
+
+    drop(controller);
+    drop(pc);
+    std::fs::remove_file(internal).unwrap();
+    std::fs::remove_file(target).unwrap();
 }

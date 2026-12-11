@@ -73,6 +73,11 @@ impl DiskManager {
             })
             .collect::<Result<Vec<_>, _>>()?;
         controller.replace_disks(disks)?;
+        // Slot 0 is the fixed internal disk and is always
+        // read-only for the guest; removable slots are writable.
+        for slot in 0..MAX_DISKS {
+            controller.set_read_only(slot, slot == 0);
+        }
         self.active = desired;
         self.staged.fill(None);
         Ok(())

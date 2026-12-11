@@ -1,12 +1,15 @@
 // Installer guest: a minimal setup wizard that writes the embedded
-// payload to the internal disk (KPSC slot 0) as a KZBOOT01 boot
-// image, then offers to reboot. Firmware boots the internal disk
-// first, so the next boot runs the payload.
+// payload to a user-chosen removable disk (KPSC slots 1-7) as a
+// KZBOOT01 boot image, then offers to reboot. The internal disk
+// (slot 0) is read-only, so it is never an install target; the
+// firmware boot order falls through to the chosen disk.
 //
-// Screens: Welcome -> Confirm -> Installing (progress bar) -> Done,
-// or an error screen if a disk step fails. Buttons are clickable;
-// Enter activates the primary button and Esc goes back from the
-// confirm screen. Redraws are paced by the display 0 vsync IRQ.
+// Screens: Welcome -> Select disk -> Confirm -> Installing
+// (progress bar) -> Done, a no-disk screen when no writable disk
+// is attached, or an error screen if a disk step fails. Buttons
+// and disk rows are clickable; Enter activates the primary button,
+// Up/Down move the disk selection and Esc goes back one screen.
+// Redraws are paced by the display 0 vsync IRQ.
 #include <stdint.h>
 #include "mouse_payload.h"
 
@@ -39,8 +42,10 @@
 static uint8_t sector[512] __attribute__((aligned(512)));
 static uint8_t staging[512] __attribute__((aligned(512)));
 
+static int target_slot = 1;
+
 static int kpsc_write(uint64_t lba, const uint8_t *dma) {
-    KPSC[0x10 / 4] = 0; // DISK_SELECT: internal disk
+    KPSC[0x10 / 4] = (uint32_t)target_slot; // DISK_SELECT
     KPSC[0x18 / 4] = (uint32_t)lba;
     KPSC[0x1c / 4] = (uint32_t)(lba >> 32);
     KPSC[0x20 / 4] = 1; // SECTOR_COUNT
@@ -56,13 +61,71 @@ static int kpsc_write(uint64_t lba, const uint8_t *dma) {
 }
 
 static int kpsc_flush(void) {
-    KPSC[0x10 / 4] = 0;
+    KPSC[0x10 / 4] = (uint32_t)target_slot;
     KPSC[0x14 / 4] = 3; // COMMAND: FLUSH
     while (KPSC[0x08 / 4] == 1) {
     }
     int ok = KPSC[0x08 / 4] == 2;
     KPSC[0x48 / 4] = 1;
     return ok;
+}
+
+static int kpsc_read_sector0(int slot, uint8_t *dma) {
+    KPSC[0x10 / 4] = (uint32_t)slot;
+    KPSC[0x18 / 4] = 0;
+    KPSC[0x1c / 4] = 0;
+    KPSC[0x20 / 4] = 1; // SECTOR_COUNT
+    uint64_t addr = (uint64_t)dma;
+    KPSC[0x28 / 4] = (uint32_t)addr;
+    KPSC[0x2c / 4] = (uint32_t)(addr >> 32);
+    KPSC[0x14 / 4] = 1; // COMMAND: READ
+    while (KPSC[0x08 / 4] == 1) {
+    }
+    int ok = KPSC[0x08 / 4] == 2;
+    KPSC[0x48 / 4] = 1; // IRQ_ACK
+    return ok;
+}
+
+// One removable slot as shown on the select screen.
+struct DiskInfo {
+    int present;
+    int writable;
+    int bootable;
+    uint64_t capacity_mib;
+};
+static struct DiskInfo disks[7]; // slots 1-7
+static int any_writable;
+
+static void probe_disks(void) {
+    any_writable = 0;
+    for (int slot = 1; slot <= 7; slot++) {
+        struct DiskInfo *d = &disks[slot - 1];
+        KPSC[0x10 / 4] = (uint32_t)slot; // DISK_SELECT
+        uint32_t flags = KPSC[0x3c / 4]; // DISK_FLAGS
+        uint64_t sectors = (uint64_t)KPSC[0x30 / 4] |
+                           ((uint64_t)KPSC[0x34 / 4] << 32);
+        d->present = (flags & 1) != 0 && sectors != 0;
+        d->writable = d->present && (flags & 2) != 0;
+        d->capacity_mib = sectors / 2048;
+        d->bootable = 0;
+        if (d->writable)
+            any_writable = 1;
+        if (d->present && kpsc_read_sector0(slot, staging)) {
+            const char *magic = "KZBOOT01";
+            d->bootable = 1;
+            for (int i = 0; i < 8; i++)
+                if (staging[i] != (uint8_t)magic[i])
+                    d->bootable = 0;
+        }
+    }
+    // Keep the selection on a writable slot when possible.
+    if (!disks[target_slot - 1].writable) {
+        for (int slot = 1; slot <= 7; slot++)
+            if (disks[slot - 1].writable) {
+                target_slot = slot;
+                break;
+            }
+    }
 }
 
 // ------------------------------------------------------------------
@@ -238,7 +301,7 @@ static char *append_text(char *dst, const char *s) {
 // Wizard state and layout.
 // ------------------------------------------------------------------
 
-enum Screen { WELCOME, CONFIRM, INSTALLING, DONE, ERROR };
+enum Screen { WELCOME, SELECT, CONFIRM, INSTALLING, DONE, ERROR, NO_DISK };
 enum Action { ACT_NONE, ACT_NEXT, ACT_BACK, ACT_INSTALL, ACT_REBOOT };
 
 struct Button {
@@ -328,6 +391,17 @@ static void draw_cursor(void) {
     }
 }
 
+// Select-screen disk rows: shared by drawing and click handling.
+#define DISK_ROW_H 26
+static int disk_row_x(void) { return panel_x + 28; }
+static int disk_row_y(int i) { return panel_y + 76 + 26 + i * DISK_ROW_H; }
+static int disk_row_w(void) { return panel_w - 56; }
+static int disk_row_hovered(int i) {
+    int x = disk_row_x(), y = disk_row_y(i);
+    return MOUSE[4] == 0 && mouse_x >= x && mouse_x < x + disk_row_w() &&
+           mouse_y >= y && mouse_y < y + DISK_ROW_H - 2;
+}
+
 static void draw(void) {
     layout();
     fill_rect(0, 0, screen_w, screen_h, COL_BG);
@@ -339,8 +413,10 @@ static void draw(void) {
     int title_scale = panel_w >= 440 ? 3 : 2;
     draw_text(panel_x + 20, panel_y + (title_scale == 3 ? 13 : 16),
               title_scale, COL_TEXT, "KAZUPC INSTALLER");
-    if (screen == WELCOME || screen == CONFIRM) {
-        const char *step = screen == WELCOME ? "STEP 1/2" : "STEP 2/2";
+    if (screen == WELCOME || screen == SELECT || screen == CONFIRM) {
+        const char *step = screen == WELCOME   ? "STEP 1/3"
+                           : screen == SELECT  ? "STEP 2/3"
+                                               : "STEP 3/3";
         draw_text(panel_x + panel_w - 20 - text_width(step, 2),
                   panel_y + 16, 2, COL_DIM, step);
     }
@@ -355,13 +431,63 @@ static void draw(void) {
             "WELCOME TO THE KAZUPC INSTALLER.",
             "",
             "THIS INSTALLER WRITES THE",
-            "EMBEDDED PROGRAM TO THE",
-            "INTERNAL DISK.",
+            "EMBEDDED PROGRAM TO A DISK",
+            "YOU CHOOSE. THE INTERNAL",
+            "DISK IS READ-ONLY.",
             "",
             "PRESS NEXT TO CONTINUE.",
         };
-        draw_lines(body_x, body_y, lines, 7, COL_TEXT);
+        draw_lines(body_x, body_y, lines, 8, COL_TEXT);
         add_button("NEXT >", ACT_NEXT, 1);
+        break;
+    }
+    case SELECT: {
+        draw_text(body_x, body_y, 2, COL_TEXT, "CHOOSE THE TARGET DISK:");
+        for (int i = 0; i < 7; i++) {
+            int slot = i + 1;
+            struct DiskInfo *d = &disks[i];
+            int x = disk_row_x(), y = disk_row_y(i), w = disk_row_w();
+            int selected = slot == target_slot && d->writable;
+            if (selected)
+                fill_rect(x, y, w, DISK_ROW_H - 2, COL_PRIMARY);
+            else if (d->writable && disk_row_hovered(i))
+                fill_rect(x, y, w, DISK_ROW_H - 2, COL_BUTTON_HOVER);
+            border_rect(x, y, w, DISK_ROW_H - 2, COL_BORDER);
+            char line[48];
+            char *end = append_text(line, "DISK ");
+            end = append_number(end, (uint64_t)slot);
+            end = append_text(end, ": ");
+            if (!d->present) {
+                append_text(end, "EMPTY");
+            } else {
+                end = append_number(end, d->capacity_mib);
+                end = append_text(end, " MIB");
+                if (!d->writable)
+                    append_text(end, " (READ-ONLY)");
+                else if (d->bootable)
+                    append_text(end, " (BOOTABLE)");
+            }
+            draw_text(x + 12, y + 5, 2,
+                      d->writable ? COL_TEXT : COL_DIM, line);
+        }
+        add_button("NEXT >", ACT_NEXT, 1);
+        add_button("< BACK", ACT_BACK, 0);
+        break;
+    }
+    case NO_DISK: {
+        static const char *const lines[] = {
+            "NO WRITABLE DISK FOUND.",
+            "",
+            "ATTACH A DISK TO INSTALL TO",
+            "WITH THE DISK MENU OR THE",
+            "--DISK OPTION, THEN REBOOT",
+            "AND RUN THE INSTALLER AGAIN.",
+            "",
+            "THE INTERNAL DISK (SLOT 0)",
+            "IS READ-ONLY.",
+        };
+        draw_lines(body_x, body_y, lines, 9, COL_TEXT);
+        add_button("REBOOT", ACT_REBOOT, 1);
         break;
     }
     case CONFIRM: {
@@ -369,14 +495,20 @@ static void draw(void) {
         char *end = append_text(payload_line, "PAYLOAD: ");
         end = append_number(end, sizeof(payload));
         append_text(end, " BYTES");
+        char target_line[48];
+        end = append_text(target_line, "TARGET: DISK ");
+        end = append_number(end, (uint64_t)target_slot);
+        end = append_text(end, " (SLOT ");
+        end = append_number(end, (uint64_t)target_slot);
+        append_text(end, ")");
         const char *lines[] = {
             "READY TO INSTALL.",
             "",
-            "TARGET: INTERNAL DISK (SLOT 0)",
+            target_line,
             payload_line,
             "",
             "WARNING: THE EXISTING BOOT",
-            "PROGRAM ON THE INTERNAL DISK",
+            "PROGRAM ON THIS DISK",
             "WILL BE REPLACED.",
         };
         draw_lines(body_x, body_y, lines, 8, COL_TEXT);
@@ -385,10 +517,14 @@ static void draw(void) {
         break;
     }
     case INSTALLING: {
-        static const char *const lines[] = {
+        char writing_line[48];
+        char *wend = append_text(writing_line, "WRITING TO DISK ");
+        wend = append_number(wend, (uint64_t)target_slot);
+        append_text(wend, ".");
+        const char *lines[] = {
             "INSTALLING...",
             "",
-            "WRITING TO THE INTERNAL DISK.",
+            writing_line,
             "DO NOT TURN OFF THE MACHINE.",
         };
         draw_lines(body_x, body_y, lines, 4, COL_TEXT);
@@ -413,10 +549,14 @@ static void draw(void) {
         break;
     }
     case DONE: {
-        static const char *const lines[] = {
+        char done_line[48];
+        char *dend = append_text(done_line, "DISK ");
+        dend = append_number(dend, (uint64_t)target_slot);
+        append_text(dend, " WILL BOOT");
+        const char *lines[] = {
             "INSTALLATION COMPLETE.",
             "",
-            "THE INTERNAL DISK WILL BOOT",
+            done_line,
             "ON THE NEXT RESTART.",
             "",
             "PRESS REBOOT TO CONTINUE.",
@@ -429,7 +569,7 @@ static void draw(void) {
         static const char *const lines[] = {
             "INSTALLATION FAILED.",
             "",
-            "THE INTERNAL DISK COULD NOT",
+            "THE TARGET DISK COULD NOT",
             "BE WRITTEN. CHECK THAT THE",
             "DISK IS PRESENT AND TRY AGAIN.",
         };
@@ -532,11 +672,16 @@ int main(void) {
     GPU[6] = 3;
     mouse_x = (int)MOUSE[0];
     mouse_y = (int)MOUSE[1];
+    probe_disks();
+    if (!any_writable)
+        screen = NO_DISK;
     draw();
 
     int prev_buttons = 0;
     int prev_enter = 0;
     int prev_esc = 0;
+    int prev_up = 0;
+    int prev_down = 0;
     int drawn_w = screen_w;
     int drawn_h = screen_h;
 
@@ -558,6 +703,32 @@ int main(void) {
         int esc_pressed = esc && !prev_esc;
         prev_enter = enter;
         prev_esc = esc;
+        int up = key_down(82);
+        int down_key = key_down(81);
+        int up_pressed = up && !prev_up;
+        int down_pressed = down_key && !prev_down;
+        prev_up = up;
+        prev_down = down_key;
+
+        int selection_changed = 0;
+        if (screen == SELECT && (up_pressed || down_pressed)) {
+            int step = down_pressed ? 1 : -1;
+            for (int slot = target_slot + step; slot >= 1 && slot <= 7;
+                 slot += step) {
+                if (disks[slot - 1].writable) {
+                    target_slot = slot;
+                    selection_changed = 1;
+                    break;
+                }
+            }
+        }
+        if (screen == SELECT && clicked) {
+            for (int i = 0; i < 7; i++)
+                if (disks[i].writable && disk_row_hovered(i)) {
+                    target_slot = i + 1;
+                    selection_changed = 1;
+                }
+        }
 
         enum Action action = ACT_NONE;
         if (clicked) {
@@ -570,15 +741,20 @@ int main(void) {
                 if (buttons[i].primary)
                     action = buttons[i].action;
         }
-        if (esc_pressed && screen == CONFIRM)
+        if (esc_pressed && (screen == CONFIRM || screen == SELECT))
             action = ACT_BACK;
 
         switch (action) {
         case ACT_NEXT:
-            screen = CONFIRM;
+            if (screen == WELCOME) {
+                probe_disks();
+                screen = any_writable ? SELECT : NO_DISK;
+            } else if (screen == SELECT) {
+                screen = CONFIRM;
+            }
             break;
         case ACT_BACK:
-            screen = WELCOME;
+            screen = screen == CONFIRM ? SELECT : WELCOME;
             break;
         case ACT_INSTALL:
             run_install();
@@ -587,6 +763,8 @@ int main(void) {
             prev_buttons = (int)MOUSE[2];
             prev_enter = key_down(40);
             prev_esc = key_down(41);
+            prev_up = key_down(82);
+            prev_down = key_down(81);
             break;
         case ACT_REBOOT:
             SYSTEM[0] = 1;
@@ -596,7 +774,8 @@ int main(void) {
             break;
         }
 
-        if (action != ACT_NONE || moved || (int)GPU[7] != drawn_w ||
+        if (action != ACT_NONE || selection_changed || moved ||
+            (int)GPU[7] != drawn_w ||
             (int)GPU[8] != drawn_h) {
             draw();
             drawn_w = screen_w;
