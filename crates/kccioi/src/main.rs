@@ -802,7 +802,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                         _ => ui.number(vx, y, kazupc_hal::storage_count() as u64, value_color),
                     }
                     ui.rect(left, y + 24, right - left, 1, 0xffd5d5d0);
-                    if i == 3 && devices_h_px > 0 {
+                    if i == 3 && (devices_open || devices_h_px > 0) {
                         // Device list, drawn in screen
                         // coordinates: only the rows intersecting
                         // the viewport are drawn, however large
@@ -812,6 +812,36 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                         let list_bottom = list_top + devices_h_px as i128;
                         let view_top = list_top.max(i128::from(content_top));
                         let view_bottom = list_bottom.min(i128::from(content_bottom));
+                        // Paint the whole reserved layout area
+                        // with the list background, not just the
+                        // animated height: the layout reserves
+                        // the full open height while the
+                        // accordion is still expanding (so the
+                        // Mounted disks row never overlaps the
+                        // list), and painting only the animated
+                        // part left the rest of the reserved
+                        // area in the near-white page background,
+                        // which read as white rows under the
+                        // gray ones. Text below is still clipped
+                        // to the animated height, so rows reveal
+                        // with the accordion over a consistent
+                        // background.
+                        let reserved_bottom = list_top + device_layout_h_px as i128;
+                        let fill_top = list_top.max(i128::from(content_top));
+                        let fill_bottom = reserved_bottom.min(i128::from(content_bottom));
+                        if fill_bottom > fill_top {
+                            let fill_rect = Rect::new(
+                                left,
+                                fill_top as i32,
+                                right - left,
+                                (fill_bottom - fill_top) as i32,
+                            );
+                            ui.set_clip(Some(match damage {
+                                Some(r) => intersect(r, fill_rect),
+                                None => fill_rect,
+                            }));
+                            fill_rect.fill(ui, 0xffdddddd);
+                        }
                         if view_bottom > view_top {
                             // The list lives entirely inside the
                             // content area (right of the sidebar):
@@ -865,6 +895,13 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                                     continue;
                                 }
                                 let entry_y = entry_y as i32;
+                                // Repaint this row's background
+                                // explicitly before its text, so a
+                                // row can never sit on stale
+                                // page-background pixels left in
+                                // VRAM or the scanned-out frame by
+                                // an earlier partial redraw.
+                                Rect::new(left, entry_y, right - left, 20).fill(ui, 0xffdddddd);
                                 for col in 0..device_cols as u64 {
                                     let index =
                                         row.saturating_mul(device_cols as u64).saturating_add(col);
@@ -1325,8 +1362,19 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
         damage = None;
         // Damage regions are in content coordinates; when the
         // page can scroll, redraw fully instead of translating
-        // every region.
-        if dirty && dialog.is_none() && old.0 == page && max_scroll[page] == 0 && scroll[page] == 0
+        // every region. The device list also forces a full
+        // redraw while it is open, animating, or growing fake
+        // devices: a damage-clipped redraw plus a rectangle
+        // present can otherwise leave rows from an earlier
+        // frame (page background, dimmed backdrop) in the
+        // scanned-out frame next to freshly drawn rows, which
+        // showed up as alternating white and gray rows.
+        if dirty
+            && dialog.is_none()
+            && old.0 == page
+            && max_scroll[page] == 0
+            && scroll[page] == 0
+            && !(page == 1 && (devices_open || old.9 || fake_count > 0 || devices_moving))
         {
             let mut region = Rect::new(0, 0, 0, 0);
             if page == 0
