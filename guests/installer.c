@@ -1,10 +1,9 @@
 // Installer guest: a minimal setup wizard that writes the embedded
-// payload to a user-chosen removable disk (KPSC slots 1-7) as a
-// KZBOOT01 boot image, then offers to reboot. The internal disk
-// (slot 0) is read-only, so it is never an install target; the
-// firmware boot order falls through to the chosen disk. The disk
-// the installer itself booted from (slot in a0, saved by start.S)
-// is never offered as a target, like a real PC installer.
+// payload to a user-chosen disk (KPSC slots 0-7) as a BOOT
+// boot image, then offers to reboot. Every slot is a plain
+// writable disk. The disk the installer itself booted from (slot
+// in a0, saved by start.S) is never offered as a target, like a
+// real PC installer, so it cannot overwrite itself.
 //
 // Screens: Welcome -> Select disk -> Confirm -> Installing
 // (progress bar) -> Done, a no-disk screen when no writable disk
@@ -44,7 +43,7 @@
 static uint8_t sector[512] __attribute__((aligned(512)));
 static uint8_t staging[512] __attribute__((aligned(512)));
 
-static int target_slot = 1;
+static int target_slot = 0;
 // Boot slot passed by the firmware in a0 (see start.S).
 extern long boot_slot;
 
@@ -74,10 +73,10 @@ static int kpsc_flush(void) {
     return ok;
 }
 
-static int kpsc_read_sector0(int slot, uint8_t *dma) {
+static int kpsc_read_sector(int slot, uint64_t lba, uint8_t *dma) {
     KPSC[0x10 / 4] = (uint32_t)slot;
-    KPSC[0x18 / 4] = 0;
-    KPSC[0x1c / 4] = 0;
+    KPSC[0x18 / 4] = (uint32_t)lba;
+    KPSC[0x1c / 4] = (uint32_t)(lba >> 32);
     KPSC[0x20 / 4] = 1; // SECTOR_COUNT
     uint64_t addr = (uint64_t)dma;
     KPSC[0x28 / 4] = (uint32_t)addr;
@@ -90,21 +89,22 @@ static int kpsc_read_sector0(int slot, uint8_t *dma) {
     return ok;
 }
 
-// One removable slot as shown on the select screen.
+// One slot as shown on the select screen.
 struct DiskInfo {
     int present;
     int writable;
     int bootable;
     int boot_disk;
-    uint64_t capacity_mib;
+    uint64_t sectors;
+    uint64_t used_bytes; // sampled estimate, see estimate_usage
 };
-static struct DiskInfo disks[7]; // slots 1-7
+static struct DiskInfo disks[8]; // slots 0-7
 static int any_writable;
 
 static void probe_disks(void) {
     any_writable = 0;
-    for (int slot = 1; slot <= 7; slot++) {
-        struct DiskInfo *d = &disks[slot - 1];
+    for (int slot = 0; slot <= 7; slot++) {
+        struct DiskInfo *d = &disks[slot];
         KPSC[0x10 / 4] = (uint32_t)slot; // DISK_SELECT
         uint32_t flags = KPSC[0x3c / 4]; // DISK_FLAGS
         uint64_t sectors = (uint64_t)KPSC[0x30 / 4] |
@@ -112,25 +112,61 @@ static void probe_disks(void) {
         d->present = (flags & 1) != 0 && sectors != 0;
         d->boot_disk = slot == (int)boot_slot;
         d->writable = d->present && (flags & 2) != 0 && !d->boot_disk;
-        d->capacity_mib = sectors / 2048;
+        d->sectors = sectors;
+        d->used_bytes = 0;
         d->bootable = 0;
         if (d->writable)
             any_writable = 1;
-        if (d->present && kpsc_read_sector0(slot, staging)) {
-            const char *magic = "KZBOOT01";
+        if (d->present && kpsc_read_sector(slot, 0, staging)) {
+            const char *magic = "BOOT";
             d->bootable = 1;
-            for (int i = 0; i < 8; i++)
+            for (int i = 0; i < 4; i++)
                 if (staging[i] != (uint8_t)magic[i])
                     d->bootable = 0;
         }
     }
     // Keep the selection on a writable slot when possible.
-    if (!disks[target_slot - 1].writable) {
-        for (int slot = 1; slot <= 7; slot++)
-            if (disks[slot - 1].writable) {
+    if (!disks[target_slot].writable) {
+        for (int slot = 0; slot <= 7; slot++)
+            if (disks[slot].writable) {
                 target_slot = slot;
                 break;
             }
+    }
+}
+
+
+// Estimate used space per present disk by sampling: read every
+// 64th sector and count how many samples are nonzero, then scale
+// by capacity. The stride doubles for large disks so a disk never
+// needs more than 2048 sample reads (a 64 MiB disk is exactly
+// 2048 samples at stride 64). This is only an estimate: a sector
+// of zeros may still belong to a file, and vice versa. Runs once
+// when the select screen is entered.
+static void estimate_usage(void) {
+    for (int slot = 0; slot <= 7; slot++) {
+        struct DiskInfo *d = &disks[slot];
+        d->used_bytes = 0;
+        if (!d->present)
+            continue;
+        uint64_t stride = 64;
+        while (d->sectors / stride > 2048)
+            stride *= 2;
+        uint64_t samples = 0;
+        uint64_t nonzero = 0;
+        for (uint64_t lba = 0; lba < d->sectors; lba += stride) {
+            if (!kpsc_read_sector(slot, lba, staging))
+                continue;
+            samples++;
+            for (int i = 0; i < 512; i++) {
+                if (staging[i] != 0) {
+                    nonzero++;
+                    break;
+                }
+            }
+        }
+        if (samples)
+            d->used_bytes = d->sectors * nonzero / samples * 512;
     }
 }
 
@@ -178,7 +214,7 @@ static const char *const glyphs[] = {
     "#####""    #""   # ""  #  "" #   "" #   "" #   ",
     " ### ""#   #""#   #"" ### ""#   #""#   #"" ### ",
     " ### ""#   #""#   #"" ####""    #""   # "" ##  ",
-    // space . , : ( ) / - > _ ! % + <
+    // space . , : ( ) / - > _ ! % + < ~
     "     ""     ""     ""     ""     ""     ""     ",
     "     ""     ""     ""     ""     "" ##  "" ##  ",
     "     ""     ""     ""     "" ##  ""  #  "" #   ",
@@ -193,6 +229,7 @@ static const char *const glyphs[] = {
     "##  #""## # ""   # ""  #  "" #   ""# ## ""#  ##",
     "     ""  #  ""  #  ""#####""  #  ""  #  ""     ",
     "    #""   # ""  #  "" #   ""  #  ""   # ""    #",
+    "     ""     ""  ## "" #  #""##   ""     ""     ",
 };
 
 static const char *glyph(char c) {
@@ -208,6 +245,8 @@ static const char *glyph(char c) {
         return glyphs[41];
     if (c == '<')
         return glyphs[49];
+    if (c == '~')
+        return glyphs[50];
     for (int i = 0; punct[i]; i++) {
         if (punct[i] == c) {
             int index = 36 + i;
@@ -301,6 +340,25 @@ static char *append_text(char *dst, const char *s) {
         *dst++ = *s++;
     *dst = 0;
     return dst;
+}
+
+// Append a byte size as KiB, MiB, or GiB with one decimal, sized
+// to fit a disk row: "512KIB", "64MIB", "2.0GIB".
+static char *append_size(char *dst, uint64_t bytes) {
+    const uint64_t kib = 1024, mib = kib * 1024, gib = mib * 1024;
+    if (bytes < mib) {
+        dst = append_number(dst, (bytes + kib / 2) / kib);
+        return append_text(dst, "KIB");
+    }
+    if (bytes < gib) {
+        dst = append_number(dst, (bytes + mib / 2) / mib);
+        return append_text(dst, "MIB");
+    }
+    uint64_t tenths = (bytes * 10 + gib / 2) / gib;
+    dst = append_number(dst, tenths / 10);
+    dst = append_text(dst, ".");
+    dst = append_number(dst, tenths % 10);
+    return append_text(dst, "GIB");
 }
 
 // ------------------------------------------------------------------
@@ -398,9 +456,9 @@ static void draw_cursor(void) {
 }
 
 // Select-screen disk rows: shared by drawing and click handling.
-#define DISK_ROW_H 26
+#define DISK_ROW_H 24
 static int disk_row_x(void) { return panel_x + 28; }
-static int disk_row_y(int i) { return panel_y + 76 + 26 + i * DISK_ROW_H; }
+static int disk_row_y(int i) { return panel_y + 76 + 20 + i * DISK_ROW_H; }
 static int disk_row_w(void) { return panel_w - 56; }
 static int disk_row_hovered(int i) {
     int x = disk_row_x(), y = disk_row_y(i);
@@ -438,8 +496,8 @@ static void draw(void) {
             "",
             "THIS INSTALLER WRITES THE",
             "EMBEDDED PROGRAM TO A DISK",
-            "YOU CHOOSE. THE INTERNAL",
-            "DISK IS READ-ONLY.",
+            "YOU CHOOSE. THE INSTALLER",
+            "DISK ITSELF IS EXCLUDED.",
             "",
             "PRESS NEXT TO CONTINUE.",
         };
@@ -449,8 +507,8 @@ static void draw(void) {
     }
     case SELECT: {
         draw_text(body_x, body_y, 2, COL_TEXT, "CHOOSE THE TARGET DISK:");
-        for (int i = 0; i < 7; i++) {
-            int slot = i + 1;
+        for (int i = 0; i < 8; i++) {
+            int slot = i;
             struct DiskInfo *d = &disks[i];
             int x = disk_row_x(), y = disk_row_y(i), w = disk_row_w();
             int selected = slot == target_slot && d->writable;
@@ -459,19 +517,19 @@ static void draw(void) {
             else if (d->writable && disk_row_hovered(i))
                 fill_rect(x, y, w, DISK_ROW_H - 2, COL_BUTTON_HOVER);
             border_rect(x, y, w, DISK_ROW_H - 2, COL_BORDER);
-            char line[48];
+            char line[64];
             char *end = append_text(line, "DISK ");
             end = append_number(end, (uint64_t)slot);
             end = append_text(end, ": ");
             if (!d->present) {
                 append_text(end, "EMPTY");
             } else {
-                end = append_number(end, d->capacity_mib);
-                end = append_text(end, " MIB");
+                end = append_size(end, d->sectors * 512);
+                end = append_text(end, ", ~");
+                end = append_size(end, d->used_bytes);
+                end = append_text(end, " USED");
                 if (d->boot_disk)
                     append_text(end, " (INSTALLER)");
-                else if (!d->writable)
-                    append_text(end, " (READ-ONLY)");
                 else if (d->bootable)
                     append_text(end, " (BOOTABLE)");
             }
@@ -491,8 +549,8 @@ static void draw(void) {
             "--DISK OPTION, THEN REBOOT",
             "AND RUN THE INSTALLER AGAIN.",
             "",
-            "THE INTERNAL DISK (SLOT 0)",
-            "IS READ-ONLY.",
+            "THE INSTALLER DISK ITSELF",
+            "CANNOT BE THE TARGET.",
         };
         draw_lines(body_x, body_y, lines, 9, COL_TEXT);
         add_button("REBOOT", ACT_REBOOT, 1);
@@ -636,8 +694,8 @@ static void run_install(void) {
 
     for (int i = 0; i < 512; i++)
         sector[i] = 0;
-    const char *magic = "KZBOOT01";
-    for (int i = 0; i < 8; i++)
+    const char *magic = "BOOT";
+    for (int i = 0; i < 4; i++)
         sector[i] = magic[i];
     uint64_t fields[4] = {sizeof(payload), 0, 0, 1};
     for (int f = 0; f < 4; f++)
@@ -721,9 +779,9 @@ int main(void) {
         int selection_changed = 0;
         if (screen == SELECT && (up_pressed || down_pressed)) {
             int step = down_pressed ? 1 : -1;
-            for (int slot = target_slot + step; slot >= 1 && slot <= 7;
+            for (int slot = target_slot + step; slot >= 0 && slot <= 7;
                  slot += step) {
-                if (disks[slot - 1].writable) {
+                if (disks[slot].writable) {
                     target_slot = slot;
                     selection_changed = 1;
                     break;
@@ -731,9 +789,9 @@ int main(void) {
             }
         }
         if (screen == SELECT && clicked) {
-            for (int i = 0; i < 7; i++)
+            for (int i = 0; i < 8; i++)
                 if (disks[i].writable && disk_row_hovered(i)) {
-                    target_slot = i + 1;
+                    target_slot = i;
                     selection_changed = 1;
                 }
         }
@@ -756,6 +814,8 @@ int main(void) {
         case ACT_NEXT:
             if (screen == WELCOME) {
                 probe_disks();
+                if (any_writable)
+                    estimate_usage();
                 screen = any_writable ? SELECT : NO_DISK;
             } else if (screen == SELECT) {
                 screen = CONFIRM;

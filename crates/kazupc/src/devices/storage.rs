@@ -198,7 +198,7 @@ impl VirtualDisk {
         self.write(1, &payload)?;
         self.flush()?;
         let mut header = [0u8; 512];
-        header[..8].copy_from_slice(b"KZBOOT01");
+        header[..4].copy_from_slice(b"BOOT");
         header[8..16].copy_from_slice(&len.to_le_bytes());
         header[16..24].copy_from_slice(&load.to_le_bytes());
         header[24..32].copy_from_slice(&entry.to_le_bytes());

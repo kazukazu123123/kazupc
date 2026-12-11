@@ -1,7 +1,8 @@
 /// KCCIOI raw RV64 boot record in sector zero of a mounted KVD disk.
 ///
-/// Magic KZBOOT01, then little-endian u64 image size, load address,
-/// entry address and first payload LBA. All remaining bytes are reserved.
+/// Magic "BOOT" (4 bytes, then 4 reserved zero bytes), then
+/// little-endian u64 image size, load address, entry address and
+/// first payload LBA. All remaining bytes are reserved.
 /// Payloads load into RAM below a 256 KiB stack reserve at the top of
 /// installed RAM, where both the firmware and guest stacks live.
 pub struct BootEntry {
@@ -64,7 +65,7 @@ fn read_header(slot: u32) -> Option<Header> {
         return None;
     }
     let word = |i: usize| unsafe { core::ptr::read_volatile(header.as_ptr().add(i)) };
-    if word(0) != u32::from_le_bytes(*b"KZBO") || word(1) != u32::from_le_bytes(*b"OT01") {
+    if word(0) != u32::from_le_bytes(*b"BOOT") {
         return None;
     }
     let field = |i: usize| u64::from(word(i)) | (u64::from(word(i + 1)) << 32);

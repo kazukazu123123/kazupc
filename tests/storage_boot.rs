@@ -1,4 +1,5 @@
-use kazupc::{DisplayConfig, KazuPC, KazuPCConfig, State, VirtualDisk};
+use kazupc::{DisplayConfig, KazuPC, KazuPCConfig, Metrics, State, VirtualDisk};
+use std::sync::{Arc, atomic::Ordering};
 use std::time::{Duration, Instant};
 fn path(name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("kazupc-{name}-{}.kvd", std::process::id()))
@@ -11,7 +12,8 @@ fn raw_boot_record_roundtrip() {
     disk.install_boot(&[1, 2, 3], 0, 0).unwrap();
     let mut header = [0; 512];
     disk.read(0, &mut header).unwrap();
-    assert_eq!(&header[..8], b"KZBOOT01");
+    assert_eq!(&header[..4], b"BOOT");
+    assert_eq!(&header[4..8], &[0, 0, 0, 0]);
     assert_eq!(u64::from_le_bytes(header[8..16].try_into().unwrap()), 3);
     assert_eq!(u64::from_le_bytes(header[32..40].try_into().unwrap()), 1);
     let mut body = [0; 512];
@@ -58,6 +60,11 @@ fn firmware_boots_a_guest_from_kvd() {
     pc.add_timer(0x3_0000_2000).unwrap();
     pc.add_interrupt_controller(0x3_0000_3000).unwrap();
     pc.add_system_controller(0x3_0000_8000).unwrap();
+    // Firmware entry reads RAM size from Metrics to place its stack.
+    let metrics = Arc::new(Metrics::default());
+    metrics.ram.store(128 * 1024 * 1024, Ordering::Relaxed);
+    pc.add_device("metrics", 0x3_0000_6000, 16, metrics)
+        .unwrap();
     let storage = pc.enable_storage(0x3_0000_a000).unwrap();
     storage
         .replace_disks(vec![Some(VirtualDisk::open(&file).unwrap())])
