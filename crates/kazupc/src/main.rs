@@ -100,6 +100,44 @@ enum MachineCommand {
 
 type SharedFrames = Arc<(Mutex<Vec<Option<kazupc::Frame>>>, Condvar)>;
 
+/// Map a cursor position in a display window's client area to
+/// guest pixels. The guest frame is scaled to fill the client
+/// area above the status bar (see draw_one), so the inverse
+/// scale uses the current guest mode, not the configured one:
+/// after a guest resolution change the window may still be
+/// settling, and a 3840x2160 guest in a smaller window (or a
+/// 640x480 guest in a larger one) must still track the pointer.
+/// Returns None over the status bar or outside the client area,
+/// so the last guest position is kept instead of clamping to an
+/// edge and firing a jump.
+fn map_cursor(
+    x: f64,
+    y: f64,
+    client_width: u32,
+    client_height: u32,
+    status_bar: u32,
+    guest_width: u32,
+    guest_height: u32,
+) -> Option<(i32, i32)> {
+    let guest_area_height = client_height.saturating_sub(status_bar);
+    if client_width == 0
+        || guest_area_height == 0
+        || guest_width == 0
+        || guest_height == 0
+        || x < 0.0
+        || y < 0.0
+        || x >= client_width as f64
+        || y >= guest_area_height as f64
+    {
+        return None;
+    }
+    Some((
+        (x * guest_width as f64 / client_width as f64).clamp(0.0, (guest_width - 1) as f64) as i32,
+        (y * guest_height as f64 / guest_area_height as f64).clamp(0.0, (guest_height - 1) as f64)
+            as i32,
+    ))
+}
+
 struct App {
     menu: Option<Menu>,
     speed: u64,
@@ -887,26 +925,32 @@ impl ApplicationHandler for App {
                 if let (Some(w), Some(display)) = (&self.windows[index], self.displays.get(index)) {
                     let bar = if index == 0 { STATUS_BAR_HEIGHT } else { 0 };
                     let s = w.inner_size();
-                    // Only the guest frame area drives the guest
-                    // mouse. Moves over the status bar or outside
-                    // the client area (window border crossing can
-                    // report those) keep the last position instead
-                    // of clamping to an edge and firing a jump.
-                    let guest_height = s.height.saturating_sub(bar);
-                    if position.x >= 0.0
-                        && position.y >= 0.0
-                        && position.x < s.width as f64
-                        && position.y < guest_height as f64
-                    {
-                        self.mouse.position(
-                            (position.x * display.width as f64 / s.width as f64)
-                                .clamp(0.0, (display.width - 1) as f64)
-                                as i32,
-                            (position.y * display.height as f64 / guest_height as f64)
-                                .clamp(0.0, (display.height - 1) as f64)
-                                as i32,
-                            index as i32,
-                        );
+                    // Scale by the current guest mode (the latest
+                    // scanned-out frame), not the configured
+                    // display size: self.displays only follows
+                    // config reloads, so using it after a guest
+                    // resolution change scaled the pointer by
+                    // configured/guest and it drifted from the
+                    // host cursor. Before the first frame the
+                    // configured size is the mode.
+                    let (guest_width, guest_height) = self
+                        .frames
+                        .0
+                        .lock()
+                        .unwrap()
+                        .get(index)
+                        .and_then(|f| f.as_ref())
+                        .map_or((display.width, display.height), |f| (f.width, f.height));
+                    if let Some((x, y)) = map_cursor(
+                        position.x,
+                        position.y,
+                        s.width,
+                        s.height,
+                        bar,
+                        guest_width,
+                        guest_height,
+                    ) {
+                        self.mouse.position(x, y, index as i32);
                     }
                 }
             }
@@ -1220,8 +1264,19 @@ fn build_machine(
     )?;
     let frames = shared.frames.clone();
     let frame_proxy = shared.frame_proxy.clone();
+    let displays = shared.displays.clone();
     cpu.on_frame(move |f| {
         let _ = frame_proxy.send_event(());
+        // Keep the published display list at the current guest
+        // mode so the UI follows resolution changes (and the
+        // return to the configured mode on reset) instead of
+        // only config reloads.
+        if let Ok(mut infos) = displays.lock() {
+            if let Some(info) = infos.get_mut(f.display_id as usize) {
+                info.width = f.width;
+                info.height = f.height;
+            }
+        }
         if let Ok(mut slots) = frames.0.lock() {
             if let Some(slot) = slots.get_mut(f.display_id as usize) {
                 *slot = Some(kazupc::Frame {

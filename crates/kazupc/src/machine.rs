@@ -388,6 +388,14 @@ impl KazuPC {
             0,
             self.config.ram_size,
         );
+        // Displays return to their configured mode on reset;
+        // a guest-selected resolution does not survive a reboot.
+        // Present::reset below does the same for its scanout
+        // state, and displays without a present device rely on
+        // this alone.
+        for d in self.displays.values() {
+            *d.mode.lock().unwrap() = (d.info.width, d.info.height);
+        }
         for reset in &self.device_resets {
             reset();
         }
