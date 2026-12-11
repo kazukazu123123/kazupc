@@ -14,8 +14,20 @@ impl Animation {
         }
     }
     pub fn value(&self, now: u64) -> u32 {
-        let t = now.saturating_sub(self.start).min(Self::DURATION) * 1024 / Self::DURATION;
-        let ease = t * t * (3072 - 2 * t) / 1048576;
+        let t = (now.saturating_sub(self.start).min(Self::DURATION) * 1024 / Self::DURATION) as u32;
+        // Ease-out exponential: 1 - 2^(-10t), table every 1/32
+        // with linear interpolation between entries.
+        const EASE: [u32; 33] = [
+            0, 199, 360, 489, 593, 677, 745, 799, 843, 878, 907, 929, 948, 963, 975, 984, 992, 998,
+            1003, 1007, 1011, 1013, 1015, 1017, 1018, 1019, 1020, 1021, 1022, 1022, 1022, 1023,
+            1024,
+        ];
+        let i = (t / 32) as usize;
+        let ease = if i >= 32 {
+            1024
+        } else {
+            EASE[i] + (EASE[i + 1] - EASE[i]) * (t % 32) / 32
+        };
         (i64::from(self.from)
             + (i64::from(self.target) - i64::from(self.from)) * ease as i64 / 1024) as u32
     }
