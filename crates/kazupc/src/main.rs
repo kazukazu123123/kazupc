@@ -1190,6 +1190,7 @@ fn build_machine(
     cpu.add_timer()?;
     cpu.add_interrupt_controller()?;
     cpu.add_system_controller()?;
+    cpu.add_rtc()?;
     let controller = cpu.enable_storage()?;
     manager.apply(&controller)?;
     // Staged disk menu changes apply on every reset, including

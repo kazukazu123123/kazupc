@@ -79,6 +79,7 @@ pub struct KazuPC {
     mouse: Option<Arc<crate::Mouse>>,
     timer: Option<Arc<crate::devices::timer::Timer>>,
     storage: Option<Arc<crate::StorageController>>,
+    rtc: Option<Arc<crate::devices::rtc::Rtc>>,
     space: Arc<AddressSpace>,
     _ram: Ram,
     state: State,
@@ -170,6 +171,7 @@ impl KazuPC {
             mouse: None,
             timer: None,
             storage: None,
+            rtc: None,
             cpu: Cpu::new(space.clone(), RAM_BASE, 0),
             reset_vector: RAM_BASE,
             system: None,
@@ -484,6 +486,18 @@ impl KazuPC {
         let timer = Arc::new(crate::devices::timer::Timer::default());
         let (_, base) = self.add_device("timer", 16, timer.clone())?;
         self.timer = Some(timer);
+        Ok(base)
+    }
+
+    /// Add the real-time clock; returns its assigned BAR base.
+    pub fn add_rtc(&mut self) -> Result<u64, String> {
+        if self.rtc.is_some() {
+            return Err("RTC already mapped".into());
+        }
+        let rtc = Arc::new(crate::devices::rtc::Rtc::default());
+        let (_, base) = self.add_device("rtc", crate::RTC_SIZE, rtc.clone())?;
+        self.rtc = Some(rtc.clone());
+        self.device_resets.push(Box::new(move || rtc.reset()));
         Ok(base)
     }
 
@@ -933,6 +947,7 @@ impl KazuPC {
             "nvram" => (crate::DeviceClass::Nvram, 0),
             "system" => (crate::DeviceClass::System, 0),
             "storage" => (crate::DeviceClass::Storage, crate::STORAGE_IRQ),
+            "rtc" => (crate::DeviceClass::Rtc, 0),
             _ => (crate::DeviceClass::Other, 0),
         };
         let address = self.mmio.allocate(size)?;

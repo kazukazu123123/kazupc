@@ -191,6 +191,7 @@ fn device_class_name(class: u32) -> &'static str {
         9 => "System",
         10 => "SMP",
         11 => "Storage",
+        12 => "RTC",
         0 => "Other",
         _ => "Unknown",
     }

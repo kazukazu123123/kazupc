@@ -9,6 +9,7 @@ pub mod keyboard;
 pub mod metrics;
 pub mod nvram;
 pub mod ram;
+pub mod rtc;
 pub mod storage;
 pub mod system;
 pub mod timer;

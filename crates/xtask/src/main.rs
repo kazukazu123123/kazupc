@@ -337,6 +337,14 @@ static inline uint64_t kazupc_timer(void) {
     return base ? kazupc_read64(base + KAZUPC_TIMER_NOW) : 0;
 }
 
+/* Wall-clock Unix seconds from the RTC (UTC), 0 if absent.
+ * Reading this latches the RTC snapshot the date registers
+ * report, so read it before the broken-down fields. */
+static inline uint64_t kazupc_rtc_unix(void) {
+    uint64_t base = kazupc_find(KAZUPC_CLASS_RTC);
+    return base ? kazupc_read64(base + KAZUPC_RTC_UNIX_LO) : 0;
+}
+
 static inline void kazupc_deadline(uint64_t value) {
     uint64_t base = kazupc_find(KAZUPC_CLASS_TIMER);
     if (base)

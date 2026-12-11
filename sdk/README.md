@@ -54,6 +54,11 @@ the next vsync after `kazupc_present()`. Input is polled.
   `KAZUPC_KEY_SPACE`, `KAZUPC_KEY_UP` / `DOWN` / `LEFT` / `RIGHT`,
   letters 4 (A) to 29 (Z), digits 30 (1) to 39 (0).
 - `kazupc_time_ms()` - milliseconds since boot.
+- `kazupc_rtc_unix()` - wall-clock Unix seconds (UTC) from the
+  RTC, 0 if absent.
+- `kazupc_rtc_date()` - broken-down UTC date/time as a
+  `kazupc_date` struct (year, month, day, hour, minute, second,
+  weekday with 0 = Sunday).
 - `kazupc_sleep_ms(ms)` - sleep on the timer instead of spinning.
 
 When you outgrow this layer, the generated low-level HAL

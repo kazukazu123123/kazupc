@@ -68,6 +68,10 @@ pub const CLASS_STORAGE: u32 = 0xb;
 
 pub const STORAGE_SIZE: u32 = 0x1000;
 
+pub const CLASS_RTC: u32 = 0xc;
+
+pub const RTC_SIZE: u32 = 0x30;
+
 pub const MOUSE_X: u32 = 0x0;
 
 pub const MOUSE_Y: u32 = 0x4;
@@ -151,6 +155,30 @@ pub const GPU_SOURCE_HI: u32 = 0x38;
 pub const METRICS_BUSY: u32 = 0x0;
 
 pub const METRICS_RAM_BYTES: u32 = 0x8;
+
+pub const RTC_UNIX_LO: u32 = 0x0;
+
+pub const RTC_UNIX_HI: u32 = 0x4;
+
+pub const RTC_NANOS: u32 = 0x8;
+
+pub const RTC_UTC_OFFSET_MINUTES: u32 = 0xc;
+
+pub const RTC_YEAR: u32 = 0x10;
+
+pub const RTC_MONTH: u32 = 0x14;
+
+pub const RTC_DAY: u32 = 0x18;
+
+pub const RTC_HOUR: u32 = 0x1c;
+
+pub const RTC_MINUTE: u32 = 0x20;
+
+pub const RTC_SECOND: u32 = 0x24;
+
+pub const RTC_WEEKDAY: u32 = 0x28;
+
+pub const RTC_DAY_OF_YEAR: u32 = 0x2c;
 
 pub const STORAGE_VERSION: u32 = 0x0;
 

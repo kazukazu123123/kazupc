@@ -193,6 +193,31 @@ static inline int kazupc_key_down(int hid_code) {
 
 /* ---- Time ---- */
 
+/* Wall-clock Unix seconds (UTC) from the RTC, 0 if absent.
+ * kazupc_rtc_unix() also comes from the HAL; reading it latches
+ * the snapshot kazupc_rtc_date() reports. */
+typedef struct {
+    uint32_t year, month, day;
+    uint32_t hour, minute, second;
+    uint32_t weekday; /* 0 = Sunday */
+} kazupc_date;
+
+static inline kazupc_date kazupc_rtc_date(void) {
+    kazupc_date d = {0, 0, 0, 0, 0, 0, 0};
+    uint64_t base = kazupc_find(KAZUPC_CLASS_RTC);
+    if (!base)
+        return d;
+    kazupc_rtc_unix(); /* latch a consistent snapshot */
+    d.year = kazupc_read32(base + KAZUPC_RTC_YEAR);
+    d.month = kazupc_read32(base + KAZUPC_RTC_MONTH);
+    d.day = kazupc_read32(base + KAZUPC_RTC_DAY);
+    d.hour = kazupc_read32(base + KAZUPC_RTC_HOUR);
+    d.minute = kazupc_read32(base + KAZUPC_RTC_MINUTE);
+    d.second = kazupc_read32(base + KAZUPC_RTC_SECOND);
+    d.weekday = kazupc_read32(base + KAZUPC_RTC_WEEKDAY);
+    return d;
+}
+
 /* Milliseconds since boot (the timer counts microseconds). */
 static inline uint64_t kazupc_time_ms(void) {
     return kazupc_timer() / 1000;

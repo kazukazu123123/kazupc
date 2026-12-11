@@ -79,3 +79,7 @@ path = "../../tests/bus_allocator.rs"
 [[test]]
 name = "hal_header"
 path = "../../tests/hal_header.rs"
+
+[[test]]
+name = "rtc"
+path = "../../tests/rtc.rs"

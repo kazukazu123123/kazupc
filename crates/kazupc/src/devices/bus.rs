@@ -99,6 +99,7 @@ pub enum DeviceClass {
     System = 9,
     Smp = 10,
     Storage = 11,
+    Rtc = 12,
 }
 
 #[derive(Debug, Clone, Copy)]

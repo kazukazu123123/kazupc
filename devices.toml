@@ -85,6 +85,11 @@ name = "storage"
 class = 11
 size = 0x1000
 
+[[device]]
+name = "rtc"
+class = 12
+size = 48
+
 # Register offsets within each device (bytes, aligned u32 unless
 # noted). Keys become KAZUPC_<DEVICE>_<KEY> constants.
 
@@ -141,6 +146,20 @@ source_hi = 56
 [registers.metrics]
 busy = 0
 ram_bytes = 8
+
+[registers.rtc]
+unix_lo = 0
+unix_hi = 4
+nanos = 8
+utc_offset_minutes = 12
+year = 16
+month = 20
+day = 24
+hour = 28
+minute = 32
+second = 36
+weekday = 40
+day_of_year = 44
 
 [registers.storage]
 version = 0

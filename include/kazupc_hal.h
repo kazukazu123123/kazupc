@@ -42,6 +42,8 @@
 #define KAZUPC_SMP_SIZE 0x1000u
 #define KAZUPC_CLASS_STORAGE 0xbu
 #define KAZUPC_STORAGE_SIZE 0x1000u
+#define KAZUPC_CLASS_RTC 0xcu
+#define KAZUPC_RTC_SIZE 0x30u
 #define KAZUPC_MOUSE_X 0x0u
 #define KAZUPC_MOUSE_Y 0x4u
 #define KAZUPC_MOUSE_BUTTONS 0x8u
@@ -84,6 +86,18 @@
 #define KAZUPC_GPU_SOURCE_HI 0x38u
 #define KAZUPC_METRICS_BUSY 0x0u
 #define KAZUPC_METRICS_RAM_BYTES 0x8u
+#define KAZUPC_RTC_UNIX_LO 0x0u
+#define KAZUPC_RTC_UNIX_HI 0x4u
+#define KAZUPC_RTC_NANOS 0x8u
+#define KAZUPC_RTC_UTC_OFFSET_MINUTES 0xcu
+#define KAZUPC_RTC_YEAR 0x10u
+#define KAZUPC_RTC_MONTH 0x14u
+#define KAZUPC_RTC_DAY 0x18u
+#define KAZUPC_RTC_HOUR 0x1cu
+#define KAZUPC_RTC_MINUTE 0x20u
+#define KAZUPC_RTC_SECOND 0x24u
+#define KAZUPC_RTC_WEEKDAY 0x28u
+#define KAZUPC_RTC_DAY_OF_YEAR 0x2cu
 #define KAZUPC_STORAGE_VERSION 0x0u
 #define KAZUPC_STORAGE_FEATURES 0x4u
 #define KAZUPC_STORAGE_STATUS 0x8u
@@ -213,6 +227,14 @@ static inline uint64_t kazupc_find(uint32_t class_) {
 static inline uint64_t kazupc_timer(void) {
     uint64_t base = kazupc_find(KAZUPC_CLASS_TIMER);
     return base ? kazupc_read64(base + KAZUPC_TIMER_NOW) : 0;
+}
+
+/* Wall-clock Unix seconds from the RTC (UTC), 0 if absent.
+ * Reading this latches the RTC snapshot the date registers
+ * report, so read it before the broken-down fields. */
+static inline uint64_t kazupc_rtc_unix(void) {
+    uint64_t base = kazupc_find(KAZUPC_CLASS_RTC);
+    return base ? kazupc_read64(base + KAZUPC_RTC_UNIX_LO) : 0;
 }
 
 static inline void kazupc_deadline(uint64_t value) {

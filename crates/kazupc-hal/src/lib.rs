@@ -24,6 +24,42 @@ pub fn timer() -> u64 {
     unsafe { core::ptr::read_volatile(find(CLASS_TIMER).unwrap_or(0) as *const u64) }
 }
 
+/// Wall-clock Unix seconds from the RTC (UTC), 0 if absent.
+/// Reading this latches the snapshot the date registers report.
+pub fn rtc_unix() -> u64 {
+    find(CLASS_RTC).map_or(0, |a| unsafe {
+        core::ptr::read_volatile((a + RTC_UNIX_LO as usize) as *const u64)
+    })
+}
+
+/// Broken-down UTC date/time from the RTC snapshot latched by
+/// the last `rtc_unix` read (latched on first use if never read).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RtcDate {
+    pub year: u32,
+    pub month: u32,
+    pub day: u32,
+    pub hour: u32,
+    pub minute: u32,
+    pub second: u32,
+    pub weekday: u32,
+}
+
+pub fn rtc_date() -> RtcDate {
+    let Some(a) = find(CLASS_RTC) else {
+        return RtcDate::default();
+    };
+    RtcDate {
+        year: read(a + RTC_YEAR as usize),
+        month: read(a + RTC_MONTH as usize),
+        day: read(a + RTC_DAY as usize),
+        hour: read(a + RTC_HOUR as usize),
+        minute: read(a + RTC_MINUTE as usize),
+        second: read(a + RTC_SECOND as usize),
+        weekday: read(a + RTC_WEEKDAY as usize),
+    }
+}
+
 pub fn deadline(v: u64) {
     unsafe {
         core::ptr::write_volatile(
