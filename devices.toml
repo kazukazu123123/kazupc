@@ -4,17 +4,27 @@
 # generated files by hand; edit here and regenerate:
 #   cargo xtask gen-hal
 
+# The bus configuration window is fixed (it is the discovery
+# mechanism, like PCI ECAM); device BARs are auto-assigned by
+# the host from the MMIO window, VRAM from its own window.
 [bus]
 base = 0x300009000
+size = 0x10000
+window_base = 0x300000000
+window_size = 0x10000000
+vram_window_base = 0x200000000
+vram_window_size = 0x40000000
 magic = 0x4b425553
 version = 1
 record_size = 32
 header_size = 32
 max_devices = 2047
 
-# Device classes (bus record class field) and default MMIO bases.
-# Guests discover devices by class through the bus; the bases are
-# the desktop defaults, not an ABI guarantee.
+# Device classes (bus record class field) and BAR sizes.
+# Devices declare class and size only; the host assigns base
+# addresses at enumeration, aligned to the next power of two
+# at or above the size (minimum 4 KiB). Guests discover the
+# assigned bases by class through the bus.
 
 [[device]]
 name = "other"
@@ -23,66 +33,56 @@ class = 0
 [[device]]
 name = "mouse"
 class = 1
-base = 0x300000000
 size = 36
 
 [[device]]
 name = "keyboard"
 class = 2
-base = 0x300001000
 size = 32
 
 [[device]]
 name = "timer"
 class = 3
-base = 0x300002000
 size = 16
 
 [[device]]
 name = "interrupt"
 class = 4
-base = 0x300003000
 size = 8
 
 [[device]]
 name = "present"
 class = 5
-base = 0x300004000
 size = 1580
 
 [[device]]
 name = "gpu"
 class = 6
-base = 0x300005000
 size = 60
 
 [[device]]
 name = "metrics"
 class = 7
-base = 0x300006000
 size = 16
 
 [[device]]
 name = "nvram"
 class = 8
-base = 0x300007000
 size = 4096
 
 [[device]]
 name = "system"
 class = 9
-base = 0x300008000
 size = 4
 
 [[device]]
 name = "smp"
 class = 10
-base = 0x30001a000
+size = 0x1000
 
 [[device]]
 name = "storage"
 class = 11
-base = 0x30000a000
 size = 0x1000
 
 # Register offsets within each device (bytes, aligned u32 unless

@@ -304,9 +304,9 @@ fn draw_one(
     b.present().map_err(|e| e.to_string())
 }
 
-/// WebView for static local pages (licenses, CPU state): incognito
-/// so no persistent data directory is created, navigation and new
-/// windows denied, context menu and drag-and-drop suppressed.
+/// WebView for static local pages (licenses, CPU state): incognito,
+/// navigation and new windows denied, context menu and
+/// drag-and-drop suppressed.
 #[cfg(windows)]
 fn locked_webview(html: &str) -> wry::WebViewBuilder<'_> {
     wry::WebViewBuilder::new()
@@ -1171,35 +1171,26 @@ fn build_machine(
         ram_size: config.ram_mb * 1024 * 1024,
         ..Default::default()
     })?;
-    // Display 0 keeps the legacy addresses firmware and guests
-    // expect; extra displays sit in a high MMIO window and are
-    // discoverable through the bus device list.
+    // Device BARs (VRAM, present, GPU, ...) are auto-assigned
+    // by the host allocator; firmware and guests discover them
+    // through the bus device list.
     let mut display_ids = Vec::new();
-    for index in 0..config.display_count {
+    for _ in 0..config.display_count {
         let display = cpu.add_display(DisplayConfig {
             width: config.display_width,
             height: config.display_height,
-            vram_addr: 0x2_0000_0000 + index as u64 * 0x1000_0000,
             refresh_rate: config.refresh_rate,
         })?;
-        let (present, gpu) = if index == 0 {
-            (0x3_0000_4000, 0x3_0000_5000)
-        } else {
-            (
-                0x3_0010_0000 + index as u64 * 0x1_0000,
-                0x3_0010_8000 + index as u64 * 0x1_0000,
-            )
-        };
-        cpu.enable_present(display, present)?;
-        cpu.enable_gpu(display, gpu)?;
+        cpu.enable_present(display)?;
+        cpu.enable_gpu(display)?;
         display_ids.push(display);
     }
-    cpu.add_mouse_with(shared.mouse.clone(), 0x3_0000_0000)?;
-    cpu.add_keyboard_with(shared.keyboard.clone(), 0x3_0000_1000)?;
-    cpu.add_timer(0x3_0000_2000)?;
-    cpu.add_interrupt_controller(0x3_0000_3000)?;
-    cpu.add_system_controller(0x3_0000_8000)?;
-    let controller = cpu.enable_storage(0x3_0000_a000)?;
+    cpu.add_mouse_with(shared.mouse.clone())?;
+    cpu.add_keyboard_with(shared.keyboard.clone())?;
+    cpu.add_timer()?;
+    cpu.add_interrupt_controller()?;
+    cpu.add_system_controller()?;
+    let controller = cpu.enable_storage()?;
     manager.apply(&controller)?;
     // Staged disk menu changes apply on every reset, including
     // guest-initiated ones. The flag lets the worker notice guest
@@ -1219,13 +1210,8 @@ fn build_machine(
         .metrics
         .ram
         .store(config.ram_mb * 1024 * 1024, Ordering::Relaxed);
-    cpu.add_device("metrics", 0x3_0000_6000, 16, shared.metrics.clone())?;
-    cpu.add_device(
-        "nvram",
-        0x3_0000_7000,
-        kazupc::NVRAM_SIZE as u64,
-        shared.nvram.clone(),
-    )?;
+    cpu.add_device("metrics", 16, shared.metrics.clone())?;
+    cpu.add_device("nvram", kazupc::NVRAM_SIZE as u64, shared.nvram.clone())?;
     cpu.install_firmware(
         0x1_0000_0000,
         include_bytes!(concat!(env!("OUT_DIR"), "/kccioi.rom")),

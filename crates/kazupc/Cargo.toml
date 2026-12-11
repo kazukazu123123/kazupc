@@ -73,5 +73,9 @@ name = "storage_boot"
 path = "../../tests/storage_boot.rs"
 
 [[test]]
+name = "bus_allocator"
+path = "../../tests/bus_allocator.rs"
+
+[[test]]
 name = "hal_header"
 path = "../../tests/hal_header.rs"

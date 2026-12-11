@@ -16,65 +16,45 @@ pub const CLASS_OTHER: u32 = 0x0;
 
 pub const CLASS_MOUSE: u32 = 0x1;
 
-pub const MOUSE_BASE: usize = 0x300000000;
-
 pub const MOUSE_SIZE: u32 = 0x24;
 
 pub const CLASS_KEYBOARD: u32 = 0x2;
-
-pub const KEYBOARD_BASE: usize = 0x300001000;
 
 pub const KEYBOARD_SIZE: u32 = 0x20;
 
 pub const CLASS_TIMER: u32 = 0x3;
 
-pub const TIMER_BASE: usize = 0x300002000;
-
 pub const TIMER_SIZE: u32 = 0x10;
 
 pub const CLASS_INTERRUPT: u32 = 0x4;
-
-pub const INTERRUPT_BASE: usize = 0x300003000;
 
 pub const INTERRUPT_SIZE: u32 = 0x8;
 
 pub const CLASS_PRESENT: u32 = 0x5;
 
-pub const PRESENT_BASE: usize = 0x300004000;
-
 pub const PRESENT_SIZE: u32 = 0x62c;
 
 pub const CLASS_GPU: u32 = 0x6;
-
-pub const GPU_BASE: usize = 0x300005000;
 
 pub const GPU_SIZE: u32 = 0x3c;
 
 pub const CLASS_METRICS: u32 = 0x7;
 
-pub const METRICS_BASE: usize = 0x300006000;
-
 pub const METRICS_SIZE: u32 = 0x10;
 
 pub const CLASS_NVRAM: u32 = 0x8;
-
-pub const NVRAM_BASE: usize = 0x300007000;
 
 pub const NVRAM_SIZE: u32 = 0x1000;
 
 pub const CLASS_SYSTEM: u32 = 0x9;
 
-pub const SYSTEM_BASE: usize = 0x300008000;
-
 pub const SYSTEM_SIZE: u32 = 0x4;
 
 pub const CLASS_SMP: u32 = 0xa;
 
-pub const SMP_BASE: usize = 0x30001a000;
+pub const SMP_SIZE: u32 = 0x1000;
 
 pub const CLASS_STORAGE: u32 = 0xb;
-
-pub const STORAGE_BASE: usize = 0x30000a000;
 
 pub const STORAGE_SIZE: u32 = 0x1000;
 

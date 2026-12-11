@@ -27,23 +27,21 @@ fn run(window: Duration) -> Result<(), String> {
     let display = pc.add_display(DisplayConfig {
         width: 640,
         height: 480,
-        vram_addr: 0x2_0000_0000,
         refresh_rate: 60,
     })?;
-    pc.enable_present(display, 0x3_0000_4000)?;
-    pc.enable_gpu(display, 0x3_0000_5000)?;
-    pc.add_mouse(0x3_0000_0000)?;
-    pc.add_keyboard(0x3_0000_1000)?;
-    pc.add_timer(0x3_0000_2000)?;
-    pc.add_interrupt_controller(0x3_0000_3000)?;
-    pc.add_system_controller(0x3_0000_8000)?;
-    pc.enable_storage(0x3_0000_a000)?;
-    pc.add_device("metrics", 0x3_0000_6000, 16, metrics)?;
+    pc.enable_present(display)?;
+    pc.enable_gpu(display)?;
+    pc.add_mouse()?;
+    pc.add_keyboard()?;
+    pc.add_timer()?;
+    pc.add_interrupt_controller()?;
+    pc.add_system_controller()?;
+    pc.enable_storage()?;
+    pc.add_device("metrics", 16, metrics)?;
     let nvram_path = std::env::temp_dir().join("kazupc-headless.nvram");
     let _ = std::fs::remove_file(&nvram_path);
     pc.add_device(
         "nvram",
-        0x3_0000_7000,
         kazupc::NVRAM_SIZE as u64,
         Arc::new(Nvram::open(&nvram_path).map_err(|e| e.to_string())?),
     )?;

@@ -72,6 +72,8 @@ pub struct KazuPC {
     reset_vector: u64,
     system: Option<Arc<crate::devices::system::SystemController>>,
     bus: Arc<crate::devices::bus::Bus>,
+    mmio: crate::devices::bus::BarAllocator,
+    vram: crate::devices::bus::BarAllocator,
     device_resets: Vec<Box<dyn Fn()>>,
     input_irq: Arc<crate::InterruptSignal>,
     mouse: Option<Arc<crate::Mouse>>,
@@ -127,21 +129,31 @@ impl KazuPC {
                 crate::BUS_BASE,
             )
             .map_err(|e| format!("{e:?}"))?;
+        // Devices declare only class and size; the host assigns
+        // BARs from the MMIO window like PCI enumeration. The bus
+        // configuration window itself is reserved inside it.
+        let mut mmio = crate::devices::bus::BarAllocator::new(
+            crate::MMIO_WINDOW_BASE,
+            crate::MMIO_WINDOW_SIZE,
+        );
+        mmio.reserve(crate::BUS_BASE, crate::BUS_SIZE);
+        let vram = crate::devices::bus::BarAllocator::new(
+            crate::VRAM_WINDOW_BASE,
+            crate::VRAM_WINDOW_SIZE,
+        );
         let secondary = (1..config.cores)
             .map(|id| crate::smp::Secondary::new(id, space.clone()))
             .collect::<Result<Vec<_>, _>>()?;
         let smp = Arc::new(crate::smp::Smp::new(&secondary));
+        let smp_base = mmio.allocate(crate::SMP_SIZE)?;
         let mapping = space
             .topology()
-            .map(
-                Region::io("smp", crate::SMP_SIZE, smp.clone()),
-                crate::SMP_BASE,
-            )
+            .map(Region::io("smp", crate::SMP_SIZE, smp.clone()), smp_base)
             .map_err(|e| format!("{e:?}"))?;
         bus.add(
             mapping,
             crate::DeviceClass::Smp,
-            crate::SMP_BASE,
+            smp_base,
             crate::SMP_SIZE,
             0,
         );
@@ -162,6 +174,8 @@ impl KazuPC {
             reset_vector: RAM_BASE,
             system: None,
             bus,
+            mmio,
+            vram,
             device_resets: vec![],
             space,
             _ram: ram,
@@ -183,6 +197,19 @@ impl KazuPC {
     pub fn install_firmware(&mut self, address: u64, bytes: &[u8]) -> Result<(), String> {
         if self.state != State::Stopped || bytes.is_empty() {
             return Err("Invalid firmware or running PC".into());
+        }
+        // Firmware ROM must stay out of the auto-assigned BAR
+        // windows so enumeration can never collide with it.
+        let end = address
+            .checked_add(bytes.len() as u64)
+            .ok_or("Firmware address overflow")?;
+        for (base, size) in [
+            (crate::MMIO_WINDOW_BASE, crate::MMIO_WINDOW_SIZE),
+            (crate::VRAM_WINDOW_BASE, crate::VRAM_WINDOW_SIZE),
+        ] {
+            if address < base + size && base < end {
+                return Err("Firmware overlaps an auto-assigned BAR window".into());
+            }
         }
         use rsemu_core::space::{RomStore, RomWrite};
         self.space
@@ -432,35 +459,35 @@ impl KazuPC {
         self.cpu.set_interrupt(mask, asserted);
     }
 
-    pub fn add_system_controller(&mut self, address: u64) -> Result<(), String> {
+    /// Add the system controller; returns its assigned BAR base.
+    pub fn add_system_controller(&mut self) -> Result<u64, String> {
         if self.system.is_some() {
             return Err("System controller already mapped".into());
         }
         let s = Arc::new(crate::devices::system::SystemController::default());
-        self.add_device("system", address, 4, s.clone())?;
+        let (_, base) = self.add_device("system", 4, s.clone())?;
         self.system = Some(s);
-        Ok(())
+        Ok(base)
     }
 
-    pub fn add_interrupt_controller(&mut self, address: u64) -> Result<(), String> {
-        self.add_device("interrupt-controller", address, 8, self.input_irq.clone())?;
-        Ok(())
+    /// Add the interrupt controller; returns its assigned base.
+    pub fn add_interrupt_controller(&mut self) -> Result<u64, String> {
+        let (_, base) = self.add_device("interrupt-controller", 8, self.input_irq.clone())?;
+        Ok(base)
     }
 
-    pub fn add_timer(&mut self, address: u64) -> Result<(), String> {
+    /// Add the timer; returns its assigned BAR base.
+    pub fn add_timer(&mut self) -> Result<u64, String> {
         if self.timer.is_some() {
             return Err("Timer already mapped".into());
         }
         let timer = Arc::new(crate::devices::timer::Timer::default());
-        self.add_device("timer", address, 16, timer.clone())?;
+        let (_, base) = self.add_device("timer", 16, timer.clone())?;
         self.timer = Some(timer);
-        Ok(())
+        Ok(base)
     }
 
-    pub fn enable_storage(
-        &mut self,
-        address: u64,
-    ) -> Result<Arc<crate::StorageController>, String> {
+    pub fn enable_storage(&mut self) -> Result<Arc<crate::StorageController>, String> {
         if self.storage.is_some() {
             return Err("Storage controller already enabled".into());
         }
@@ -469,7 +496,7 @@ impl KazuPC {
             self.config.ram_size,
             self.input_irq.clone(),
         ));
-        self.add_device("storage", address, crate::STORAGE_MMIO_SIZE, c.clone())?;
+        self.add_device("storage", crate::STORAGE_MMIO_SIZE, c.clone())?;
         self.storage = Some(c.clone());
         let reset = c.clone();
         self.device_resets.push(Box::new(move || reset.reset()));
@@ -621,17 +648,23 @@ impl KazuPC {
             .checked_add(1)
             .ok_or("Generation exhausted")?;
         let region = crate::devices::display::allocate(config)?;
-        let mapping = self
-            .space
-            .topology()
-            .map(region, config.vram_addr)
-            .map_err(|e| format!("{e:?}"))?;
+        let vram_addr = self
+            .vram
+            .allocate(crate::devices::display::VRAM_CAPACITY as u64)?;
+        let mapping = match self.space.topology().map(region, vram_addr) {
+            Ok(mapping) => mapping,
+            Err(e) => {
+                self.vram
+                    .release(vram_addr, crate::devices::display::VRAM_CAPACITY as u64);
+                return Err(format!("{e:?}"));
+            }
+        };
         let info = DisplayInfo {
             id,
             generation,
             width: config.width,
             height: config.height,
-            vram_addr: config.vram_addr,
+            vram_addr,
             refresh_rate: config.refresh_rate,
         };
         self.next_generation = generation;
@@ -644,6 +677,8 @@ impl KazuPC {
                 last_capture: None,
                 next_vsync: None,
                 present: None,
+                present_base: None,
+                gpu: None,
             },
         );
         if self.displays.len() == 1 {
@@ -655,19 +690,25 @@ impl KazuPC {
         Ok(id)
     }
 
-    pub fn enable_gpu(&mut self, id: DisplayId, address: u64) -> Result<(), String> {
+    /// Enable a display GPU; returns its assigned BAR base.
+    pub fn enable_gpu(&mut self, id: DisplayId) -> Result<u64, String> {
         let d = self.displays.get(&id).ok_or("Unknown display")?;
+        if d.gpu.is_some() {
+            return Err("GPU already enabled".into());
+        }
         let gpu = Arc::new(crate::devices::gpu::Gpu::new(
             &self.space,
             d.info.vram_addr,
             d.mode.clone(),
         ));
-        self.add_device("gpu", address, 60, gpu.clone())?;
+        let (mapping, base) = self.add_device("gpu", 60, gpu.clone())?;
+        self.displays.get_mut(&id).unwrap().gpu = Some((mapping, base));
         self.device_resets.push(Box::new(move || gpu.reset()));
-        Ok(())
+        Ok(base)
     }
 
-    pub fn enable_present(&mut self, id: DisplayId, address: u64) -> Result<(), String> {
+    /// Enable a display present device; returns its assigned base.
+    pub fn enable_present(&mut self, id: DisplayId) -> Result<u64, String> {
         if self.state != State::Stopped {
             return Err("Stop CPU first".into());
         }
@@ -680,15 +721,23 @@ impl KazuPC {
             d.info.vram_addr,
             d.mode.clone(),
         ));
-        let mapping = self
+        let address = self.mmio.allocate(1580)?;
+        let mapping = match self
             .space
             .topology()
             .map(Region::io("display-present", 1580, p.clone()), address)
-            .map_err(|e| format!("{e:?}"))?;
+        {
+            Ok(mapping) => mapping,
+            Err(e) => {
+                self.mmio.release(address, 1580);
+                return Err(format!("{e:?}"));
+            }
+        };
         self.bus
             .add(mapping, crate::DeviceClass::Present, address, 1580, 0);
         d.present = Some((mapping, p, 0));
-        Ok(())
+        d.present_base = Some(address);
+        Ok(address)
     }
 
     pub fn remove_display(&mut self, id: DisplayId) -> Result<(), String> {
@@ -709,6 +758,21 @@ impl KazuPC {
         if let Some((mapping, _, _)) = &d.present {
             self.bus.remove(*mapping);
         }
+        if let Some(base) = d.present_base {
+            self.mmio.release(base, 1580);
+        }
+        if let Some((mapping, base)) = d.gpu {
+            self.space
+                .topology()
+                .unmap(mapping)
+                .map_err(|e| format!("{e:?}"))?;
+            self.bus.remove(mapping);
+            self.mmio.release(base, 60);
+        }
+        self.vram.release(
+            d.info.vram_addr,
+            crate::devices::display::VRAM_CAPACITY as u64,
+        );
         let info = self.displays.remove(&id).unwrap().current_info();
         for f in &mut self.display_removed {
             f(&info);
@@ -808,8 +872,8 @@ impl KazuPC {
         Ok(())
     }
 
-    pub fn add_mouse(&mut self, address: u64) -> Result<Arc<crate::Mouse>, String> {
-        self.add_mouse_with(Arc::new(crate::Mouse::default()), address)
+    pub fn add_mouse(&mut self) -> Result<Arc<crate::Mouse>, String> {
+        self.add_mouse_with(Arc::new(crate::Mouse::default()))
     }
 
     /// Map an existing mouse device, e.g. one shared with a host UI
@@ -818,11 +882,10 @@ impl KazuPC {
     pub fn add_mouse_with(
         &mut self,
         device: Arc<crate::Mouse>,
-        address: u64,
     ) -> Result<Arc<crate::Mouse>, String> {
         device.reset();
         device.connect_interrupt(self.input_irq.clone());
-        self.add_device("mouse", address, 36, device.clone())?;
+        self.add_device("mouse", 36, device.clone())?;
         let reset = device.clone();
         self.device_resets.push(Box::new(move || reset.reset()));
         self.mouse = Some(device.clone());
@@ -830,8 +893,8 @@ impl KazuPC {
         Ok(device)
     }
 
-    pub fn add_keyboard(&mut self, address: u64) -> Result<Arc<crate::Keyboard>, String> {
-        self.add_keyboard_with(Arc::new(crate::Keyboard::default()), address)
+    pub fn add_keyboard(&mut self) -> Result<Arc<crate::Keyboard>, String> {
+        self.add_keyboard_with(Arc::new(crate::Keyboard::default()))
     }
 
     /// Map an existing keyboard device shared with a host UI across
@@ -839,23 +902,24 @@ impl KazuPC {
     pub fn add_keyboard_with(
         &mut self,
         device: Arc<crate::Keyboard>,
-        address: u64,
     ) -> Result<Arc<crate::Keyboard>, String> {
         device.reset();
         device.connect_interrupt(self.input_irq.clone());
-        self.add_device("keyboard", address, 32, device.clone())?;
+        self.add_device("keyboard", 32, device.clone())?;
         let reset = device.clone();
         self.device_resets.push(Box::new(move || reset.reset()));
         Ok(device)
     }
 
+    /// Map a device at an auto-assigned BAR base in the MMIO
+    /// window. Devices declare class (by name) and size only;
+    /// guests discover the assigned base through the bus.
     pub fn add_device(
         &mut self,
         name: &str,
-        address: u64,
         size: u64,
         device: Arc<dyn MemOps>,
-    ) -> Result<MappingId, String> {
+    ) -> Result<(MappingId, u64), String> {
         if self.state != State::Stopped {
             return Err("Stop CPU before mapping devices".into());
         }
@@ -871,16 +935,32 @@ impl KazuPC {
             "storage" => (crate::DeviceClass::Storage, crate::STORAGE_IRQ),
             _ => (crate::DeviceClass::Other, 0),
         };
-        let m = self
+        let address = self.mmio.allocate(size)?;
+        let m = match self
             .space
             .topology()
             .map(Region::io(name, size, device), address)
-            .map_err(|e| format!("{e:?}"))?;
+        {
+            Ok(m) => m,
+            Err(e) => {
+                self.mmio.release(address, size);
+                return Err(format!("{e:?}"));
+            }
+        };
         self.bus.add(m, class, address, size, irq);
-        Ok(m)
+        Ok((m, address))
     }
 
     pub fn list_devices(&self) -> Vec<crate::DeviceInfo> {
         self.bus.list()
+    }
+
+    /// Assigned BAR base of the first device of a class.
+    pub fn device_base(&self, class: crate::DeviceClass) -> Option<u64> {
+        self.bus
+            .list()
+            .into_iter()
+            .find(|d| d.class == class)
+            .map(|d| d.base)
     }
 }

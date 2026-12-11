@@ -15,17 +15,17 @@ fn present_is_atomic() {
         .add_display(kazupc::DisplayConfig {
             width: 2,
             height: 2,
-            vram_addr: 0x20000000,
             refresh_rate: 1000,
         })
         .unwrap();
-    cpu.enable_present(id, 0x20001000).unwrap();
-    cpu.write_memory(0x20000000, &[1; 16]).unwrap();
+    let present = cpu.enable_present(id).unwrap();
+    let vram = cpu.get_display(id).unwrap().vram_addr;
+    cpu.write_memory(vram, &[1; 16]).unwrap();
     assert_eq!(cpu.capture_frame(id).unwrap().pixels, vec![0; 16]);
-    cpu.write_memory(0x20001000, &1u32.to_le_bytes()).unwrap();
+    cpu.write_memory(present, &1u32.to_le_bytes()).unwrap();
     // Queued flip is not scanned out until vsync.
     assert_eq!(cpu.capture_frame(id).unwrap().pixels, vec![0; 16]);
-    cpu.write_memory(0x20000000, &[2; 16]).unwrap();
+    cpu.write_memory(vram, &[2; 16]).unwrap();
     flip(&mut cpu);
     assert_eq!(cpu.capture_frame(id).unwrap().pixels, vec![1; 16]);
 }
@@ -37,17 +37,17 @@ fn partial_present_preserves_other_pixels() {
         .add_display(kazupc::DisplayConfig {
             width: 3,
             height: 2,
-            vram_addr: 0x20000000,
             refresh_rate: 1000,
         })
         .unwrap();
-    cpu.enable_present(id, 0x20001000).unwrap();
-    cpu.write_memory(0x20000000, &[7; 24]).unwrap();
+    let present = cpu.enable_present(id).unwrap();
+    let vram = cpu.get_display(id).unwrap().vram_addr;
+    cpu.write_memory(vram, &[7; 24]).unwrap();
     for (i, v) in [1u32, 0, 9, 1].into_iter().enumerate() {
-        cpu.write_memory(0x20001004 + i as u64 * 4, &v.to_le_bytes())
+        cpu.write_memory(present + 4 + i as u64 * 4, &v.to_le_bytes())
             .unwrap();
     }
-    cpu.write_memory(0x20001000, &2u32.to_le_bytes()).unwrap();
+    cpu.write_memory(present, &2u32.to_le_bytes()).unwrap();
     assert_eq!(cpu.capture_frame(id).unwrap().pixels, vec![0; 24]);
     flip(&mut cpu);
     assert_eq!(
@@ -63,14 +63,14 @@ fn cursor_plane_does_not_modify_vram() {
         .add_display(kazupc::DisplayConfig {
             width: 2,
             height: 2,
-            vram_addr: 0x20000000,
             refresh_rate: 1000,
         })
         .unwrap();
-    cpu.enable_present(id, 0x20001000).unwrap();
-    cpu.write_memory(0x20001020, &0xffffffffu32.to_le_bytes())
+    let present = cpu.enable_present(id).unwrap();
+    let vram = cpu.get_display(id).unwrap().vram_addr;
+    cpu.write_memory(present + 32, &0xffffffffu32.to_le_bytes())
         .unwrap();
-    cpu.write_memory(0x2000101c, &1u32.to_le_bytes()).unwrap();
+    cpu.write_memory(present + 28, &1u32.to_le_bytes()).unwrap();
     // Cursor updates scan out at the next flip, like frames.
     assert_eq!(cpu.capture_frame(id).unwrap().pixels, vec![0; 16]);
     flip(&mut cpu);
@@ -78,8 +78,8 @@ fn cursor_plane_does_not_modify_vram() {
         &cpu.capture_frame(id).unwrap().pixels[..4],
         &[255, 255, 255, 0]
     );
-    assert_eq!(cpu.read_memory(0x20000000, 16).unwrap(), vec![0; 16]);
-    cpu.write_memory(0x2000101c, &0u32.to_le_bytes()).unwrap();
+    assert_eq!(cpu.read_memory(vram, 16).unwrap(), vec![0; 16]);
+    cpu.write_memory(present + 28, &0u32.to_le_bytes()).unwrap();
     flip(&mut cpu);
     assert_eq!(cpu.capture_frame(id).unwrap().pixels, vec![0; 16]);
 }
@@ -91,14 +91,12 @@ fn guest_mode_set_changes_resolution() {
         .add_display(kazupc::DisplayConfig {
             width: 128,
             height: 96,
-            vram_addr: 0x20000000,
             refresh_rate: 1000,
         })
         .unwrap();
-    let present = 0x40000000u64;
-    let gpu = 0x40001000u64;
-    cpu.enable_present(id, present).unwrap();
-    cpu.enable_gpu(id, gpu).unwrap();
+    let present = cpu.enable_present(id).unwrap();
+    let vram = cpu.get_display(id).unwrap().vram_addr;
+    let gpu = cpu.enable_gpu(id).unwrap();
     let read32 = |cpu: &kazupc::KazuPC, addr: u64| {
         u32::from_le_bytes(cpu.read_memory(addr, 4).unwrap().try_into().unwrap())
     };
@@ -123,7 +121,7 @@ fn guest_mode_set_changes_resolution() {
     assert!(frame.pixels.iter().all(|&b| b == 0));
 
     // Present copies at the new stride, visible after the flip.
-    let last = 0x20000000 + (191 * 256 + 255) * 4;
+    let last = vram + (191 * 256 + 255) * 4;
     cpu.write_memory(last, &[9, 8, 7, 0]).unwrap();
     cpu.write_memory(present, &1u32.to_le_bytes()).unwrap();
     flip(&mut cpu);
@@ -148,18 +146,18 @@ fn latest_present_before_vblank_wins() {
         .add_display(kazupc::DisplayConfig {
             width: 2,
             height: 2,
-            vram_addr: 0x20000000,
             refresh_rate: 1000,
         })
         .unwrap();
-    cpu.enable_present(id, 0x20001000).unwrap();
+    let present = cpu.enable_present(id).unwrap();
+    let vram = cpu.get_display(id).unwrap().vram_addr;
     let counter = |cpu: &kazupc::KazuPC| {
-        u32::from_le_bytes(cpu.read_memory(0x20001000, 4).unwrap().try_into().unwrap())
+        u32::from_le_bytes(cpu.read_memory(present, 4).unwrap().try_into().unwrap())
     };
-    cpu.write_memory(0x20000000, &[1; 16]).unwrap();
-    cpu.write_memory(0x20001000, &1u32.to_le_bytes()).unwrap();
-    cpu.write_memory(0x20000000, &[2; 16]).unwrap();
-    cpu.write_memory(0x20001000, &1u32.to_le_bytes()).unwrap();
+    cpu.write_memory(vram, &[1; 16]).unwrap();
+    cpu.write_memory(present, &1u32.to_le_bytes()).unwrap();
+    cpu.write_memory(vram, &[2; 16]).unwrap();
+    cpu.write_memory(present, &1u32.to_le_bytes()).unwrap();
     // Counter counts flips, not presents.
     assert_eq!(counter(&cpu), 0);
     flip(&mut cpu);
@@ -177,14 +175,14 @@ fn reset_clears_queued_flip() {
         .add_display(kazupc::DisplayConfig {
             width: 2,
             height: 2,
-            vram_addr: 0x20000000,
             refresh_rate: 1000,
         })
         .unwrap();
-    // Present far from VRAM: reset clears the full VRAM capacity.
-    cpu.enable_present(id, 0x40000000).unwrap();
-    cpu.write_memory(0x20000000, &[1; 16]).unwrap();
-    cpu.write_memory(0x40000000, &1u32.to_le_bytes()).unwrap();
+    // Reset clears the queued flip.
+    let present = cpu.enable_present(id).unwrap();
+    let vram = cpu.get_display(id).unwrap().vram_addr;
+    cpu.write_memory(vram, &[1; 16]).unwrap();
+    cpu.write_memory(present, &1u32.to_le_bytes()).unwrap();
     cpu.reset();
     flip(&mut cpu);
     assert_eq!(cpu.capture_frame(id).unwrap().pixels, vec![0; 16]);

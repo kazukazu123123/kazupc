@@ -26,7 +26,6 @@ pub type DisplayId = u32;
 pub struct DisplayConfig {
     pub width: u32,
     pub height: u32,
-    pub vram_addr: u64,
     pub refresh_rate: u32,
 }
 
@@ -59,6 +58,10 @@ pub(crate) struct Display {
     /// Next vsync deadline; raises the display's IRQ bit.
     pub next_vsync: Option<Instant>,
     pub present: Option<(MappingId, Arc<Present>, u64)>,
+    /// Assigned present BAR base, released on display removal.
+    pub present_base: Option<u64>,
+    /// Assigned GPU mapping and BAR base, released on removal.
+    pub gpu: Option<(MappingId, u64)>,
 }
 
 impl Display {
@@ -80,14 +83,12 @@ pub(crate) fn allocate(c: DisplayConfig) -> Result<Region, String> {
         || c.height > MAX_HEIGHT
         || c.refresh_rate == 0
         || c.refresh_rate > 1000
-        || c.vram_addr % 4 != 0
     {
         return Err("Invalid display configuration".into());
     }
     // Allocate the full max-mode capacity regardless of the initial
     // mode so the guest can grow the resolution later.
     let len = VRAM_CAPACITY as u64;
-    c.vram_addr.checked_add(len).ok_or("Address overflow")?;
     let store = RamStore::try_new(len).map_err(|e| format!("{e:?}"))?;
     Ok(Region::ram("display-vram", Arc::new(store)))
 }

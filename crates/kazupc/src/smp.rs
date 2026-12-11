@@ -157,7 +157,6 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-pub const SMP_BASE: u64 = 0x3_0001_a000;
 pub const SMP_SIZE: u64 = 0x1000;
 
 pub(crate) struct Smp {

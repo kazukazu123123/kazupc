@@ -3,17 +3,38 @@
 mod disk_boot;
 use kccioi_ui::Ui;
 // The stack sits at the top of installed RAM so small-memory
-// machines boot: Metrics (0x300006000) offset 8 reports RAM bytes
-// as a u64. A zero reading falls back to the historical 128 MiB top.
+// machines boot: the entry code scans the bus for Metrics,
+// whose offset 8 reports RAM bytes as a u64. A missing device
+// or zero reading falls back to the historical 128 MiB top.
 core::arch::global_asm!(
     ".section .text.start",
     " .global _start",
     "_start:",
-    "li t0, 0x300006000",
-    "ld sp, 8(t0)",
-    "bnez sp, 1f",
+    // Scan the bus records for Metrics (class 7); its BAR is
+    // auto-assigned, only the bus window itself is fixed.
+    "li t0, 0x300009000",
+    "lw t1, 8(t0)",
+    "addi t2, t0, 32",
     "li sp, 0x08000000",
     "1:",
+    "beqz t1, 3f",
+    "lw t3, 4(t2)",
+    "li t4, 7",
+    "beq t3, t4, 2f",
+    "addi t2, t2, 32",
+    "addi t1, t1, -1",
+    "j 1b",
+    "2:",
+    "lw t3, 16(t2)",
+    "lw t4, 20(t2)",
+    "slli t3, t3, 32",
+    "srli t3, t3, 32",
+    "slli t4, t4, 32",
+    "or t3, t3, t4",
+    "ld t5, 8(t3)",
+    "beqz t5, 3f",
+    "mv sp, t5",
+    "3:",
     "andi sp, sp, -16",
     // boot() returns the entry address packed with the boot slot
     // in the top byte; the guest receives the slot in a0.

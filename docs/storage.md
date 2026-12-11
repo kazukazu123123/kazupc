@@ -8,7 +8,7 @@ The native disk format uses `KVD\0` (4 bytes) and a little-endian u32 version (2
 
 ## KPSC hardware
 
-The KazuPC Storage Controller is a bus-discoverable MMIO device, class 11, default address `0x3_0000_a000`, size `0x1000`. Up to 8 KVD v2 disks can be mounted. Each disk has 512-byte logical sectors. All controller registers use **aligned little-endian 32-bit accesses**, including the low and high halves of 64-bit fields.
+The KazuPC Storage Controller is a bus-discoverable MMIO device, class 11, BAR size `0x1000` (base auto-assigned, discover via the bus). Up to 8 KVD v2 disks can be mounted. Each disk has 512-byte logical sectors. All controller registers use **aligned little-endian 32-bit accesses**, including the low and high halves of 64-bit fields.
 
 | MMIO offset | Register | Details |
 |---|---|---|

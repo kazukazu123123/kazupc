@@ -38,9 +38,8 @@ fn lifecycle_and_memory() {
     assert_eq!(k.read_memory(0, 4).unwrap(), [0x6f, 0, 0, 0]);
     k.run_for(3);
     assert_eq!(*events.borrow(), vec![true, false]);
-    k.add_device("test", 0x20000000, 1, Arc::new(Device))
-        .unwrap();
-    assert_eq!(k.read_memory(0x20000000, 1).unwrap(), [42]);
+    let (_, base) = k.add_device("test", 1, Arc::new(Device)).unwrap();
+    assert_eq!(k.read_memory(base, 1).unwrap(), [42]);
     k.set_speed(1000000);
     assert_eq!(k.speed(), 1000000);
 }
@@ -81,19 +80,14 @@ fn displays() {
     let c = DisplayConfig {
         width: 2,
         height: 2,
-        vram_addr: 0x20000000,
         refresh_rate: 60,
     };
     let a = k.add_display(c).unwrap();
-    let b = k
-        .add_display(DisplayConfig {
-            vram_addr: 0x30000000,
-            ..c
-        })
-        .unwrap();
+    let b = k.add_display(c).unwrap();
     assert_eq!((a, b), (0, 1));
     let old = k.get_display(a).unwrap().generation;
-    k.write_memory(c.vram_addr, &[1, 2, 3, 0]).unwrap();
+    let vram = k.get_display(a).unwrap().vram_addr;
+    k.write_memory(vram, &[1, 2, 3, 0]).unwrap();
     assert_eq!(&k.capture_frame(a).unwrap().pixels[..4], &[1, 2, 3, 0]);
     let frames = Rc::new(RefCell::new(Vec::new()));
     let f = frames.clone();
@@ -101,7 +95,7 @@ fn displays() {
     k.poll_displays().unwrap();
     assert_eq!(*frames.borrow(), vec![0, 1]);
     k.remove_display(a).unwrap();
-    assert!(k.read_memory(c.vram_addr, 1).is_err());
+    assert!(k.read_memory(vram, 1).is_err());
     assert_eq!(k.add_display(c).unwrap(), a);
     assert_ne!(k.get_display(a).unwrap().generation, old);
     assert_eq!(

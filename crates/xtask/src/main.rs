@@ -3,7 +3,7 @@
 //! `cargo xtask gen-hal [--check]` regenerates the Rust device
 //! map and the C HAL header from `devices.toml` at the
 //! repository root, the single source of truth for device
-//! classes, default bases, register offsets, command values
+//! classes, BAR sizes, register offsets, command values
 //! and IRQ bits.
 
 use std::env;
@@ -183,6 +183,27 @@ fn collect(spec: &Spec) -> Result<Vec<(String, u64, Kind)>, String> {
     let mut out = Vec::new();
     let bus = &spec.bus;
     out.push(("BUS_BASE".into(), bus.int("base")?, Kind::Addr));
+    out.push(("BUS_SIZE".into(), bus.int("size")?, Kind::Addr));
+    out.push((
+        "MMIO_WINDOW_BASE".into(),
+        bus.int("window_base")?,
+        Kind::Addr,
+    ));
+    out.push((
+        "MMIO_WINDOW_SIZE".into(),
+        bus.int("window_size")?,
+        Kind::Addr,
+    ));
+    out.push((
+        "VRAM_WINDOW_BASE".into(),
+        bus.int("vram_window_base")?,
+        Kind::Addr,
+    ));
+    out.push((
+        "VRAM_WINDOW_SIZE".into(),
+        bus.int("vram_window_size")?,
+        Kind::Addr,
+    ));
     out.push(("BUS_MAGIC".into(), bus.int("magic")?, Kind::U32));
     out.push(("BUS_VERSION".into(), bus.int("version")?, Kind::U32));
     out.push(("BUS_RECORD_SIZE".into(), bus.int("record_size")?, Kind::U32));
@@ -191,8 +212,10 @@ fn collect(spec: &Spec) -> Result<Vec<(String, u64, Kind)>, String> {
     for dev in &spec.devices {
         let name = dev.string("name")?;
         out.push((const_name(&["class", name]), dev.int("class")?, Kind::U32));
-        if let Some(base) = dev.opt_int("base") {
-            out.push((const_name(&[name, "base"]), base, Kind::Addr));
+        if dev.opt_int("base").is_some() {
+            return Err(format!(
+                "device {name} declares a fixed base; BARs are auto-assigned"
+            ));
         }
         if let Some(size) = dev.opt_int("size") {
             out.push((const_name(&[name, "size"]), size, Kind::U32));
@@ -562,8 +585,9 @@ fn gen_c(spec: &Spec) -> Result<String, String> {
     let mut lines = vec![
         format!("/* {GENERATED} */"),
         "/* KazuPC guest HAL for C (zig cc / clang, riscv64 freestanding).".into(),
-        " * Devices are discovered by class through the KazuPC Bus;".into(),
-        " * the *_BASE constants are desktop defaults only. */".into(),
+        " * Device BARs are auto-assigned by the host; discover".into(),
+        " * them by class through the KazuPC Bus. Only the bus".into(),
+        " * configuration window (KAZUPC_BUS_BASE) is fixed. */".into(),
         "#ifndef KAZUPC_HAL_H".into(),
         "#define KAZUPC_HAL_H".into(),
         String::new(),

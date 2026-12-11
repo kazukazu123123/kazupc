@@ -1,15 +1,17 @@
 use kazupc::{DiskManager, KazuPC, KazuPCConfig, VirtualDisk};
 
-const BASE: u64 = 0x3_0000_a000;
+fn base(pc: &KazuPC) -> u64 {
+    pc.device_base(kazupc::DeviceClass::Storage).unwrap()
+}
 
 fn put(pc: &KazuPC, offset: u64, value: u32) {
-    pc.write_memory(BASE + offset, &value.to_le_bytes())
+    pc.write_memory(base(pc) + offset, &value.to_le_bytes())
         .unwrap();
 }
 
 fn get(pc: &KazuPC, offset: u64) -> u32 {
     u32::from_le_bytes(
-        pc.read_memory(BASE + offset, 4)
+        pc.read_memory(base(pc) + offset, 4)
             .unwrap()
             .try_into()
             .unwrap(),
@@ -24,8 +26,8 @@ fn controller_dma_irq_and_bounds() {
         ..Default::default()
     })
     .unwrap();
-    pc.add_interrupt_controller(0x3_0000_3000).unwrap();
-    let storage = pc.enable_storage(BASE).unwrap();
+    let irq = pc.add_interrupt_controller().unwrap();
+    let storage = pc.enable_storage().unwrap();
     storage
         .replace_disks(vec![Some(VirtualDisk::create(&path, 1024 * 1024).unwrap())])
         .unwrap();
@@ -46,23 +48,13 @@ fn controller_dma_irq_and_bounds() {
     assert_eq!(get(&pc, 8), 2);
     assert_eq!(get(&pc, 64), 1);
     assert_eq!(
-        u32::from_le_bytes(
-            pc.read_memory(0x3_0000_3000, 4)
-                .unwrap()
-                .try_into()
-                .unwrap()
-        ) & 4,
+        u32::from_le_bytes(pc.read_memory(irq, 4).unwrap().try_into().unwrap()) & 4,
         4
     );
     put(&pc, 72, 1);
     assert_eq!(get(&pc, 64), 0);
     assert_eq!(
-        u32::from_le_bytes(
-            pc.read_memory(0x3_0000_3000, 4)
-                .unwrap()
-                .try_into()
-                .unwrap()
-        ) & 4,
+        u32::from_le_bytes(pc.read_memory(irq, 4).unwrap().try_into().unwrap()) & 4,
         0
     );
     put(&pc, 40, 0x3000);
@@ -85,7 +77,7 @@ fn disk_changes_apply_only_on_reset() {
     let path = std::env::temp_dir().join(format!("kazupc-manager-{}.kvd", std::process::id()));
     VirtualDisk::create(&path, 1024 * 1024).unwrap();
     let mut pc = KazuPC::default();
-    let controller = pc.enable_storage(BASE).unwrap();
+    let controller = pc.enable_storage().unwrap();
     let mut manager = DiskManager::new();
     manager.stage(0, Some(&path)).unwrap();
     assert!(manager.active(0).is_none());
@@ -108,8 +100,8 @@ fn host_and_guest_reset_apply_staged_disks() {
     let path = std::env::temp_dir().join(format!("kazupc-reset-{}.kvd", std::process::id()));
     VirtualDisk::create(&path, 1024 * 1024).unwrap();
     let mut pc = KazuPC::default();
-    let controller = pc.enable_storage(BASE).unwrap();
-    pc.add_system_controller(0x3_0000_8000).unwrap();
+    let controller = pc.enable_storage().unwrap();
+    let system = pc.add_system_controller().unwrap();
     let manager = Arc::new(Mutex::new(DiskManager::new()));
     let m = manager.clone();
     pc.on_reset(move |_| m.lock().unwrap().apply(&controller).unwrap());
@@ -124,7 +116,7 @@ fn host_and_guest_reset_apply_staged_disks() {
         .unwrap();
     pc.load_program(&[0x0000006f]).unwrap();
     pc.start();
-    pc.write_memory(0x3_0000_8000, &1u32.to_le_bytes()).unwrap();
+    pc.write_memory(system, &1u32.to_le_bytes()).unwrap();
     pc.tick(1);
     assert_eq!(get(&pc, 12), 0);
     drop(pc);
@@ -142,7 +134,7 @@ fn slot_zero_is_a_plain_writable_disk() {
         ..Default::default()
     })
     .unwrap();
-    let controller = pc.enable_storage(BASE).unwrap();
+    let controller = pc.enable_storage().unwrap();
     let mut manager = DiskManager::new();
     manager.stage(0, Some(&disk0)).unwrap();
     manager.stage(1, Some(&disk1)).unwrap();

@@ -52,23 +52,21 @@ fn firmware_boots_a_guest_from_kvd() {
         .add_display(DisplayConfig {
             width: 640,
             height: 480,
-            vram_addr: 0x2_0000_0000,
             refresh_rate: 60,
         })
         .unwrap();
-    pc.enable_present(display, 0x3_0000_4000).unwrap();
-    pc.enable_gpu(display, 0x3_0000_5000).unwrap();
-    pc.add_mouse(0x3_0000_0000).unwrap();
-    pc.add_keyboard(0x3_0000_1000).unwrap();
-    pc.add_timer(0x3_0000_2000).unwrap();
-    pc.add_interrupt_controller(0x3_0000_3000).unwrap();
-    pc.add_system_controller(0x3_0000_8000).unwrap();
+    pc.enable_present(display).unwrap();
+    pc.enable_gpu(display).unwrap();
+    pc.add_mouse().unwrap();
+    pc.add_keyboard().unwrap();
+    pc.add_timer().unwrap();
+    pc.add_interrupt_controller().unwrap();
+    pc.add_system_controller().unwrap();
     // Firmware entry reads RAM size from Metrics to place its stack.
     let metrics = Arc::new(Metrics::default());
     metrics.ram.store(128 * 1024 * 1024, Ordering::Relaxed);
-    pc.add_device("metrics", 0x3_0000_6000, 16, metrics)
-        .unwrap();
-    let storage = pc.enable_storage(0x3_0000_a000).unwrap();
+    pc.add_device("metrics", 16, metrics).unwrap();
+    let storage = pc.enable_storage().unwrap();
     storage
         .replace_disks(vec![Some(VirtualDisk::open(&file).unwrap())])
         .unwrap();

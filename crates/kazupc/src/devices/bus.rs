@@ -1,8 +1,88 @@
 use crate::{BusError, MemAttrs, MemOps, MemResult};
 use std::sync::Mutex;
 
+/// Fixed address of the KazuPC Bus configuration space. Like the
+/// PCI ECAM window, this is the discovery mechanism itself, so it
+/// cannot move; every device it enumerates is auto-assigned.
 pub const BUS_BASE: u64 = 0x3_0000_9000;
 pub const BUS_SIZE: u64 = 0x10000;
+
+/// MMIO window the host allocator assigns device BARs from.
+/// RAM, the console, firmware ROM and VRAM live outside it.
+pub const MMIO_WINDOW_BASE: u64 = 0x3_0000_0000;
+pub const MMIO_WINDOW_SIZE: u64 = 0x1000_0000;
+
+/// Window display VRAM BARs are assigned from.
+pub const VRAM_WINDOW_BASE: u64 = 0x2_0000_0000;
+pub const VRAM_WINDOW_SIZE: u64 = 0x4000_0000;
+
+/// First-fit BAR allocator over one address window. Allocation
+/// order is the order devices are added, so a given machine
+/// configuration always gets the same map. Each BAR is aligned
+/// to the next power of two at or above its size (minimum one
+/// 4 KiB page), like PCI BAR sizing.
+#[derive(Debug)]
+pub(crate) struct BarAllocator {
+    base: u64,
+    size: u64,
+    used: Vec<(u64, u64)>,
+}
+
+impl BarAllocator {
+    pub fn new(base: u64, size: u64) -> Self {
+        Self {
+            base,
+            size,
+            used: Vec::new(),
+        }
+    }
+
+    /// Mark a range as unavailable (the bus window itself).
+    pub fn reserve(&mut self, base: u64, size: u64) {
+        self.used.push((base, size));
+        self.used.sort_unstable();
+    }
+
+    pub fn allocate(&mut self, size: u64) -> Result<u64, String> {
+        if size == 0 {
+            return Err("Cannot allocate a zero-size BAR".into());
+        }
+        let align = size.next_power_of_two().max(0x1000);
+        let end = self
+            .base
+            .checked_add(self.size)
+            .ok_or("MMIO window overflow")?;
+        let mut candidate = self.base;
+        loop {
+            candidate = candidate
+                .checked_add(align - 1)
+                .map(|v| v & !(align - 1))
+                .ok_or("MMIO window exhausted")?;
+            let Some(candidate_end) = candidate.checked_add(size) else {
+                return Err("MMIO window exhausted".into());
+            };
+            if candidate_end > end {
+                return Err("MMIO window exhausted".into());
+            }
+            match self
+                .used
+                .iter()
+                .find(|&&(base, used_size)| candidate < base + used_size && base < candidate_end)
+            {
+                Some(&(base, used_size)) => candidate = base + used_size,
+                None => {
+                    self.used.push((candidate, size));
+                    self.used.sort_unstable();
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+
+    pub fn release(&mut self, base: u64, size: u64) {
+        self.used.retain(|&range| range != (base, size));
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
