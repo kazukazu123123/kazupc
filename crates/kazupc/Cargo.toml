@@ -5,13 +5,17 @@ edition = "2024"
 publish = false
 
 [dependencies]
+brisk = { path = "../../../SelfMadeLibraries/brisk" }
 muda = "0.22.2"
 rsemu-core = { version = "0.1.1", features = ["std"] }
-rsemu-cpu-riscv = { version = "0.1.0", features = ["std"] }
 softbuffer = "0.4"
 tinyfiledialogs = "3.9.1"
 winit = "0.30.13"
 
+
+[[test]]
+name = "cpu"
+path = "../../tests/cpu.rs"
 
 [[test]]
 name = "api"
@@ -43,6 +47,10 @@ path = "../../tests/smp.rs"
 
 [dev-dependencies]
 kccioi-ui = { path = "../kccioi-ui" }
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm"] }
+wry = "0.58.2"
 
 [[test]]
 name = "widgets"

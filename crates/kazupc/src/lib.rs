@@ -2,6 +2,7 @@ mod cpu;
 mod devices;
 mod machine;
 mod smp;
+pub use cpu::{CpuSnapshot, format_crash_report, trap_cause_name};
 pub use devices::bus::{BUS_BASE, BUS_SIZE, DeviceClass, DeviceInfo};
 pub use devices::display::{DisplayConfig, DisplayId, DisplayInfo, Frame};
 pub use devices::input::{Keyboard, Mouse};
@@ -10,6 +11,7 @@ pub use devices::metrics::Metrics;
 pub use devices::nvram::{NVRAM_SIZE, Nvram};
 pub use machine::*;
 pub use rsemu_core::BusError;
+pub use rsemu_core::exec::{Access, Exit, ExitReason};
 pub use rsemu_core::space::{MemAttrs, MemOps, MemResult, Region};
 pub use smp::{CoreState, SMP_BASE, SMP_SIZE};
 

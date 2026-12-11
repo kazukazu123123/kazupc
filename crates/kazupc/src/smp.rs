@@ -63,7 +63,7 @@ impl Secondary {
                         break;
                     }
                     if let Some(entry) = s.entry.take() {
-                        cpu = Some(Cpu::with_id(space.clone(), entry, id as u64));
+                        cpu = Some(Cpu::new(space.clone(), entry, id as u64));
                     }
                     let core = cpu.as_ref().expect("started core");
                     s.busy = true;
