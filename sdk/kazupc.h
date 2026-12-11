@@ -102,6 +102,33 @@ static inline int kazupc_screen_height(void) {
     return kazupc_display_get().height;
 }
 
+/* Read display 0 resolution into *width and *height. Either
+ * pointer may be NULL to skip that dimension. */
+static inline void kazupc_get_resolution(int *width, int *height) {
+    kazupc_display d = kazupc_display_get();
+    if (width)
+        *width = d.width;
+    if (height)
+        *height = d.height;
+}
+
+/* Change display 0 resolution. Valid modes are 64..=3840 wide
+ * and 64..=2160 high; an invalid mode is ignored. Takes effect
+ * immediately: the host window resizes and the next frame
+ * should be drawn at the new size. Returns 1 when the new
+ * mode is in effect, 0 otherwise. */
+static inline int kazupc_set_resolution(int width, int height) {
+    uint64_t base = kazupc_find(KAZUPC_CLASS_PRESENT);
+    if (!base || width < 64 || width > 3840 || height < 64 ||
+        height > 2160)
+        return 0;
+    kazupc_write32(base + KAZUPC_PRESENT_MODE_WIDTH, (uint32_t)width);
+    kazupc_write32(base + KAZUPC_PRESENT_MODE_HEIGHT, (uint32_t)height);
+    kazupc_write32(base + KAZUPC_PRESENT_MODE_APPLY, 1);
+    return kazupc_screen_width() == width &&
+           kazupc_screen_height() == height;
+}
+
 /* Filled rectangle, clipped to the screen. Alpha blends. */
 static inline void kazupc_rect(int x, int y, int w, int h,
                                uint32_t color) {

@@ -36,6 +36,11 @@ the next vsync after `kazupc_present()`. Input is polled.
   a display is present.
 - `kazupc_screen_width()`, `kazupc_screen_height()` - display 0
   size in pixels.
+- `kazupc_get_resolution(&width, &height)` - read display 0
+  size into two `int`s; either pointer may be `NULL`.
+- `kazupc_set_resolution(width, height)` - change display 0
+  mode (64..=3840 x 64..=2160); takes effect immediately and
+  the host window resizes. Returns 1 on success.
 - `kazupc_clear(color)` - fill the screen.
 - `kazupc_rect(x, y, w, h, color)` - filled rectangle, alpha
   blended, clipped.
