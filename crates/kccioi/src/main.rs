@@ -480,15 +480,18 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
         // cannot overflow it.
         let device_cols = 2usize;
         let device_rows = total_devices.max(1).div_ceil(device_cols as u64);
+        // Full height of the open list, before animation. The
+        // layout below reserves this much room even while the
+        // accordion is still expanding toward it, so the
+        // Mounted disks row never sits inside the list area
+        // with a half-revealed row clipped against it.
+        let device_full_h_px = if devices_open {
+            device_rows.saturating_mul(20)
+        } else {
+            0
+        };
         if page == 1 && dialog.is_none() {
-            let target = if devices_open {
-                device_rows
-                    .saturating_mul(20)
-                    .saturating_mul(256)
-                    .min(i64::MAX as u64) as i64
-            } else {
-                0
-            };
+            let target = device_full_h_px.saturating_mul(256).min(i64::MAX as u64) as i64;
             let diff = i128::from(target) - i128::from(devices_h);
             if diff.abs() <= 128 {
                 devices_h = target;
@@ -506,12 +509,18 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             devices_moving = false;
         }
         let devices_h_px = (devices_h >> 8).max(0) as u64;
+        // Room reserved for the list in the page layout: the
+        // full open height while expanding or growing, and the
+        // still-shrinking animated height while closing (when
+        // the full height is already zero). Rows themselves
+        // are drawn only inside the animated accordion area.
+        let device_layout_h_px = devices_h_px.max(device_full_h_px);
         // Content height of each page in pixels, measured from
         // the viewport top. The System page grows with the
-        // animated accordion height.
+        // reserved accordion height.
         let content_h = [
             (boot_list.y + boot_list.h + 16 - content_top).max(0) as u64,
-            (288 - content_top) as u64 + devices_h_px,
+            (288 - content_top) as u64 + device_layout_h_px,
         ];
         let viewport_h = (content_bottom - content_top).max(1) as u64;
         let max_scroll = [
@@ -699,7 +708,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     // screen position is computed directly.
                     let y = if i > 3 {
                         ui.set_offset_y(0);
-                        let screen_y = 252i128 + devices_h_px as i128 - scroll[1] as i128;
+                        let screen_y = 252i128 + device_layout_h_px as i128 - scroll[1] as i128;
                         screen_y.clamp(-100, i128::from(hh) + 100) as i32
                     } else {
                         108 + i as i32 * 36
