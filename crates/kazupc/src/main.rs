@@ -274,6 +274,31 @@ fn draw_one(
     }
     b.present().map_err(|e| e.to_string())
 }
+
+/// WebView for static local pages (licenses, CPU state): incognito
+/// so no persistent data directory is created, navigation and new
+/// windows denied, context menu and drag-and-drop suppressed.
+#[cfg(windows)]
+fn locked_webview(html: &str) -> wry::WebViewBuilder<'_> {
+    wry::WebViewBuilder::new()
+        .with_incognito(true)
+        .with_html(html)
+        .with_navigation_handler(|url| {
+            // The initial with_html document is not about:blank on
+            // every platform; deny anything that leaves the page.
+            !(url.starts_with("http://")
+                || url.starts_with("https://")
+                || url.starts_with("file://"))
+        })
+        .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+        .with_initialization_script(
+            "addEventListener('contextmenu',e=>e.preventDefault());\
+             addEventListener('dragstart',e=>e.preventDefault());\
+             addEventListener('drop',e=>e.preventDefault());\
+             addEventListener('dragover',e=>e.preventDefault());",
+        )
+}
+
 impl App {
     fn capture(&mut self) {
         if !self.focused || !self.mouse.relative_mode() || self.grabbed {
@@ -355,10 +380,10 @@ impl App {
                                     .with_inner_size(winit::dpi::LogicalSize::new(800, 600)),
                             )
                             .map_err(|e| e.to_string())?;
-                        let view = wry::WebViewBuilder::new()
-                            .with_html(include_str!("../../../THIRD_PARTY_LICENSES.html"))
-                            .build(&window)
-                            .map_err(|e| e.to_string())?;
+                        let view =
+                            locked_webview(include_str!("../../../THIRD_PARTY_LICENSES.html"))
+                                .build(&window)
+                                .map_err(|e| e.to_string())?;
                         Ok((view, window))
                     })();
                     match result {
@@ -383,8 +408,7 @@ impl App {
                                     .with_inner_size(winit::dpi::LogicalSize::new(620, 560)),
                             )
                             .map_err(|e| e.to_string())?;
-                        let view = wry::WebViewBuilder::new()
-                            .with_html(
+                        let view = locked_webview(
                                 "<!doctype html><meta charset=utf-8>                                 <style>body{margin:12px;background:#101418;color:#d6e2ee;                                 font:13px/1.5 Consolas,monospace}pre{margin:0}</style>                                 <pre id=s>Waiting for snapshot...</pre>",
                             )
                             .build(&window)
