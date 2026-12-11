@@ -47,8 +47,6 @@ pub(crate) struct Display {
     pub info: DisplayInfo,
     pub mode: DisplayMode,
     pub mapping: MappingId,
-    /// VRAM capacity in bytes (max mode), not the active mode size.
-    pub len: usize,
     /// Last frame capture; captures are rate-limited, not gridded,
     /// so a vsync-paced present is captured immediately instead of
     /// waiting for an unrelated capture deadline (judder).
@@ -69,7 +67,7 @@ impl Display {
     }
 }
 
-pub(crate) fn allocate(c: DisplayConfig) -> Result<(Region, usize), String> {
+pub(crate) fn allocate(c: DisplayConfig) -> Result<Region, String> {
     if c.width == 0
         || c.width > MAX_WIDTH
         || c.height == 0
@@ -85,7 +83,7 @@ pub(crate) fn allocate(c: DisplayConfig) -> Result<(Region, usize), String> {
     let len = VRAM_CAPACITY as u64;
     c.vram_addr.checked_add(len).ok_or("Address overflow")?;
     let store = RamStore::try_new(len).map_err(|e| format!("{e:?}"))?;
-    Ok((Region::ram("display-vram", Arc::new(store)), VRAM_CAPACITY))
+    Ok(Region::ram("display-vram", Arc::new(store)))
 }
 
 #[derive(Debug)]

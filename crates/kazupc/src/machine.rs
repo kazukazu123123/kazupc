@@ -560,7 +560,7 @@ impl KazuPC {
             .next_generation
             .checked_add(1)
             .ok_or("Generation exhausted")?;
-        let (region, len) = crate::devices::display::allocate(config)?;
+        let region = crate::devices::display::allocate(config)?;
         let mapping = self
             .space
             .topology()
@@ -581,7 +581,6 @@ impl KazuPC {
                 info,
                 mode: Arc::new(Mutex::new((config.width, config.height))),
                 mapping,
-                len,
                 last_capture: None,
                 next_vsync: None,
                 present: None,
