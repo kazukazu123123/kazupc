@@ -264,21 +264,26 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
     let mut row_time = kazupc_hal::timer();
     let mut rows_moving = false;
     // Detected devices accordion on the System page. The list
-    // height eases exponentially (1/256 pixels, same 140 ms time
+    // height eases exponentially (1/256 pixels, same 35 ms time
     // constant as the boot rows) and the Mounted disks row below
     // shifts with it. Columns keep the expanded list inside the
     // page at 640x480: rows are 20 px and the column count grows
-    // only as far as the available height requires.
+    // only as far as the available height requires. The column
+    // count is recomputed per frame because the debug fake
+    // devices below can change the total while the list is open.
     let device_count = kazupc_hal::device_count();
     let device_row = Rect::new(left, 208, right - left, 32);
     let device_list_top = 242;
     let max_device_rows = ((by - 284) / 20).max(1) as usize;
-    let device_cols = device_count.max(1).div_ceil(max_device_rows);
-    let device_rows = device_count.max(1).div_ceil(device_cols);
-    let device_list_h = device_rows as i32 * 20;
     let mut devices_open = false;
     let mut devices_h = 0i32;
     let mut devices_moving = false;
+    // Debug easter egg: expanding the list with Shift held adds
+    // fake devices that double every 500 ms (1, 2, 4, then capped
+    // at 5) for as long as the list stays open. Collapsing the
+    // list removes them; a normal expand never creates any.
+    let mut fake_count = 0usize;
+    let mut fake_next = 0u64;
     let buttons = [
         Button {
             bounds: Rect::new(left, by, bw, 30),
@@ -387,6 +392,21 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
         } else {
             rows_moving = false;
         }
+        if page == 1
+            && dialog.is_none()
+            && devices_open
+            && (1..5).contains(&fake_count)
+            && frame_now >= fake_next
+        {
+            fake_count = (fake_count * 2).min(5);
+            fake_next = frame_now + 500_000;
+            dirty = true;
+            damage = None;
+        }
+        let total_devices = device_count + fake_count;
+        let device_cols = total_devices.max(1).div_ceil(max_device_rows);
+        let device_rows = total_devices.max(1).div_ceil(device_cols);
+        let device_list_h = device_rows as i32 * 20;
         if page == 1 && dialog.is_none() {
             let target = if devices_open { device_list_h << 8 } else { 0 };
             let diff = target - devices_h;
@@ -588,7 +608,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                         ),
                         2 => ui.number(vx, y, kazupc_hal::metric(1) / 1048576, value_color),
                         3 => {
-                            ui.number(vx, y, device_count as u64, value_color);
+                            ui.number(vx, y, total_devices as u64, value_color);
                             ui.text(
                                 right - 16,
                                 y,
@@ -617,9 +637,20 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                                 device_list_top + devices_h_px,
                             );
                         }
-                        for index in 0..device_count {
-                            let Some(device) = kazupc_hal::device(index) else {
-                                continue;
+                        for index in 0..total_devices {
+                            // Entries past the real device count
+                            // are the Shift-expand debug fakes.
+                            let (name, base, name_color) = if index < device_count {
+                                let Some(device) = kazupc_hal::device(index) else {
+                                    continue;
+                                };
+                                (device_class_name(device.class), device.base, 0xff242424)
+                            } else {
+                                (
+                                    "Fake Device",
+                                    0xf000 + (index - device_count) as u64 * 0x1000,
+                                    0xff9b2020,
+                                )
                             };
                             let x = left + (index % device_cols) as i32 * col_w;
                             let entry_y = device_list_top + (index / device_cols) as i32 * 20;
@@ -629,8 +660,8 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                             ui.text_fit_clipped(
                                 x + 8,
                                 entry_y,
-                                device_class_name(device.class),
-                                0xff242424,
+                                name,
+                                name_color,
                                 84.min(col_w - 8),
                                 device_list_top,
                                 device_list_top + devices_h_px,
@@ -639,7 +670,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                             ui.text_fit_clipped(
                                 x + 92,
                                 entry_y,
-                                hex_text(device.base, &mut buffer),
+                                hex_text(base, &mut buffer),
                                 0xff666666,
                                 col_w - 100,
                                 device_list_top,
@@ -693,6 +724,9 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             || devices_moving
         {
             input.wait_frame()
+        } else if page == 1 && dialog.is_none() && devices_open && (1..5).contains(&fake_count) {
+            // Wake when the next fake-device doubling is due.
+            input.wait_until(fake_next)
         } else {
             input.wait()
         };
@@ -721,6 +755,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             boot_sel,
             boot_drag,
             devices_open,
+            fake_count,
         );
         let (x, y) = (input.x, input.y);
         let was_dragging = boot_drag.is_some();
@@ -785,6 +820,12 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                 || (focus.current() == 7 && (e.key == 40 || e.key == 44)))
         {
             devices_open = !devices_open;
+            if devices_open && e.shift {
+                fake_count = 1;
+                fake_next = kazupc_hal::timer() + 500_000;
+            } else if !devices_open {
+                fake_count = 0;
+            }
             focus.set(7);
         } else if buttons[0].activated(&e, x, y, focus.current() == 3) {
             save(d, l, order);
@@ -894,8 +935,17 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     },
                     e.key == 82,
                 ),
-                79 if page == 1 && focus.current() == 7 => devices_open = true,
-                80 if page == 1 && focus.current() == 7 => devices_open = false,
+                79 if page == 1 && focus.current() == 7 => {
+                    if !devices_open && e.shift {
+                        fake_count = 1;
+                        fake_next = kazupc_hal::timer() + 500_000;
+                    }
+                    devices_open = true;
+                }
+                80 if page == 1 && focus.current() == 7 => {
+                    devices_open = false;
+                    fake_count = 0;
+                }
                 40 if focus.current() == 0 => focus.set(if page == 0 { 1 } else { 7 }),
                 _ => {}
             }
@@ -926,6 +976,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     boot_sel,
                     boot_drag,
                     devices_open,
+                    fake_count,
                 )
             || hover != next_hover
             || progress != next_progress
@@ -944,7 +995,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     .union(combo.visible_bounds(progress))
                     .union(combo.visible_bounds(next_progress));
             }
-            if page == 1 && (old.9 != devices_open || devices_moving) {
+            if page == 1 && (old.9 != devices_open || old.10 != fake_count || devices_moving) {
                 region = region.union(Rect::new(left, 200, right - left, by - 200));
             }
             if old.2 != d || old.4 != combo.open {
