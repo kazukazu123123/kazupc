@@ -144,7 +144,7 @@ impl KazuPC {
             crate::VRAM_WINDOW_SIZE,
         );
         let secondary = (1..config.cores)
-            .map(|id| crate::smp::Secondary::new(id, space.clone()))
+            .map(|id| crate::smp::Secondary::new(id, space.clone(), config.ram_size))
             .collect::<Result<Vec<_>, _>>()?;
         let smp = Arc::new(crate::smp::Smp::new(&secondary));
         let smp_base = mmio.allocate(crate::SMP_SIZE)?;
@@ -174,7 +174,7 @@ impl KazuPC {
             storage: None,
             rtc: None,
             audio: None,
-            cpu: Cpu::new(space.clone(), RAM_BASE, 0),
+            cpu: Cpu::new(space.clone(), RAM_BASE, 0, config.ram_size),
             reset_vector: RAM_BASE,
             system: None,
             bus,
@@ -228,7 +228,7 @@ impl KazuPC {
             )
             .map_err(|e| format!("{e:?}"))?;
         self.reset_vector = address;
-        self.cpu = Cpu::new(self.space.clone(), address, 0);
+        self.cpu = Cpu::new(self.space.clone(), address, 0, self.config.ram_size);
         Ok(())
     }
 
@@ -380,7 +380,12 @@ impl KazuPC {
     pub fn reset(&mut self) {
         self.stop();
         self.smp.reset();
-        self.cpu = Cpu::new(self.space.clone(), self.reset_vector, 0);
+        self.cpu = Cpu::new(
+            self.space.clone(),
+            self.reset_vector,
+            0,
+            self.config.ram_size,
+        );
         for reset in &self.device_resets {
             reset();
         }

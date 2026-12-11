@@ -103,4 +103,17 @@ fn setup_test_bench_runs_each_workload_and_returns_to_setup() {
     run_until(&mut pc, "Setup after closing benchmark results", |pc| {
         pixel(pc, vram, 9, button_y + 1) == [0x45; 3]
     });
+
+    keyboard.key(40, false);
+    mouse.position(20, button_y + 13, 0);
+    mouse.button(0, true);
+    run_until(&mut pc, "benchmark after reopening", |pc| {
+        pixel(pc, vram, WIDTH / 3, 85) == panel
+    });
+    keyboard.key(41, true); // Esc cancels through the cached keyboard BAR.
+    mouse.button(0, false);
+    mouse.position(600, 440, 0);
+    run_until(&mut pc, "Setup after cancelling benchmark", |pc| {
+        pixel(pc, vram, 9, button_y + 1) == [0x45; 3]
+    });
 }

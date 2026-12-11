@@ -118,3 +118,54 @@ fn vsync_irq_raises_on_refresh_grid() {
     let pending = cpu.read_memory(irq, 4).unwrap();
     assert_ne!(u32::from_le_bytes(pending.try_into().unwrap()) & 8, 0);
 }
+
+#[test]
+fn guest_ram_loads_and_stores_keep_their_widths_and_byte_order() {
+    let mut cpu = brisk();
+    let data = 0xefcd_ab89_6745_2301u64.to_le_bytes();
+    cpu.write_memory(0x100, &data).unwrap();
+    cpu.load_program(&[
+        0x1000_0093, // addi x1, x0, 0x100
+        0x0000_c103, // lbu x2, 0(x1)
+        0x0000_d183, // lhu x3, 0(x1)
+        0x0000_e203, // lwu x4, 0(x1)
+        0x0000_b283, // ld x5, 0(x1)
+        0x0050_b423, // sd x5, 8(x1)
+        0x0030_9823, // sh x3, 16(x1)
+        0x0020_8923, // sb x2, 18(x1)
+        0x0010_b303, // ld x6, 1(x1), decomposed into bytes
+        0x0000_006f, // jal x0, 0
+    ])
+    .unwrap();
+    cpu.start();
+    cpu.tick(20);
+    assert_eq!(cpu.state(), State::Running);
+    let regs = cpu.cpu_snapshot().regs;
+    assert_eq!(
+        &regs[2..6],
+        &[0x01, 0x2301, 0x6745_2301, u64::from_le_bytes(data)]
+    );
+    assert_eq!(regs[6], 0x01ef_cdab_8967_4523);
+    assert_eq!(cpu.read_memory(0x108, 8).unwrap(), data);
+    assert_eq!(cpu.read_memory(0x110, 4).unwrap(), [0x01, 0x23, 0x01, 0]);
+}
+
+#[test]
+fn doubleword_load_past_ram_end_faults() {
+    let mut cpu = KazuPC::new(KazuPCConfig {
+        ram_size: 0x1004,
+        ..Default::default()
+    })
+    .unwrap();
+    cpu.load_program(&[
+        0x0000_10b7, // lui x1, 1, RAM has four bytes at this address
+        0x0000_b103, // ld x2, 0(x1)
+    ])
+    .unwrap();
+    cpu.start();
+    cpu.tick(2);
+    assert_eq!(cpu.state(), State::Stopped);
+    let snap = cpu.cpu_snapshot();
+    assert_eq!(snap.mcause, 5);
+    assert_eq!(snap.mtval, 0x1000);
+}

@@ -2,9 +2,11 @@ use core::{
     arch::asm,
     fmt::{self, Write},
 };
+use kazupc_hal::device_map::{CLASS_KEYBOARD, CLASS_TIMER};
 use kccioi_ui::{Cursor, Input, Rect, Ui, theme, widgets::Button};
 
 const SAMPLE_US: u64 = 150_000;
+const ESCAPE: usize = 41;
 const ITERATIONS: u64 = 4096;
 const BATCH_INSTRUCTIONS: u64 = ITERATIONS * 4;
 
@@ -69,15 +71,20 @@ impl Workload {
         }
     }
 
-    fn measure(self) -> Option<Sample> {
+    fn measure(self, timer: usize, escape_word: Option<usize>) -> Option<Sample> {
+        // Timer and keyboard BARs stay mapped for this Setup session.
+        // Timer offset zero is an aligned read-only microsecond register.
+        let now = || unsafe { (timer as *const u64).read_volatile() };
         let mut word = 0x1234_5678_9abc_def0;
         let mut instructions = 0;
-        let start = kazupc_hal::timer();
+        let start = now();
         loop {
             self.run_batch(&mut word);
             instructions += BATCH_INSTRUCTIONS;
-            let elapsed_us = kazupc_hal::timer().saturating_sub(start);
-            if kazupc_hal::key(41) {
+            let elapsed_us = now().saturating_sub(start);
+            if escape_word
+                .is_some_and(|address| kazupc_hal::read(address) & (1 << (ESCAPE % 32)) != 0)
+            {
                 return None;
             }
             if elapsed_us >= SAMPLE_US {
@@ -163,12 +170,16 @@ pub fn show(ui: &Ui) {
     ui.set_clip(None);
     ui.set_offset_y(0);
 
+    let Some(timer) = kazupc_hal::find(CLASS_TIMER) else {
+        return;
+    };
+    let escape_word = kazupc_hal::find(CLASS_KEYBOARD).map(|base| base + 4 * (ESCAPE / 32));
     let mut samples = [None; Workload::ALL.len()];
     for (i, workload) in Workload::ALL.into_iter().enumerate() {
         draw(ui, &samples, Some(workload));
         ui.text_fit(20, 188, "Esc: Cancel", theme::TEXT, ui.display.width - 40);
         kazupc_hal::present();
-        let Some(sample) = workload.measure() else {
+        let Some(sample) = workload.measure(timer, escape_word) else {
             return;
         };
         samples[i] = Some(sample);
@@ -191,7 +202,7 @@ pub fn show(ui: &Ui) {
             last_hover = Some(hovered);
         }
         let event = input.wait();
-        if event.key == 41 || back.activated(&event, input.x, input.y, true) {
+        if event.key == ESCAPE || back.activated(&event, input.x, input.y, true) {
             cursor.hide(ui);
             return;
         }

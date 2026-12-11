@@ -29,7 +29,7 @@ pub(crate) struct Secondary {
 }
 
 impl Secondary {
-    pub fn new(id: u32, space: Arc<AddressSpace>) -> Result<Self, String> {
+    pub fn new(id: u32, space: Arc<AddressSpace>, ram_size: u64) -> Result<Self, String> {
         let control = Arc::new((
             Mutex::new(Control {
                 state: CoreState::Parked,
@@ -67,7 +67,7 @@ impl Secondary {
                         break;
                     }
                     if let Some(entry) = s.entry.take() {
-                        cpu = Some(Cpu::new(space.clone(), entry, id as u64));
+                        cpu = Some(Cpu::new(space.clone(), entry, id as u64, ram_size));
                     }
                     let core = cpu.as_ref().expect("started core");
                     s.busy = true;
