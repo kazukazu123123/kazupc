@@ -1,13 +1,19 @@
 /* Generated from devices.toml by cargo xtask gen-hal; do not edit. */
 /* KazuPC guest HAL for C (zig cc / clang, riscv64 freestanding).
- * Devices are discovered by class through the KazuPC Bus;
- * the *_BASE constants are desktop defaults only. */
+ * Device BARs are auto-assigned by the host; discover
+ * them by class through the KazuPC Bus. Only the bus
+ * configuration window (KAZUPC_BUS_BASE) is fixed. */
 #ifndef KAZUPC_HAL_H
 #define KAZUPC_HAL_H
 
 #include <stdint.h>
 
 #define KAZUPC_BUS_BASE 0x300009000ULL
+#define KAZUPC_BUS_SIZE 0x10000ULL
+#define KAZUPC_MMIO_WINDOW_BASE 0x300000000ULL
+#define KAZUPC_MMIO_WINDOW_SIZE 0x10000000ULL
+#define KAZUPC_VRAM_WINDOW_BASE 0x200000000ULL
+#define KAZUPC_VRAM_WINDOW_SIZE 0x40000000ULL
 #define KAZUPC_BUS_MAGIC 0x4b425553u
 #define KAZUPC_BUS_VERSION 0x1u
 #define KAZUPC_BUS_RECORD_SIZE 0x20u

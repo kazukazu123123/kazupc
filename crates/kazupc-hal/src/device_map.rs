@@ -2,6 +2,16 @@
 
 pub const BUS_BASE: usize = 0x300009000;
 
+pub const BUS_SIZE: usize = 0x10000;
+
+pub const MMIO_WINDOW_BASE: usize = 0x300000000;
+
+pub const MMIO_WINDOW_SIZE: usize = 0x10000000;
+
+pub const VRAM_WINDOW_BASE: usize = 0x200000000;
+
+pub const VRAM_WINDOW_SIZE: usize = 0x40000000;
+
 pub const BUS_MAGIC: u32 = 0x4b425553;
 
 pub const BUS_VERSION: u32 = 0x1;
