@@ -12,7 +12,6 @@
 - Firmware builds automatically; do not restore manual ROM generation or require llvm-objcopy for firmware.
 - Keep third-party notices current; verify font redistribution terms. Do not commit local fonts, NVRAM or build output.
 
-
 - Use KazuPC as the product-name prefix in public hardware names (KazuPC Bus, KazuPC CPU, KazuPC GPU, KazuPC Storage Controller). Use concise functional Rust type names within the kazupc crate. Keep KCCIOI as the firmware name.
 
 Use the full kazupc_hal crate name; do not alias it as h or hal.
