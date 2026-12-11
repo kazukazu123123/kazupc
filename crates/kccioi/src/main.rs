@@ -41,6 +41,48 @@ const DEFAULT_BOOT_ORDER: BootOrder = [0, 1, 2, 3, 4, 5, 6, 7];
 /// stays open.
 const FAKE_COUNT_MAX: u64 = u64::MAX / 2;
 
+/// Cap for scrollable content heights in pixels. Scroll
+/// offsets feed the i64 Ui offset and the accordion height
+/// animates in i64 8-bit fixed point, so heights stay below
+/// i64::MAX / 256 with headroom for the fixed chrome added
+/// around them; without the cap, rows * 20 saturates at
+/// u64::MAX and adding the page base height wraps back to a
+/// small value, which made the scrollbar vanish at the
+/// maximum fake-device count.
+const CONTENT_H_MAX: u64 = i64::MAX as u64 / 256 - 4096;
+
+/// Full height of the two-column device list, capped so the
+/// layout arithmetic around it can never overflow.
+const fn device_list_height_px(total_devices: u64) -> u64 {
+    let rows = total_devices / 2 + total_devices % 2;
+    let rows = if rows == 0 { 1 } else { rows };
+    let height = rows.saturating_mul(20);
+    if height > CONTENT_H_MAX {
+        CONTENT_H_MAX
+    } else {
+        height
+    }
+}
+
+/// Page content height: fixed base plus a growing section,
+/// saturating at the same cap.
+const fn content_height_px(base: u64, extra: u64) -> u64 {
+    let height = base.saturating_add(extra);
+    if height > CONTENT_H_MAX {
+        CONTENT_H_MAX
+    } else {
+        height
+    }
+}
+
+// At the fake-device maximum the content height must pin at
+// the cap (so max_scroll stays huge and the scrollbar stays
+// visible), never wrap to a small value.
+const _: () = assert!(device_list_height_px(FAKE_COUNT_MAX + 11) == CONTENT_H_MAX);
+const _: () =
+    assert!(content_height_px(246, device_list_height_px(FAKE_COUNT_MAX + 11)) == CONTENT_H_MAX);
+const _: () = assert!(CONTENT_H_MAX > 4096);
+
 #[derive(Clone, Copy)]
 struct Settings {
     delay: u32,
@@ -486,7 +528,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
         // Mounted disks row never sits inside the list area
         // with a half-revealed row clipped against it.
         let device_full_h_px = if devices_open {
-            device_rows.saturating_mul(20)
+            device_list_height_px(total_devices)
         } else {
             0
         };
@@ -514,13 +556,17 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
         // still-shrinking animated height while closing (when
         // the full height is already zero). Rows themselves
         // are drawn only inside the animated accordion area.
-        let device_layout_h_px = devices_h_px.max(device_full_h_px);
+        let device_layout_h_px = devices_h_px.max(device_full_h_px).min(CONTENT_H_MAX);
         // Content height of each page in pixels, measured from
         // the viewport top. The System page grows with the
-        // reserved accordion height.
+        // reserved accordion height. Both saturate at
+        // CONTENT_H_MAX instead of wrapping.
         let content_h = [
-            (boot_list.y + boot_list.h + 16 - content_top).max(0) as u64,
-            (288 - content_top) as u64 + device_layout_h_px,
+            content_height_px(
+                (boot_list.y + boot_list.h + 16 - content_top).max(0) as u64,
+                0,
+            ),
+            content_height_px((288 - content_top).max(0) as u64, device_layout_h_px),
         ];
         let viewport_h = (content_bottom - content_top).max(1) as u64;
         let max_scroll = [
@@ -796,12 +842,15 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                                 );
                             }
                             // First row intersecting the viewport.
-                            let first_row =
-                                if scroll[1] + content_top as u64 > device_list_top as u64 {
-                                    (scroll[1] + content_top as u64 - device_list_top as u64) / 20
-                                } else {
-                                    0
-                                };
+                            let first_row = if scroll[1].saturating_add(content_top as u64)
+                                > device_list_top as u64
+                            {
+                                (scroll[1].saturating_add(content_top as u64)
+                                    - device_list_top as u64)
+                                    / 20
+                            } else {
+                                0
+                            };
                             let visible_rows = (content_bottom - content_top) / 20 + 2;
                             for row in first_row..first_row.saturating_add(visible_rows as u64) {
                                 if row >= device_rows {
@@ -1223,9 +1272,9 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                 _ => None,
             };
             if let Some(r) = target {
-                if (r.y as u64) < scroll[page] + content_top as u64 {
+                if (r.y as u64) < scroll[page].saturating_add(content_top as u64) {
                     scroll[page] = (r.y - content_top).max(0) as u64;
-                } else if (r.y + r.h) as u64 > scroll[page] + content_bottom as u64 {
+                } else if (r.y + r.h) as u64 > scroll[page].saturating_add(content_bottom as u64) {
                     scroll[page] = (r.y + r.h - content_bottom).max(0) as u64;
                 }
                 scroll[page] = scroll[page].min(max_scroll[page]);
@@ -1402,10 +1451,12 @@ enum BootMenuResult {
 /// Boot menu: pick one slot to boot once, ignoring the saved
 /// boot order. Esc returns Exit; the caller decides whether that
 /// resets the machine (F12, no-bootable screen) or goes back to
-/// the setup utility. With `translucent`, the backdrop is a
-/// dimmed view of whatever is already on screen (the setup
-/// utility) instead of opaque black; the panel stays opaque.
-fn boot_menu(ui: &Ui, translucent: bool) -> BootMenuResult {
+/// the setup utility. With `from_setup`, the backdrop is a
+/// dimmed view of the setup utility instead of opaque black
+/// (the panel stays opaque) and an X button in the panel's
+/// top-right corner returns Exit, like Esc. The F12 and
+/// no-bootable-device menus pass false and get no X button.
+fn boot_menu(ui: &Ui, from_setup: bool) -> BootMenuResult {
     use kccioi_ui::{Input, Rect};
     kazupc_hal::deadline(u64::MAX);
     // The menu draws full screen; never inherit a damage clip
@@ -1458,11 +1509,15 @@ fn boot_menu(ui: &Ui, translucent: bool) -> BootMenuResult {
     let row = |panel: Rect, i: usize| {
         Rect::new(panel.x + 16, panel.y + 62 + i as i32 * 36, panel.w - 32, 32)
     };
+    // X button in the header bar's top-right corner; only
+    // shown (and only clickable) when opened from Setup.
+    let close_button = |panel: Rect| Rect::new(panel.x + panel.w - 36, panel.y + 6, 30, 30);
     let mut selected = slots[..n]
         .iter()
         .position(|&slot| entries[slot].is_some())
         .unwrap_or(0);
     let mut hover = (0..n).find(|&i| row(panel(n), i).contains(input.x, input.y));
+    let mut close_hover = from_setup && close_button(panel(n)).contains(input.x, input.y);
     let mut failed = false;
     let mut dirty = true;
     // The translucent dim must be applied exactly once: the GPU
@@ -1473,7 +1528,7 @@ fn boot_menu(ui: &Ui, translucent: bool) -> BootMenuResult {
     loop {
         if dirty {
             if !backdrop_done {
-                if translucent {
+                if from_setup {
                     ui.rect(0, 0, w, hh, 0x66000000);
                 } else {
                     ui.rect(0, 0, w, hh, 0xff000000);
@@ -1484,6 +1539,18 @@ fn boot_menu(ui: &Ui, translucent: bool) -> BootMenuResult {
             panel.fill(ui, 0xffeeeeea);
             ui.rect(panel.x, panel.y, panel.w, 42, 0xff333333);
             ui.text(panel.x + 16, panel.y + 13, "Boot Menu", 0xffffffff);
+            if from_setup {
+                let close = close_button(panel);
+                if close_hover {
+                    close.fill(ui, 0xff555555);
+                }
+                ui.text(
+                    close.x + (close.w - Ui::text_width("X", false)) / 2,
+                    close.y + 8,
+                    "X",
+                    0xffffffff,
+                );
+            }
             if n == 0 {
                 ui.text_fit(
                     panel.x + 16,
@@ -1566,12 +1633,17 @@ fn boot_menu(ui: &Ui, translucent: bool) -> BootMenuResult {
             ui,
             input.x,
             input.y,
-            hover.is_some_and(|i| entries[slots[i]].is_some()),
+            close_hover || hover.is_some_and(|i| entries[slots[i]].is_some()),
         );
         let e = input.wait_frame();
         let next_hover = (0..n).find(|&i| row(panel(n), i).contains(input.x, input.y));
         if next_hover != hover {
             hover = next_hover;
+            dirty = true;
+        }
+        let next_close_hover = from_setup && close_button(panel(n)).contains(input.x, input.y);
+        if next_close_hover != close_hover {
+            close_hover = next_close_hover;
             dirty = true;
         }
         let mut attempt = false;
@@ -1590,6 +1662,11 @@ fn boot_menu(ui: &Ui, translucent: bool) -> BootMenuResult {
             }
             40 => attempt = true,
             _ => {}
+        }
+        if e.click && close_hover {
+            // Same as Esc: back to Setup with edits intact.
+            cursor.hide(ui);
+            return BootMenuResult::Exit;
         }
         if e.click {
             if let Some(i) = hover {
