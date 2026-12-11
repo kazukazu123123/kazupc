@@ -1,6 +1,6 @@
 # KazuPC documentation
 
-KazuPC is a modular Rust RV64 virtual computer. KCCIOI is its firmware. No bundled operating system is currently provided. Public hardware names use the KazuPC prefix; internal Rust types use concise functional names.
+KazuPC is a modular Rust RV64 virtual computer. KCCIOI is its firmware. No bundled operating system is currently provided; guest programs live in the separate kazupc-guests project. Public hardware names use the KazuPC prefix; internal Rust types use concise functional names.
 
 - [Getting started](getting-started.md)
 - [Architecture](architecture.md)

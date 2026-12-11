@@ -3,4 +3,4 @@
 *.nvram
 *.nvram.tmp
 *.kvd
-kazupc-machine.toml
+*.kazupc
