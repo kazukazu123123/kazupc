@@ -98,6 +98,90 @@ pub fn reload() -> Result<HostConfig, String> {
     parse(&text)
 }
 
+/// Write one `[disks]` slot path back to the config file, editing
+/// only that line so other values and comments are preserved. A
+/// missing `[disks]` section or `diskN` key is added. An empty path
+/// ejects the slot. Used by the Disk menu so menu insert/eject and
+/// the config file stay in sync; `--disk` images are never written.
+pub fn write_disk(slot: usize, path: &str) -> Result<(), String> {
+    if slot >= 8 {
+        return Err(format!("disk slot must be 0..7, got {slot}"));
+    }
+    let text = match std::fs::read_to_string(CONFIG_FILE) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => DEFAULT_FILE.to_string(),
+        Err(e) => return Err(format!("{CONFIG_FILE}: {e}")),
+    };
+    let updated = set_disk_line(&text, slot, path);
+    // Validate before writing so a hand-edited broken file is not
+    // silently replaced; the edit itself must also round-trip.
+    parse(&updated)?;
+    std::fs::write(CONFIG_FILE, updated).map_err(|e| format!("{CONFIG_FILE}: {e}"))
+}
+
+fn escape_string(path: &str) -> String {
+    path.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Targeted text edit of the `disk{slot}` line inside `[disks]`.
+fn set_disk_line(text: &str, slot: usize, path: &str) -> String {
+    let key = format!("disk{slot}");
+    let value = format!("\"{}\"", escape_string(path));
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let mut section = String::new();
+    let mut disks_header: Option<usize> = None;
+    let mut disks_end = lines.len();
+    for (i, raw) in lines.iter().enumerate() {
+        let line = strip_comment(raw).trim();
+        if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            if section == "disks" {
+                disks_end = i;
+                break;
+            }
+            section = name.trim().to_string();
+            if section == "disks" {
+                disks_header = Some(i);
+            }
+            continue;
+        }
+        if section == "disks" {
+            if let Some((k, _)) = line.split_once('=') {
+                if k.trim() == key {
+                    // Replace only the value, keeping any trailing
+                    // comment on the line.
+                    let stripped = strip_comment(raw).len();
+                    let comment = if stripped < raw.len() {
+                        format!(" {}", raw[stripped..].trim())
+                    } else {
+                        String::new()
+                    };
+                    lines[i] = format!("{key} = {value}{comment}");
+                    return finish(lines);
+                }
+            }
+        }
+    }
+    match disks_header {
+        Some(_) => {
+            lines.insert(disks_end, format!("{key} = {value}"));
+        }
+        None => {
+            if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                lines.push(String::new());
+            }
+            lines.push("[disks]".into());
+            lines.push(format!("{key} = {value}"));
+        }
+    }
+    finish(lines)
+}
+
+fn finish(lines: Vec<String>) -> String {
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
 fn parse(text: &str) -> Result<HostConfig, String> {
     let mut config = HostConfig::default();
     let mut section = String::new();
@@ -242,5 +326,29 @@ mod tests {
 
         assert!(parse("[disks]\ndisk8 = \"x.kvd\"\n").is_err());
         assert!(parse("[disks]\ndisk0 = 3\n").is_err());
+    }
+
+    #[test]
+    fn write_disk_edits_only_the_target_line() {
+        let text = "# keep me\n[machine]\ncores = 2 # two\n\n[disks]\ndisk0 = \"old.kvd\" # boot\ndisk1 = \"\"\n";
+        let out = set_disk_line(text, 0, "C:\\disks\\new.kvd");
+        assert!(out.contains("# keep me"));
+        assert!(out.contains("cores = 2 # two"));
+        assert!(out.contains("disk0 = \"C:\\\\disks\\\\new.kvd\" # boot"));
+        assert_eq!(parse(&out).unwrap().disks[0], "C:\\disks\\new.kvd");
+
+        // Eject writes an empty string.
+        let out = set_disk_line(&out, 0, "");
+        assert_eq!(parse(&out).unwrap().disks[0], "");
+
+        // Missing key is added inside the existing section.
+        let out = set_disk_line(text, 5, "data.kvd");
+        assert_eq!(parse(&out).unwrap().disks[5], "data.kvd");
+        assert!(out.contains("disk1 = \"\""));
+
+        // Missing section is appended.
+        let out = set_disk_line("[machine]\ncores = 2\n", 3, "x.kvd");
+        assert_eq!(parse(&out).unwrap().disks[3], "x.kvd");
+        assert_eq!(parse(&out).unwrap().cores, 2);
     }
 }

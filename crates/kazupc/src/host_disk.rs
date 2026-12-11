@@ -1,5 +1,6 @@
+use crate::host_config;
 use kazupc::{DiskManager, MAX_DISKS, VirtualDisk};
-use muda::{MenuItem, Submenu};
+use muda::{MenuItem, PredefinedMenuItem, Submenu};
 use std::{
     path::Path,
     sync::{Arc, Mutex},
@@ -8,14 +9,64 @@ use tinyfiledialogs::{MessageBoxIcon, YesNo};
 
 pub struct HostDiskUi {
     pub manager: Arc<Mutex<DiskManager>>,
+    // Status and Eject item handles per slot, kept so they can
+    // follow the current assignment (config reloads and staged
+    // menu changes alike).
+    status_items: Vec<MenuItem>,
+    eject_items: Vec<MenuItem>,
+    labels: Vec<String>,
 }
 
 impl HostDiskUi {
     pub fn new(manager: Arc<Mutex<DiskManager>>) -> Self {
-        Self { manager }
+        Self {
+            manager,
+            status_items: Vec::new(),
+            eject_items: Vec::new(),
+            labels: Vec::new(),
+        }
     }
 
-    pub fn menu() -> Result<Submenu, String> {
+    /// Status line inside one slot submenu: the effective image
+    /// name, marked while a staged change still waits for Reset.
+    fn label(&self, slot: usize) -> String {
+        let manager = self.manager.lock().unwrap();
+        let state = match manager.effective(slot) {
+            Some(path) => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                format!("Connected ({name})")
+            }
+            None => "Not Connected".into(),
+        };
+        let pending =
+            manager.staged(slot).is_some() && manager.effective(slot) != manager.active(slot);
+        if pending {
+            format!("{state} (pending reset)")
+        } else {
+            state
+        }
+    }
+
+    /// Refresh slot labels when assignments changed, e.g. after a
+    /// config reload on reset replaced the disk manager contents.
+    pub fn sync_labels(&mut self) {
+        for slot in 0..self.status_items.len() {
+            let label = self.label(slot);
+            if self.labels.get(slot) != Some(&label) {
+                self.status_items[slot].set_text(&label);
+                if slot < self.labels.len() {
+                    self.labels[slot] = label;
+                }
+            }
+            let connected = self.manager.lock().unwrap().effective(slot).is_some();
+            self.eject_items[slot].set_enabled(connected);
+        }
+    }
+
+    pub fn menu(&mut self) -> Result<Submenu, String> {
         let menu = Submenu::new("Disk", true);
         menu.append(&MenuItem::with_id(
             "disk.create",
@@ -26,11 +77,21 @@ impl HostDiskUi {
         .map_err(|e| e.to_string())?;
         let manage = Submenu::new("Manage Disks", true);
         for slot in 0..MAX_DISKS {
+            let label = self.label(slot);
+            let status = MenuItem::with_id(format!("disk.{slot}.status"), &label, false, None);
             let insert = MenuItem::with_id(format!("disk.{slot}.insert"), "Insert...", true, None);
-            let eject = MenuItem::with_id(format!("disk.{slot}.eject"), "Eject...", true, None);
-            let sub = Submenu::with_items(format!("Disk {slot}"), true, &[&insert, &eject])
-                .map_err(|e| e.to_string())?;
+            let connected = self.manager.lock().unwrap().effective(slot).is_some();
+            let eject = MenuItem::with_id(format!("disk.{slot}.eject"), "Eject", connected, None);
+            let sub = Submenu::with_items(
+                &format!("Disk {slot}"),
+                true,
+                &[&status, &PredefinedMenuItem::separator(), &insert, &eject],
+            )
+            .map_err(|e| e.to_string())?;
             manage.append(&sub).map_err(|e| e.to_string())?;
+            self.status_items.push(status);
+            self.eject_items.push(eject);
+            self.labels.push(label);
         }
         menu.append(&manage).map_err(|e| e.to_string())?;
         Ok(menu)
@@ -139,10 +200,11 @@ impl HostDiskUi {
             .manager
             .lock()
             .unwrap()
-            .stage(slot, Some(path.as_str()));
+            .stage(slot, Some(path.as_str()))
+            .and_then(|()| host_config::write_disk(slot, &path));
         match result {
             Ok(()) => Self::message(
-                "Insert queued. Machine > Reset is required to apply it.",
+                "Insert queued and written to kazupc-machine.toml. Machine > Reset is required to apply it.",
                 false,
             ),
             Err(e) => Self::message(&e, true),
@@ -159,17 +221,22 @@ impl HostDiskUi {
         {
             return;
         }
-        let result = self.manager.lock().unwrap().stage(slot, None::<&Path>);
+        let result = self
+            .manager
+            .lock()
+            .unwrap()
+            .stage(slot, None::<&Path>)
+            .and_then(|()| host_config::write_disk(slot, ""));
         match result {
             Ok(()) => Self::message(
-                "Eject queued. Machine > Reset is required to apply it.",
+                "Eject queued and written to kazupc-machine.toml. Machine > Reset is required to apply it.",
                 false,
             ),
             Err(e) => Self::message(&e, true),
         }
     }
 
-    pub fn dispatch(&self, id: &str) {
+    pub fn dispatch(&mut self, id: &str) {
         if id == "disk.create" {
             self.create();
             return;
@@ -189,6 +256,7 @@ impl HostDiskUi {
             "eject" => self.eject(slot),
             _ => {}
         }
+        self.sync_labels();
     }
 }
 

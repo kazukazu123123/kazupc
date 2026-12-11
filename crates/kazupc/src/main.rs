@@ -758,7 +758,7 @@ impl ApplicationHandler for App {
                 )
                 .map_err(|e| e.to_string())?;
                 menu.append(&machine).map_err(|e| e.to_string())?;
-                menu.append(&HostDiskUi::menu()?)
+                menu.append(&self.disks.menu()?)
                     .map_err(|e| e.to_string())?;
                 let licenses =
                     MenuItem::with_id("help.licenses", "Third-party Licenses...", true, None);
@@ -994,6 +994,7 @@ impl ApplicationHandler for App {
         if let Some(item) = &self.running_item {
             item.set_checked(self.running_state.load(Ordering::Acquire));
         }
+        self.disks.sync_labels();
         #[cfg(windows)]
         self.sync_status_bar();
         #[cfg(windows)]
