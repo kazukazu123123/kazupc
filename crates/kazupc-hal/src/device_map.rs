@@ -286,6 +286,8 @@ pub const SYSTEM_REBOOT: u32 = 0x1;
 
 pub const SYSTEM_SHUTDOWN: u32 = 0x2;
 
+pub const SYSTEM_SUPPRESS_HELD_INPUT: u32 = 0x3;
+
 pub const STORAGE_READ: u32 = 0x1;
 
 pub const STORAGE_WRITE: u32 = 0x2;

@@ -44,3 +44,59 @@ fn guest_reset_clears_devices_and_restarts() {
     pc.tick(0);
     assert_eq!(pc.state(), State::Stopped);
 }
+
+#[test]
+fn suppress_held_input_masks_until_release_and_repress() {
+    let mut pc = KazuPC::default();
+    // System controller first: input added afterwards must still
+    // be wired up for suppression.
+    let system = pc.add_system_controller().unwrap();
+    let keyboard_handle = pc.add_keyboard().unwrap();
+    let mouse_handle = pc.add_mouse().unwrap();
+    let irq = pc.add_interrupt_controller().unwrap();
+    let keyboard = pc.device_base(DeviceClass::Keyboard).unwrap();
+    let mouse = pc.device_base(DeviceClass::Mouse).unwrap();
+    let word = |pc: &KazuPC, addr: u64| {
+        u32::from_le_bytes(pc.read_memory(addr, 4).unwrap().try_into().unwrap())
+    };
+
+    // Enter (HID 40) and the left button held, as when picking a
+    // Boot Menu entry.
+    keyboard_handle.key(40, true);
+    mouse_handle.button(0, true);
+    assert_eq!(word(&pc, keyboard + 4), 1 << 8);
+    assert_eq!(word(&pc, mouse + 8), 1);
+
+    // Handoff suppression: both read as released immediately,
+    // with no waiting for the physical release.
+    pc.write_memory(system, &3u32.to_le_bytes()).unwrap();
+    assert_eq!(word(&pc, keyboard + 4), 0);
+    assert_eq!(word(&pc, mouse + 8), 0);
+
+    // A different key pressed while Enter is still held (and
+    // suppressed) is visible normally.
+    keyboard_handle.key(4, true);
+    assert_eq!(word(&pc, keyboard), 1 << 4);
+    keyboard_handle.key(4, false);
+
+    // Acknowledging the pending input IRQ, then physically
+    // releasing the suppressed Enter/button, raises no new IRQ:
+    // nothing guest-visible changed.
+    pc.write_memory(irq + 4, &3u32.to_le_bytes()).unwrap();
+    assert_eq!(word(&pc, irq), 0);
+    keyboard_handle.key(40, false);
+    mouse_handle.button(0, false);
+    assert_eq!(word(&pc, irq), 0);
+    assert_eq!(word(&pc, keyboard + 4), 0);
+    assert_eq!(word(&pc, mouse + 8), 0);
+
+    // Pressing again after the release is visible and interrupts.
+    keyboard_handle.key(40, true);
+    mouse_handle.button(0, true);
+    assert_eq!(word(&pc, keyboard + 4), 1 << 8);
+    assert_eq!(word(&pc, mouse + 8), 1);
+    assert_eq!(word(&pc, irq), 3);
+
+    // Unknown system commands still fault.
+    assert!(pc.write_memory(system, &4u32.to_le_bytes()).is_err());
+}

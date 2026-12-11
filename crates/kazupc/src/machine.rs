@@ -77,6 +77,7 @@ pub struct KazuPC {
     device_resets: Vec<Box<dyn Fn()>>,
     input_irq: Arc<crate::InterruptSignal>,
     mouse: Option<Arc<crate::Mouse>>,
+    keyboard: Option<Arc<crate::Keyboard>>,
     timer: Option<Arc<crate::devices::timer::Timer>>,
     storage: Option<Arc<crate::StorageController>>,
     rtc: Option<Arc<crate::devices::rtc::Rtc>>,
@@ -170,6 +171,7 @@ impl KazuPC {
             config,
             input_irq: Arc::default(),
             mouse: None,
+            keyboard: None,
             timer: None,
             storage: None,
             rtc: None,
@@ -474,6 +476,12 @@ impl KazuPC {
             return Err("System controller already mapped".into());
         }
         let s = Arc::new(crate::devices::system::SystemController::default());
+        if let Some(keyboard) = &self.keyboard {
+            s.connect_keyboard(keyboard.clone());
+        }
+        if let Some(mouse) = &self.mouse {
+            s.connect_mouse(mouse.clone());
+        }
         let (_, base) = self.add_device("system", 4, s.clone())?;
         self.system = Some(s);
         Ok(base)
@@ -938,6 +946,9 @@ impl KazuPC {
         self.add_device("mouse", 36, device.clone())?;
         let reset = device.clone();
         self.device_resets.push(Box::new(move || reset.reset()));
+        if let Some(system) = &self.system {
+            system.connect_mouse(device.clone());
+        }
         self.mouse = Some(device.clone());
         self.center_mouse();
         Ok(device)
@@ -958,6 +969,10 @@ impl KazuPC {
         self.add_device("keyboard", 32, device.clone())?;
         let reset = device.clone();
         self.device_resets.push(Box::new(move || reset.reset()));
+        if let Some(system) = &self.system {
+            system.connect_keyboard(device.clone());
+        }
+        self.keyboard = Some(device.clone());
         Ok(device)
     }
 

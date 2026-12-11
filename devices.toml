@@ -276,6 +276,7 @@ gpu_alpha_blit = 3
 gpu_bitblt = 4
 system_reboot = 1
 system_shutdown = 2
+system_suppress_held_input = 3
 storage_read = 1
 storage_write = 2
 storage_flush = 3
