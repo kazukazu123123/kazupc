@@ -107,12 +107,6 @@ struct App {
     licenses: Option<(wry::WebView, Window)>,
     #[cfg(windows)]
     cpu_window: Option<(wry::WebView, Window)>,
-    // Shared context for the static-page WebViews. Declared after
-    // the WebViews so it (and its temp data directory) drops last.
-    #[cfg(windows)]
-    web_context: Option<wry::WebContext>,
-    #[cfg(windows)]
-    web_data_dir: Option<WebDataDir>,
     #[cfg(windows)]
     cpu_next_update: Instant,
     // Latest boot-hart snapshot from the worker, shown by the Windows
@@ -310,35 +304,12 @@ fn draw_one(
     b.present().map_err(|e| e.to_string())
 }
 
-/// Temp user-data directory for the WebView2 environment, removed
-/// on drop. Incognito alone does not stop WebView2 from creating
-/// its environment folder (kazupc.exe.WebView2 beside the exe);
-/// pointing the context at a temp directory keeps it out of the
-/// install folder, and incognito still keeps page data ephemeral.
-#[cfg(windows)]
-struct WebDataDir(PathBuf);
-
-#[cfg(windows)]
-impl Drop for WebDataDir {
-    fn drop(&mut self) {
-        // Best effort: WebView2 helper processes may still hold
-        // files briefly after the WebViews are dropped, so retry
-        // for a moment. A leftover temp folder is harmless.
-        for _ in 0..20 {
-            if std::fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-}
-
 /// WebView for static local pages (licenses, CPU state): incognito
-/// with a temp data directory, navigation and new windows denied,
-/// context menu and drag-and-drop suppressed.
+/// so no persistent data directory is created, navigation and new
+/// windows denied, context menu and drag-and-drop suppressed.
 #[cfg(windows)]
-fn locked_webview<'a>(html: &'a str, context: &'a mut wry::WebContext) -> wry::WebViewBuilder<'a> {
-    wry::WebViewBuilder::new_with_web_context(context)
+fn locked_webview(html: &str) -> wry::WebViewBuilder<'_> {
+    wry::WebViewBuilder::new()
         .with_incognito(true)
         .with_html(html)
         .with_navigation_handler(|url| {
@@ -402,24 +373,6 @@ impl App {
         self.last_relative = relative;
     }
 
-    /// Shared WebView context backed by a per-process temp data
-    /// directory, created on first use and removed when the app
-    /// exits (the guard field drops after the WebViews).
-    #[cfg(windows)]
-    fn web_context(&mut self) -> &mut wry::WebContext {
-        if self.web_context.is_none() {
-            let unique = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let dir = std::env::temp_dir()
-                .join(format!("kazupc-webview2-{}-{unique}", std::process::id()));
-            self.web_data_dir = Some(WebDataDir(dir.clone()));
-            self.web_context = Some(wry::WebContext::new(Some(dir)));
-        }
-        self.web_context.as_mut().unwrap()
-    }
-
     fn confirm(message: &str) -> bool {
         tinyfiledialogs::message_box_yes_no("KazuPC", message, MessageBoxIcon::Question, YesNo::No)
             == YesNo::Yes
@@ -470,7 +423,6 @@ impl App {
                 if let Some((_, window)) = &self.licenses {
                     window.focus_window();
                 } else {
-                    let context = self.web_context();
                     let result = (|| -> Result<_, String> {
                         let window = el
                             .create_window(
@@ -479,12 +431,10 @@ impl App {
                                     .with_inner_size(winit::dpi::LogicalSize::new(800, 600)),
                             )
                             .map_err(|e| e.to_string())?;
-                        let view = locked_webview(
-                            include_str!("../../../THIRD_PARTY_LICENSES.html"),
-                            context,
-                        )
-                        .build(&window)
-                        .map_err(|e| e.to_string())?;
+                        let view =
+                            locked_webview(include_str!("../../../THIRD_PARTY_LICENSES.html"))
+                                .build(&window)
+                                .map_err(|e| e.to_string())?;
                         Ok((view, window))
                     })();
                     match result {
@@ -501,7 +451,6 @@ impl App {
                 if let Some((_, window)) = &self.cpu_window {
                     window.focus_window();
                 } else {
-                    let context = self.web_context();
                     let result = (|| -> Result<_, String> {
                         let window = el
                             .create_window(
@@ -512,7 +461,6 @@ impl App {
                             .map_err(|e| e.to_string())?;
                         let view = locked_webview(
                                 "<!doctype html><meta charset=utf-8>                                 <style>body{margin:12px;background:#101418;color:#d6e2ee;                                 font:13px/1.5 Consolas,monospace}pre{margin:0}</style>                                 <pre id=s>Waiting for snapshot...</pre>",
-                                context,
                             )
                             .build(&window)
                             .map_err(|e| e.to_string())?;
@@ -1671,10 +1619,6 @@ fn main() -> Result<(), String> {
         #[cfg(windows)]
         cpu_window: None,
         #[cfg(windows)]
-        web_context: None,
-        #[cfg(windows)]
-        web_data_dir: None,
-        #[cfg(windows)]
         cpu_next_update: Instant::now(),
         cpu_state,
         crash_report,
@@ -1712,15 +1656,6 @@ fn main() -> Result<(), String> {
         error: None,
     };
     let result = event_loop.run_app(&mut app).map_err(|e| e.to_string());
-    // Drop the WebViews and their temp data directory now, while
-    // the process is still alive to clean up after WebView2.
-    #[cfg(windows)]
-    {
-        app.licenses = None;
-        app.cpu_window = None;
-        app.web_context = None;
-        app.web_data_dir = None;
-    }
     shutdown.store(true, Ordering::Release);
     worker
         .join()
