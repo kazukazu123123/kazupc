@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 mod disk_boot;
-use kccioi_ui::{Ui, release};
+use kccioi_ui::Ui;
 // The stack sits at the top of installed RAM so small-memory
 // machines boot: Metrics (0x300006000) offset 8 reports RAM bytes
 // as a u64. A zero reading falls back to the historical 128 MiB top.
@@ -114,7 +114,6 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
         widgets::{Button, CheckBox, ComboBox, ConfirmDialog, DialogResult, Sidebar},
     };
     kazupc_hal::deadline(u64::MAX);
-    release(59);
     let mut input = Input::new();
     let mut cursor = kccioi_ui::Cursor::new();
     let w = ui.display.width;
@@ -417,10 +416,8 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     combo.open = false;
                     animation.reset();
                     progress = 0;
-                    // The menu consumed the Esc press; wait for
-                    // release so setup does not see it as a
-                    // fresh exit key.
-                    release(41);
+                    // Input::new snapshots held keys, so the Esc
+                    // that left the menu is not seen again here.
                     backdrop_ready = false;
                     input = Input::new();
                     hover = hit(input.x, input.y, page, &combo, &check, progress);
@@ -643,13 +640,8 @@ fn boot_menu(ui: &Ui) -> BootMenuResult {
     // The menu draws full screen; never inherit a damage clip
     // from the setup utility.
     ui.set_clip(None);
-    release(69);
-    // Opening the menu from Setup uses Enter, which is still
-    // physically held here. A fresh Input starts with no held
-    // keys, so without waiting for release that same press is
-    // seen as a new Enter edge and boots the selected disk at
-    // once, leaving a black guest screen that ignores Esc.
-    release(40);
+    // Input::new snapshots held keys, so the Enter that opened
+    // the menu from Setup is not re-detected as a boot press.
     let mut input = Input::new();
     let mut cursor = kccioi_ui::Cursor::new();
     let w = ui.display.width;

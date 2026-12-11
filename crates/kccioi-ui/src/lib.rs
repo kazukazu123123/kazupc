@@ -229,16 +229,6 @@ impl Ui {
     }
 }
 
-pub fn release(k: usize) {
-    loop {
-        kazupc_hal::ack();
-        if !kazupc_hal::key(k) {
-            return;
-        }
-        kazupc_hal::idle()
-    }
-}
-
 pub fn wait_key(keys: &[usize], held: &mut u32) -> usize {
     loop {
         kazupc_hal::ack();
@@ -251,7 +241,7 @@ pub fn wait_key(keys: &[usize], held: &mut u32) -> usize {
         let edges = mask & !*held;
         *held = mask;
         if edges != 0 {
-            return keys[edges.trailing_zeros() as usize];
+            return KEYS[edges.trailing_zeros() as usize];
         }
         kazupc_hal::idle()
     }
@@ -277,13 +267,33 @@ pub struct Input {
     held: u64,
 }
 
+/// Keys reported as press edges in `Event::key`.
+const KEYS: [usize; 46] = [
+    82, 81, 80, 79, 40, 41, 43, 42, 76, 44, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+    19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
+];
+
+fn held_mask() -> u64 {
+    let mut mask = 0u64;
+    for (i, k) in KEYS.iter().enumerate() {
+        if kazupc_hal::key(*k) {
+            mask |= 1 << i;
+        }
+    }
+    mask
+}
+
 impl Input {
     pub fn new() -> Self {
         Self {
             x: kazupc_hal::mouse(0) as i32,
             y: kazupc_hal::mouse(4) as i32,
             down: kazupc_hal::mouse(8) & 1 != 0,
-            held: 0,
+            // Snapshot keys already down so the press that opened
+            // this screen (e.g. Enter into the boot menu) is not
+            // re-detected as a fresh edge. New presses still
+            // edge-trigger at the moment they are pressed.
+            held: held_mask(),
         }
     }
 
@@ -305,11 +315,6 @@ impl Input {
 
     fn wait_inner(&mut self, deadline: u64, vsync: bool) -> Event {
         kazupc_hal::deadline(deadline);
-        let keys = [
-            82, 81, 80, 79, 40, 41, 43, 42, 76, 44, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
-            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38,
-            39,
-        ];
         loop {
             let frame = vsync && kazupc_hal::pending() & 8 != 0;
             kazupc_hal::ack();
@@ -333,12 +338,7 @@ impl Input {
             self.x = x;
             self.y = y;
             self.down = down;
-            let mut mask = 0u64;
-            for (i, k) in keys.iter().enumerate() {
-                if kazupc_hal::key(*k) {
-                    mask |= 1 << i
-                }
-            }
+            let mask = held_mask();
             let edges = mask & !self.held;
             self.held = mask;
             if frame
@@ -353,7 +353,7 @@ impl Input {
                     key: if edges == 0 {
                         0
                     } else {
-                        keys[edges.trailing_zeros() as usize]
+                        KEYS[edges.trailing_zeros() as usize]
                     },
                     click,
                     wheel,
