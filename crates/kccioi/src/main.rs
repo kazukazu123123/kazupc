@@ -367,7 +367,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                 if x_diff.abs() <= 128 {
                     row_x[*slot as usize] = x_target;
                 } else {
-                    let step = (i64::from(x_diff) * dt as i64 / (dt as i64 + 140_000)) as i32;
+                    let step = (i64::from(x_diff) * dt as i64 / (dt as i64 + 35_000)) as i32;
                     row_x[*slot as usize] += if step == 0 { x_diff.signum() } else { step };
                     rows_moving = true;
                 }
@@ -379,7 +379,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                 if diff.abs() <= 128 {
                     row_y[*slot as usize] = target;
                 } else {
-                    let step = (i64::from(diff) * dt as i64 / (dt as i64 + 140_000)) as i32;
+                    let step = (i64::from(diff) * dt as i64 / (dt as i64 + 35_000)) as i32;
                     row_y[*slot as usize] += if step == 0 { diff.signum() } else { step };
                     rows_moving = true;
                 }
@@ -394,7 +394,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                 devices_h = target;
                 devices_moving = false;
             } else {
-                let step = (i64::from(diff) * dt as i64 / (dt as i64 + 140_000)) as i32;
+                let step = (i64::from(diff) * dt as i64 / (dt as i64 + 35_000)) as i32;
                 devices_h += if step == 0 { diff.signum() } else { step };
                 devices_moving = true;
             }
