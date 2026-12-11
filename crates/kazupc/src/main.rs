@@ -25,6 +25,10 @@ use winit::{
     window::{CursorGrabMode, Window, WindowId},
 };
 const STATUS_BAR_HEIGHT: u32 = if cfg!(windows) { 22 } else { 0 };
+// The Win32 menu bar eats into the requested inner height, so the
+// window must be taller by this much for the guest frame to map
+// dot-by-dot instead of being scaled down by the menu height.
+const MENU_BAR_HEIGHT: u32 = if cfg!(windows) { 20 } else { 0 };
 #[cfg(windows)]
 fn fmt_mips(v: f64) -> String {
     if v >= 100.0 {
@@ -472,7 +476,11 @@ impl App {
                     // the status bar, as at creation).
                     if let Some((_, width, height, _)) = frame {
                         if frame_dims[index].is_some_and(|dims| dims != (*width, *height)) {
-                            let bar = if index == 0 { STATUS_BAR_HEIGHT } else { 0 };
+                            let bar = if index == 0 {
+                                STATUS_BAR_HEIGHT + MENU_BAR_HEIGHT
+                            } else {
+                                0
+                            };
                             let _ = windows[index].request_inner_size(
                                 winit::dpi::PhysicalSize::new(*width, height + bar),
                             );
@@ -581,7 +589,12 @@ impl ApplicationHandler for App {
                             )
                             .with_inner_size(winit::dpi::PhysicalSize::new(
                                 display.width,
-                                display.height + if index == 0 { STATUS_BAR_HEIGHT } else { 0 },
+                                display.height
+                                    + if index == 0 {
+                                        STATUS_BAR_HEIGHT + MENU_BAR_HEIGHT
+                                    } else {
+                                        0
+                                    },
                             )),
                     )
                     .map_err(|e| e.to_string())?,
