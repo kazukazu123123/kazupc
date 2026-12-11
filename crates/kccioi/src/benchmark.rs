@@ -9,6 +9,8 @@ const SAMPLE_US: u64 = 5_000_000;
 const ESCAPE: usize = 41;
 const ITERATIONS: u64 = 4096;
 const BATCH_INSTRUCTIONS: u64 = ITERATIONS * 4;
+pub const MIN_WIDTH: i32 = 320;
+pub const MIN_HEIGHT: i32 = 156;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Workload {
@@ -133,18 +135,29 @@ impl Write for Text {
     }
 }
 
-fn draw(ui: &Ui, samples: &[Option<Sample>], running: Option<Workload>) {
+fn draw(ui: &Ui, samples: &[Option<Sample>], running: Option<Workload>) -> i32 {
     let w = ui.display.width;
     let h = ui.display.height;
+    let compact = h < 222;
+    let (row_top, row_step) = if compact { (38, 25) } else { (84, 32) };
     ui.rect(0, 0, w, h, theme::BACKGROUND);
-    ui.rect(0, 0, w, 42, 0xff333333);
-    ui.text_fit(20, 13, "Test bench", theme::WHITE, w - 40);
-    ui.text_fit(20, 56, "Hart 0 wall-clock throughput", theme::TEXT, w - 40);
-    let value_x = (w / 3).max(104);
+    ui.rect(0, 0, w, if compact { 30 } else { 42 }, 0xff333333);
+    ui.text_fit(
+        20,
+        if compact { 7 } else { 13 },
+        "Test bench",
+        theme::WHITE,
+        w - 40,
+    );
+    if !compact {
+        ui.text_fit(20, 56, "Hart 0 wall-clock throughput", theme::TEXT, w - 40);
+    }
+    let value_x = (w / 3).max(112);
     for (i, (workload, sample)) in Workload::ALL.into_iter().zip(samples).enumerate() {
-        let y = 84 + i as i32 * 32;
-        ui.rect(20, y, w - 40, 30, theme::PANEL);
-        ui.text_fit(28, y + 7, workload.label(), theme::TEXT, value_x - 36);
+        let y = row_top + i as i32 * row_step;
+        let text_y = y + (row_step - 18) / 2;
+        ui.rect(20, y, w - 40, row_step - 2, theme::PANEL);
+        ui.text_fit(28, text_y, workload.label(), theme::TEXT, value_x - 36);
         let mut text = Text::new();
         let value = match sample {
             Some(sample) => {
@@ -162,8 +175,9 @@ fn draw(ui: &Ui, samples: &[Option<Sample>], running: Option<Workload>) {
             None if running == Some(workload) => "Running...",
             None => "-",
         };
-        ui.text_fit(value_x, y + 7, value, theme::TEXT, w - value_x - 28);
+        ui.text_fit(value_x, text_y, value, theme::TEXT, w - value_x - 28);
     }
+    row_top + Workload::ALL.len() as i32 * row_step + 12
 }
 
 pub fn show(ui: &Ui) {
@@ -176,8 +190,14 @@ pub fn show(ui: &Ui) {
     let escape_word = kazupc_hal::find(CLASS_KEYBOARD).map(|base| base + 4 * (ESCAPE / 32));
     let mut samples = [None; Workload::ALL.len()];
     for (i, workload) in Workload::ALL.into_iter().enumerate() {
-        draw(ui, &samples, Some(workload));
-        ui.text_fit(20, 188, "Esc: Cancel", theme::TEXT, ui.display.width - 40);
+        let footer_y = draw(ui, &samples, Some(workload));
+        ui.text_fit(
+            20,
+            footer_y - 4,
+            "Esc: Cancel",
+            theme::TEXT,
+            ui.display.width - 40,
+        );
         kazupc_hal::present();
         let Some(sample) = workload.measure(timer, escape_word) else {
             return;
@@ -185,9 +205,9 @@ pub fn show(ui: &Ui) {
         samples[i] = Some(sample);
     }
 
-    draw(ui, &samples, None);
+    let footer_y = draw(ui, &samples, None);
     let back = Button {
-        bounds: Rect::new(20, 192, 112, 30),
+        bounds: Rect::new(20, footer_y, 112, 30),
         label: "Back",
     };
     let mut input = Input::new();

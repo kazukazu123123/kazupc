@@ -5,7 +5,6 @@ use std::{
 };
 
 const WIDTH: i32 = 640;
-const HEIGHT: i32 = 480;
 
 fn address(vram: u64, x: i32, y: i32) -> u64 {
     vram + ((y * WIDTH + x) * 4) as u64
@@ -18,7 +17,8 @@ fn pixel(pc: &KazuPC, vram: u64, x: i32, y: i32) -> [u8; 3] {
 }
 
 fn run_until(pc: &mut KazuPC, description: &str, done: impl Fn(&KazuPC) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(8);
+    // The benchmark runs three five-second workloads before showing Back.
+    let deadline = Instant::now() + Duration::from_secs(25);
     while Instant::now() < deadline && pc.state() == State::Running {
         if done(pc) {
             return;
@@ -36,6 +36,20 @@ fn run_until(pc: &mut KazuPC, description: &str, done: impl Fn(&KazuPC) -> bool)
 
 #[test]
 fn setup_test_bench_runs_each_workload_and_returns_to_setup() {
+    exercise_test_bench(480, (8, 378), [84, 116, 148], 192);
+}
+
+#[test]
+fn short_setup_keeps_system_and_benchmark_back_clickable() {
+    exercise_test_bench(188, (520, 6), [38, 63, 88], 125);
+}
+
+fn exercise_test_bench(
+    height: u32,
+    (button_x, button_y): (i32, i32),
+    result_rows: [i32; 3],
+    back_y: i32,
+) {
     let ram_size = 2 * 1024 * 1024;
     let mut pc = KazuPC::new(KazuPCConfig {
         ram_size,
@@ -45,7 +59,7 @@ fn setup_test_bench_runs_each_workload_and_returns_to_setup() {
     let display = pc
         .add_display(DisplayConfig {
             width: WIDTH as u32,
-            height: HEIGHT as u32,
+            height,
             refresh_rate: 60,
         })
         .unwrap();
@@ -66,29 +80,42 @@ fn setup_test_bench_runs_each_workload_and_returns_to_setup() {
     )
     .unwrap();
 
-    let button_y = HEIGHT - 28 - 38 - 36;
     let panel = [0xd0, 0xd5, 0xd5];
+    let compact = height == 188;
     keyboard.key(59, true); // F2
     pc.start();
     run_until(&mut pc, "the Test bench button", |pc| {
-        pixel(pc, vram, 9, button_y + 1) == panel
+        pixel(pc, vram, button_x + 1, button_y + 1) == panel
     });
     keyboard.key(59, false);
 
+    if compact {
+        mouse.position(24, 100, 0);
+        mouse.button(0, true);
+        run_until(&mut pc, "System after clicking its sidebar row", |pc| {
+            pixel(pc, vram, 9, 51) == panel && pixel(pc, vram, 9, 87) == [0x55; 3]
+        });
+        mouse.button(0, false);
+        mouse.position(120, 126, 0);
+        run_until(&mut pc, "System after releasing the mouse button", |pc| {
+            pixel(pc, vram, 9, 87) == [0x45; 3]
+        });
+    }
+
     let steps_before = pc.total_steps();
-    mouse.position(20, button_y + 13, 0);
+    mouse.position(button_x + 12, button_y + 13, 0);
     mouse.button(0, true);
     run_until(&mut pc, "benchmark results", |pc| {
         // Back is only rendered once all three measurements finish.
-        pixel(pc, vram, 21, 193) == [0x45; 3]
+        pixel(pc, vram, 21, back_y + 1) == [0x45; 3]
     });
     assert!(pc.total_steps() - steps_before >= 3 * 4096 * 4);
     mouse.button(0, false);
 
-    for y in [84, 116, 148] {
+    for y in result_rows {
         let text_x = WIDTH / 3;
         assert!(
-            (y + 7..y + 24).any(|line| {
+            (y + 7..y + 21).any(|line| {
                 pc.read_memory(address(vram, text_x, line), 144 * 4)
                     .unwrap()
                     .chunks_exact(4)
@@ -98,22 +125,40 @@ fn setup_test_bench_runs_each_workload_and_returns_to_setup() {
         );
     }
 
-    mouse.position(600, 440, 0);
-    keyboard.key(40, true); // Enter activates Back.
+    if compact {
+        mouse.position(28, back_y + 8, 0);
+        run_until(&mut pc, "Back after moving the pointer onto it", |pc| {
+            pixel(pc, vram, 21, back_y + 1) == [0x66; 3]
+        });
+        mouse.button(0, true);
+    } else {
+        mouse.position(600, 440, 0);
+        keyboard.key(40, true); // Enter activates Back.
+    }
     run_until(&mut pc, "Setup after closing benchmark results", |pc| {
-        pixel(pc, vram, 9, button_y + 1) == [0x45; 3]
+        pixel(pc, vram, button_x + 1, button_y + 1) == [0x45; 3]
     });
 
     keyboard.key(40, false);
-    mouse.position(20, button_y + 13, 0);
+    mouse.button(0, false);
+    mouse.position(button_x + 12, button_y + 13, 0);
+    run_until(
+        &mut pc,
+        "Test bench after moving the pointer onto it",
+        |pc| pixel(pc, vram, button_x + 1, button_y + 1) == [0x66; 3],
+    );
     mouse.button(0, true);
     run_until(&mut pc, "benchmark after reopening", |pc| {
-        pixel(pc, vram, WIDTH / 3, 85) == panel
+        pixel(pc, vram, WIDTH / 3, result_rows[0] + 1) == panel
     });
     keyboard.key(41, true); // Esc cancels through the cached keyboard BAR.
     mouse.button(0, false);
-    mouse.position(600, 440, 0);
+    mouse.position(600, height as i32 - 40, 0);
     run_until(&mut pc, "Setup after cancelling benchmark", |pc| {
-        pixel(pc, vram, 9, button_y + 1) == [0x45; 3]
+        pixel(pc, vram, button_x + 1, button_y + 1) == [0x45; 3]
     });
+
+    if compact {
+        assert_eq!(pixel(&pc, vram, 9, 87), [0x66; 3]);
+    }
 }
