@@ -265,6 +265,29 @@ pub struct Input {
     pub y: i32,
     down: bool,
     held: u64,
+    /// Key currently auto-repeating, 0 for none. The host only
+    /// reports held state, so repeat is synthesized here: a fresh
+    /// press of a repeatable key arms this, and `wait_inner`
+    /// re-emits the key edge every `REPEAT_INTERVAL` after an
+    /// initial `REPEAT_DELAY`. Keys already held when the Input
+    /// was created (snapshot) never repeat until released and
+    /// pressed again.
+    repeat_key: usize,
+    /// Timer value (microseconds) of the next repeat emission.
+    repeat_at: u64,
+}
+
+/// Initial delay before key repeat starts, in microseconds.
+const REPEAT_DELAY: u64 = 400_000;
+/// Interval between repeat emissions, in microseconds.
+const REPEAT_INTERVAL: u64 = 50_000;
+
+/// Keys that auto-repeat while held: arrows, Tab, Backspace and
+/// Delete. Enter, Esc and Space are excluded because they
+/// activate or toggle controls; repeating them would fire the
+/// action over and over.
+fn repeatable(key: usize) -> bool {
+    matches!(key, 82 | 81 | 80 | 79 | 43 | 42 | 76)
 }
 
 /// Keys reported as press edges in `Event::key`.
@@ -294,6 +317,8 @@ impl Input {
             // re-detected as a fresh edge. New presses still
             // edge-trigger at the moment they are pressed.
             held: held_mask(),
+            repeat_key: 0,
+            repeat_at: 0,
         }
     }
 
@@ -314,8 +339,15 @@ impl Input {
     }
 
     fn wait_inner(&mut self, deadline: u64, vsync: bool) -> Event {
-        kazupc_hal::deadline(deadline);
         loop {
+            // Wake at whichever comes first: the caller's deadline
+            // or the next key-repeat emission.
+            let wake = if self.repeat_key != 0 {
+                deadline.min(self.repeat_at)
+            } else {
+                deadline
+            };
+            kazupc_hal::deadline(wake);
             let frame = vsync && kazupc_hal::pending() & 8 != 0;
             kazupc_hal::ack();
             // The firmware UI lives on display 0: pointer input over
@@ -341,20 +373,45 @@ impl Input {
             let mask = held_mask();
             let edges = mask & !self.held;
             self.held = mask;
+            let now = kazupc_hal::timer();
+            let mut key = 0;
+            if edges != 0 {
+                key = KEYS[edges.trailing_zeros() as usize];
+                // The most recent press owns repeat. Pressing a
+                // non-repeatable key stops any repeat in progress.
+                if repeatable(key) {
+                    self.repeat_key = key;
+                    self.repeat_at = now.saturating_add(REPEAT_DELAY);
+                } else {
+                    self.repeat_key = 0;
+                }
+            } else if self.repeat_key != 0 {
+                let held = KEYS
+                    .iter()
+                    .position(|&k| k == self.repeat_key)
+                    .is_some_and(|i| mask & (1 << i) != 0);
+                if !held {
+                    self.repeat_key = 0;
+                } else if now >= self.repeat_at {
+                    key = self.repeat_key;
+                    // Advance on the repeat grid, skipping missed
+                    // slots instead of bursting to catch up.
+                    self.repeat_at = self.repeat_at.saturating_add(REPEAT_INTERVAL);
+                    if self.repeat_at <= now {
+                        self.repeat_at = now.saturating_add(REPEAT_INTERVAL);
+                    }
+                }
+            }
             if frame
                 || moved
                 || changed
                 || wheel != 0
-                || edges != 0
-                || (deadline != u64::MAX && kazupc_hal::timer() >= deadline)
+                || key != 0
+                || (deadline != u64::MAX && now >= deadline)
             {
                 kazupc_hal::deadline(u64::MAX);
                 return Event {
-                    key: if edges == 0 {
-                        0
-                    } else {
-                        KEYS[edges.trailing_zeros() as usize]
-                    },
+                    key,
                     click,
                     wheel,
                     down,
