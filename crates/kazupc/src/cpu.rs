@@ -1,5 +1,6 @@
+use rsemu_core::Width;
 use rsemu_core::exec::{Exit, ExitReason};
-use rsemu_core::space::{AddressSpace, MemAttrs};
+use rsemu_core::space::{AccessCache, AddressSpace, MemAttrs};
 use std::sync::{Arc, Mutex};
 
 /// Point-in-time view of a hart for the CPU State window: integer
@@ -30,6 +31,9 @@ pub struct Cpu {
 struct BriskCore {
     hart: brisk::Hart,
     space: Arc<AddressSpace>,
+    ram_size: u64,
+    /// Retains resolved RAM mappings across execution slices.
+    accesses: AccessCache,
     /// Host-driven interrupt pending mask, in mip bit positions.
     /// The machine asserts/deasserts individual lines; brisk takes a
     /// whole replacement mask, so the current state is tracked here.
@@ -42,7 +46,12 @@ struct BriskCore {
 /// lives in an rsemu `RamStore` whose cells are interior-mutable and
 /// shared with sibling harts and DMA devices (storage, GPU) through the
 /// same `AddressSpace`, so handing brisk a `&mut [u8]` over it would be
-/// unsound. All accesses go through `read_bytes`/`write_bytes` instead.
+/// unsound. Fixed-width accesses into little-endian system RAM use a
+/// per-hart access cache backed by the shared address space. The cache
+/// holds mappings and still reads current RAM contents. Writes keep
+/// address-space monitoring and dirty-page tracking. Other regions keep
+/// the byte-access path, including MMIO callbacks and accesses that
+/// straddle the end of RAM.
 ///
 /// Known semantic gaps, documented in docs/architecture.md: brisk's
 /// bus trait does not distinguish instruction fetch from data reads,
@@ -52,30 +61,49 @@ struct BriskCore {
 /// guaranteed; and exceptions vector into the guest when a trap
 /// vector is installed, surfacing to the machine only when the
 /// guest has no handler.
-struct SpaceBus<'a>(&'a AddressSpace);
+struct SpaceBus<'a> {
+    space: &'a AddressSpace,
+    accesses: &'a mut AccessCache,
+    ram_size: u64,
+}
+
+impl SpaceBus<'_> {
+    fn in_ram(&self, addr: u64, size: u8) -> bool {
+        // Machine maps the permanent system RAM region starting at zero.
+        addr.checked_add(u64::from(size))
+            .is_some_and(|end| end <= self.ram_size)
+    }
+}
 
 impl brisk::Bus for SpaceBus<'_> {
     fn read(&mut self, addr: u64, size: u8) -> Result<u64, brisk::BusError> {
+        let attrs = MemAttrs::default().with_secure(true).with_privileged(true);
+        let width = Width::from_bytes(u64::from(size)).ok_or(brisk::BusError::AccessFault)?;
+        if self.in_ram(addr, size) {
+            return self
+                .accesses
+                .load(self.space, addr, width, attrs)
+                .map_err(|_| brisk::BusError::AccessFault);
+        }
         let mut buf = [0u8; 8];
-        let dst = &mut buf[..size as usize];
-        self.0
-            .read_bytes(
-                addr,
-                dst,
-                MemAttrs::default().with_secure(true).with_privileged(true),
-            )
+        self.space
+            .read_bytes(addr, &mut buf[..size as usize], attrs)
             .map_err(|_| brisk::BusError::AccessFault)?;
         Ok(u64::from_le_bytes(buf))
     }
 
     fn write(&mut self, addr: u64, size: u8, value: u64) -> Result<(), brisk::BusError> {
+        let attrs = MemAttrs::default().with_secure(true).with_privileged(true);
+        let width = Width::from_bytes(u64::from(size)).ok_or(brisk::BusError::AccessFault)?;
+        if self.in_ram(addr, size) {
+            return self
+                .accesses
+                .write(self.space, addr, width, value, attrs)
+                .map_err(|_| brisk::BusError::AccessFault);
+        }
         let buf = value.to_le_bytes();
-        self.0
-            .write_bytes(
-                addr,
-                &buf[..size as usize],
-                MemAttrs::default().with_secure(true).with_privileged(true),
-            )
+        self.space
+            .write_bytes(addr, &buf[..size as usize], attrs)
             .map_err(|_| brisk::BusError::AccessFault)
     }
 }
@@ -87,11 +115,13 @@ pub struct RunResult {
 }
 
 impl Cpu {
-    pub fn new(space: Arc<AddressSpace>, reset_vector: u64, id: u64) -> Self {
+    pub fn new(space: Arc<AddressSpace>, reset_vector: u64, id: u64, ram_size: u64) -> Self {
         Self {
             core: Mutex::new(BriskCore {
                 hart: brisk::Hart::with_config(id, reset_vector, brisk::Config::rv64gc()),
                 space,
+                ram_size,
+                accesses: AccessCache::new(),
                 irq_mask: 0,
             }),
         }
@@ -132,8 +162,21 @@ impl Cpu {
 
     pub fn run(&self, max_steps: usize) -> RunResult {
         let mut core = self.core.lock().unwrap();
-        let BriskCore { hart, space, .. } = &mut *core;
-        let result = hart.run(&mut SpaceBus(space), max_steps as u64);
+        let BriskCore {
+            hart,
+            space,
+            ram_size,
+            accesses,
+            ..
+        } = &mut *core;
+        let result = hart.run(
+            &mut SpaceBus {
+                space,
+                ram_size: *ram_size,
+                accesses,
+            },
+            max_steps as u64,
+        );
         // Map brisk exits onto the rsemu-core exit shape the machine
         // consumes. `Wfi` is not an exit at this layer: the machine
         // polls `is_waiting`. Ecall/ebreak/trap only surface from

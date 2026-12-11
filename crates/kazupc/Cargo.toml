@@ -93,3 +93,7 @@ path = "../../tests/bus_records.rs"
 [[test]]
 name = "audio"
 path = "../../tests/audio.rs"
+
+[[test]]
+name = "firmware_benchmark"
+path = "../../tests/firmware_benchmark.rs"

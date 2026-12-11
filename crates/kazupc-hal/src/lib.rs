@@ -213,16 +213,22 @@ pub fn device_count() -> usize {
     }
 }
 
+fn record_address(index: usize) -> Option<usize> {
+    (index < device_count())
+        .then(|| BUS + BUS_HEADER_SIZE as usize + index * BUS_RECORD_SIZE as usize)
+}
+
+fn record_base(address: usize) -> u64 {
+    read(address + 16) as u64 | ((read(address + 20) as u64) << 32)
+}
+
 pub fn device(i: usize) -> Option<Device> {
-    if i >= device_count() {
-        return None;
-    }
-    let a = BUS + BUS_HEADER_SIZE as usize + i * BUS_RECORD_SIZE as usize;
+    let a = record_address(i)?;
     Some(Device {
         id: read(a),
         class: read(a + 4),
         irq: read(a + 12),
-        base: read(a + 16) as u64 | ((read(a + 20) as u64) << 32),
+        base: record_base(a),
         size: read(a + 24) as u64 | ((read(a + 28) as u64) << 32),
         uuid: read_bytes(a + BUS_UUID_OFFSET as usize),
         name: read_bytes(a + BUS_NAME_OFFSET as usize),
@@ -232,9 +238,9 @@ pub fn device(i: usize) -> Option<Device> {
 
 pub fn find(class: u32) -> Option<usize> {
     (0..device_count())
-        .filter_map(device)
-        .find(|d| d.class == class)
-        .map(|d| d.base as usize)
+        .filter_map(record_address)
+        .find(|&address| read(address + 4) == class)
+        .map(|address| record_base(address) as usize)
 }
 
 /// First device with this stable device-type UUID, if present.
