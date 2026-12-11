@@ -30,6 +30,16 @@ pub fn ack() {
         write(a + 4, read(a))
     }
 }
+/// Pending interrupt bits (mouse 0, keyboard 1, storage 2,
+/// vsync 3 + display index).
+pub fn pending() -> u32 {
+    find(4).map_or(0, read)
+}
+pub fn ack_mask(mask: u32) {
+    if let Some(a) = find(4) {
+        write(a + 4, mask)
+    }
+}
 pub fn idle() {
     #[cfg(target_arch = "riscv64")]
     unsafe {

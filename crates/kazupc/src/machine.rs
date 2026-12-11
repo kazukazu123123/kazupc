@@ -1,4 +1,4 @@
-use crate::devices::display::{Display, DisplayConfig, DisplayId, DisplayInfo, Frame};
+use crate::devices::display::{Display, DisplayConfig, DisplayId, DisplayInfo, Frame, mode_len};
 use crate::{
     cpu::Cpu,
     devices::{console::Console, ram::Ram},
@@ -9,7 +9,7 @@ use rsemu_core::{
 };
 use std::collections::BTreeMap;
 use std::{
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -78,12 +78,14 @@ pub struct KazuPC {
     steps: usize,
     cycles: u64,
     speed: u64,
+    exec_time: Duration,
     started: Vec<Handler<()>>,
     stopped: Vec<Handler<StoppedEvent>>,
     paused: Vec<Handler<()>>,
     resumed: Vec<Handler<()>>,
     reset_handlers: Vec<Handler<()>>,
     exceptions: Vec<Handler<Exit>>,
+    last_exit: Option<Exit>,
 }
 impl Default for KazuPC {
     fn default() -> Self {
@@ -148,7 +150,7 @@ impl KazuPC {
             input_irq: Arc::default(),
             timer: None,
             storage: None,
-            cpu: Cpu::new(space.clone(), RAM_BASE),
+            cpu: Cpu::new(space.clone(), RAM_BASE, 0),
             reset_vector: RAM_BASE,
             system: None,
             bus,
@@ -159,12 +161,14 @@ impl KazuPC {
             steps: 0,
             cycles: 0,
             speed: config.speed,
+            exec_time: Duration::ZERO,
             started: vec![],
             stopped: vec![],
             paused: vec![],
             resumed: vec![],
             reset_handlers: vec![],
             exceptions: vec![],
+            last_exit: None,
         })
     }
     pub fn install_firmware(&mut self, address: u64, bytes: &[u8]) -> Result<(), String> {
@@ -184,7 +188,7 @@ impl KazuPC {
             )
             .map_err(|e| format!("{e:?}"))?;
         self.reset_vector = address;
-        self.cpu = Cpu::new(self.space.clone(), address);
+        self.cpu = Cpu::new(self.space.clone(), address, 0);
         Ok(())
     }
     pub fn core_count(&self) -> u32 {
@@ -252,6 +256,7 @@ impl KazuPC {
         }
         self.steps = 0;
         self.cycles = 0;
+        self.last_exit = None;
         self.state = State::Running;
         self.smp.enable(true);
         for f in &mut self.started {
@@ -306,7 +311,7 @@ impl KazuPC {
     pub fn reset(&mut self) {
         self.stop();
         self.smp.reset();
-        self.cpu = Cpu::new(self.space.clone(), self.reset_vector);
+        self.cpu = Cpu::new(self.space.clone(), self.reset_vector, 0);
         for reset in &self.device_resets {
             reset();
         }
@@ -318,24 +323,25 @@ impl KazuPC {
             s.take();
         }
         for d in self.displays.values_mut() {
-            let pixels = vec![0; d.len];
+            let (width, height) = *d.mode.lock().unwrap();
+            // Clear the active mode only; the rest of the VRAM
+            // capacity is not scanned out and may sit next to
+            // other device mappings in small test layouts.
+            let pixels = vec![0; mode_len((width, height))];
             self.space
                 .write_bytes(d.info.vram_addr, &pixels, MemAttrs::DEBUG)
                 .expect("mapped VRAM");
             if let Some((_, p, last)) = &mut d.present {
-                p.reset_cursor();
-                let mut f = p.front.lock().unwrap();
-                f.0 = f.0.wrapping_add(1);
-                f.1.fill(0);
-                *last = f.0;
+                *last = p.reset();
             }
-            d.last_frame = Some(Instant::now());
+            d.last_capture = None;
+            d.next_vsync = None;
             let frame = Frame {
                 display_id: d.info.id,
                 generation: d.info.generation,
-                width: d.info.width,
-                height: d.info.height,
-                pixels,
+                width,
+                height,
+                pixels: vec![0; mode_len((width, height))],
             };
             for f in &mut self.frame_handlers {
                 f(&frame);
@@ -354,9 +360,26 @@ impl KazuPC {
     pub fn speed(&self) -> u64 {
         self.speed
     }
+    /// Host time spent executing guest code since the last call,
+    /// excluding speed-limit pacing sleeps.
+    pub fn take_exec_time(&mut self) -> Duration {
+        std::mem::take(&mut self.exec_time)
+    }
+    /// Total guest steps executed since the last reset.
+    pub fn total_steps(&self) -> usize {
+        self.steps
+    }
     /// Execute a cooperative slice; does not stop on slice exhaustion.
     pub fn is_waiting(&self) -> bool {
         self.cpu.is_waiting()
+    }
+    /// Snapshot of the boot hart for the CPU State window.
+    pub fn cpu_snapshot(&self) -> crate::CpuSnapshot {
+        self.cpu.snapshot()
+    }
+    /// The CPU exit that stopped the machine, if any. Cleared on start.
+    pub fn last_exit(&self) -> Option<Exit> {
+        self.last_exit
     }
     pub(crate) fn set_interrupt(&self, mask: u64, asserted: bool) {
         self.cpu.set_interrupt(mask, asserted);
@@ -401,13 +424,51 @@ impl KazuPC {
         self.device_resets.push(Box::new(move || reset.reset()));
         Ok(c)
     }
+    /// Vblank: flip each display's queued frame to scanout, then
+    /// raise its vsync IRQ bit (8 << display index) on the refresh
+    /// grid. Guests pace animation by waiting for this interrupt
+    /// instead of running their own timer, and a guest waking on
+    /// vsync sees its previous frame already on screen.
+    fn service_vsync(&mut self) {
+        let now = Instant::now();
+        for (index, d) in self.displays.values_mut().enumerate() {
+            let interval = Duration::from_secs_f64(1.0 / f64::from(d.info.refresh_rate));
+            let mut deadline = d.next_vsync.unwrap_or(now + interval);
+            if now >= deadline {
+                if let Some((_, p, _)) = &d.present {
+                    p.flip();
+                }
+                self.input_irq.notify(8 << index);
+                while deadline <= now {
+                    deadline += interval;
+                }
+            }
+            d.next_vsync = Some(deadline);
+        }
+    }
     pub fn wait_for_work(&self, limit: Duration) {
+        let vsync = self
+            .displays
+            .values()
+            .filter_map(|d| d.next_vsync)
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+            .min();
         let timeout = self
             .timer
             .as_ref()
             .map(|t| Duration::from_micros(t.remaining()))
             .unwrap_or(limit)
-            .min(limit);
+            .min(limit)
+            .min(vsync.unwrap_or(limit));
+        // An expired timer the guest ignores (wfi with MTIE clear)
+        // would otherwise make the worker spin at full CPU: the
+        // deadline is already visible to the guest, so a short wait
+        // only paces the host loop. Input still wakes it instantly.
+        let timeout = if timeout.is_zero() {
+            Duration::from_millis(2)
+        } else {
+            timeout
+        };
         self.input_irq.wait(timeout);
     }
     pub fn tick(&mut self, max_steps: usize) {
@@ -417,6 +478,7 @@ impl KazuPC {
         if let Some(storage) = &self.storage {
             storage.service();
         }
+        self.service_vsync();
         let input = self.input_irq.pending();
         let timer = self.timer.as_ref().is_some_and(|t| t.remaining() == 0);
         self.set_interrupt(1 << 11, input);
@@ -442,6 +504,7 @@ impl KazuPC {
         }
         self.steps = self.steps.saturating_add(result.steps);
         self.cycles = self.cycles.saturating_add(result.cycles);
+        self.exec_time += begin.elapsed();
         if self.speed != 0 {
             let target = Duration::from_secs_f64(result.steps as f64 / self.speed as f64);
             if let Some(wait) = target.checked_sub(begin.elapsed()) {
@@ -452,6 +515,7 @@ impl KazuPC {
             for f in &mut self.exceptions {
                 f(&exit);
             }
+            self.last_exit = Some(exit);
             self.finish(StopReason::CpuExit(exit));
         }
     }
@@ -480,20 +544,6 @@ impl KazuPC {
     }
     pub fn write_memory(&self, address: u64, data: &[u8]) -> MemResult {
         self.space.write_bytes(address, data, MemAttrs::DEBUG)
-    }
-    pub fn load_binary(&self, data: &[u8]) -> Result<(), String> {
-        if self.state != State::Stopped {
-            return Err("Stop CPU before loading".into());
-        }
-        if data.is_empty() || data.len() as u64 > self.config.ram_size {
-            return Err("Invalid binary size".into());
-        }
-        self.write_memory(RAM_BASE, data)
-            .map_err(|e| format!("{e:?}"))?;
-        self.bus
-            .bootable
-            .store(true, std::sync::atomic::Ordering::Release);
-        Ok(())
     }
     pub fn load_program(&self, program: &[u32]) -> MemResult {
         let data: Vec<u8> = program.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -529,9 +579,11 @@ impl KazuPC {
             id,
             Display {
                 info,
+                mode: Arc::new(Mutex::new((config.width, config.height))),
                 mapping,
                 len,
-                last_frame: None,
+                last_capture: None,
+                next_vsync: None,
                 present: None,
             },
         );
@@ -541,11 +593,12 @@ impl KazuPC {
         Ok(id)
     }
     pub fn enable_gpu(&mut self, id: DisplayId, address: u64) -> Result<(), String> {
-        let info = self.get_display(id).ok_or("Unknown display")?;
-        if info.width > u32::MAX / 4 {
-            return Err("GPU pitch overflow".into());
-        }
-        let gpu = Arc::new(crate::devices::gpu::Gpu::new(&self.space, info));
+        let d = self.displays.get(&id).ok_or("Unknown display")?;
+        let gpu = Arc::new(crate::devices::gpu::Gpu::new(
+            &self.space,
+            d.info.vram_addr,
+            d.mode.clone(),
+        ));
         self.add_device("gpu", address, 60, gpu.clone())?;
         self.device_resets.push(Box::new(move || gpu.reset()));
         Ok(())
@@ -561,17 +614,15 @@ impl KazuPC {
         let p = Arc::new(crate::devices::display::Present::new(
             &self.space,
             d.info.vram_addr,
-            d.len,
-            d.info.width,
-            d.info.height,
+            d.mode.clone(),
         ));
         let mapping = self
             .space
             .topology()
-            .map(Region::io("display-present", 1568, p.clone()), address)
+            .map(Region::io("display-present", 1580, p.clone()), address)
             .map_err(|e| format!("{e:?}"))?;
         self.bus
-            .add(mapping, crate::DeviceClass::Present, address, 1568, 0);
+            .add(mapping, crate::DeviceClass::Present, address, 1580, 0);
         d.present = Some((mapping, p, 0));
         Ok(())
     }
@@ -593,17 +644,17 @@ impl KazuPC {
         if let Some((mapping, _, _)) = &d.present {
             self.bus.remove(*mapping);
         }
-        let info = self.displays.remove(&id).unwrap().info;
+        let info = self.displays.remove(&id).unwrap().current_info();
         for f in &mut self.display_removed {
             f(&info);
         }
         Ok(())
     }
     pub fn list_displays(&self) -> Vec<DisplayInfo> {
-        self.displays.values().map(|d| d.info).collect()
+        self.displays.values().map(|d| d.current_info()).collect()
     }
     pub fn get_display(&self, id: DisplayId) -> Option<DisplayInfo> {
-        self.displays.get(&id).map(|d| d.info)
+        self.displays.get(&id).map(|d| d.current_info())
     }
     pub fn display_count(&self) -> usize {
         self.displays.len()
@@ -622,17 +673,24 @@ impl KazuPC {
     }
     pub fn capture_frame(&self, id: DisplayId) -> Result<Frame, String> {
         let d = self.displays.get(&id).ok_or("Unknown display")?;
+        let (width, height) = *d.mode.lock().unwrap();
         let pixels = if let Some((_, p, _)) = &d.present {
             p.pixels()
         } else {
-            self.read_memory(d.info.vram_addr, d.len)
+            self.read_memory(d.info.vram_addr, mode_len((width, height)))
                 .map_err(|e| format!("{e:?}"))?
         };
         Ok(Frame {
             display_id: id,
-            generation: d.info.generation,
-            width: d.info.width,
-            height: d.info.height,
+            // Frame generation tracks vsync flips, so hosts can skip
+            // redrawing unchanged frames; without a present device
+            // it falls back to the display generation.
+            generation: d
+                .present
+                .as_ref()
+                .map_or(d.info.generation, |(_, p, _)| p.front.lock().unwrap().0),
+            width,
+            height,
             pixels,
         })
     }
@@ -648,9 +706,16 @@ impl KazuPC {
                 d.present
                     .as_ref()
                     .is_none_or(|(_, p, last)| p.front.lock().unwrap().0 != *last)
-                    && d.last_frame.is_none_or(|last| {
+                    // Capture a changed frame immediately, rate
+                    // limited to just under the refresh interval:
+                    // vsync flips always pass, while a second
+                    // capture in the same refresh interval does
+                    // not become an extra drawn frame. A fixed
+                    // capture grid judders against vsync-paced
+                    // presents whenever the phases drift apart.
+                    && d.last_capture.is_none_or(|last| {
                         now.duration_since(last)
-                            >= Duration::from_secs_f64(1.0 / f64::from(d.info.refresh_rate))
+                            >= Duration::from_secs_f64(0.9 / f64::from(d.info.refresh_rate))
                     })
             })
             .map(|(&id, _)| id)
@@ -658,7 +723,7 @@ impl KazuPC {
         for id in ids {
             let frame = self.capture_frame(id)?;
             let d = self.displays.get_mut(&id).unwrap();
-            d.last_frame = Some(now);
+            d.last_capture = Some(now);
             if let Some((_, p, last)) = &mut d.present {
                 *last = p.front.lock().unwrap().0;
             }

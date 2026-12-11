@@ -1,10 +1,12 @@
-use crate::{BusError, DisplayInfo, MemAttrs, MemOps, MemResult};
+use crate::devices::display::DisplayMode;
+use crate::{BusError, MemAttrs, MemOps, MemResult};
 use rsemu_core::space::AddressSpace;
 use std::sync::{Arc, Mutex, Weak};
 #[derive(Debug)]
 pub(crate) struct Gpu {
     space: Weak<AddressSpace>,
-    info: DisplayInfo,
+    vram_addr: u64,
+    mode: DisplayMode,
     regs: Mutex<[u32; 7]>,
     source: Mutex<[u32; 2]>,
 }
@@ -13,10 +15,11 @@ impl Gpu {
         *self.regs.lock().unwrap() = [0; 7];
         *self.source.lock().unwrap() = [0; 2];
     }
-    pub fn new(space: &Arc<AddressSpace>, info: DisplayInfo) -> Self {
+    pub fn new(space: &Arc<AddressSpace>, vram_addr: u64, mode: DisplayMode) -> Self {
         Self {
             space: Arc::downgrade(space),
-            info,
+            vram_addr,
+            mode,
             regs: Mutex::new([0; 7]),
             source: Mutex::new([0; 2]),
         }
@@ -27,14 +30,15 @@ impl MemOps for Gpu {
         if d.len() != 4 || o % 4 != 0 {
             return Err(BusError::BadAccess);
         }
+        let (width, height) = *self.mode.lock().unwrap();
         let value = match o {
             0..=24 => self.regs.lock().unwrap()[(o / 4) as usize],
-            28 => self.info.width,
-            32 => self.info.height,
-            36 => self.info.width * 4,
+            28 => width,
+            32 => height,
+            36 => width * 4,
             40 => 1, // XRGB8888, little endian
-            44 => self.info.vram_addr as u32,
-            48 => (self.info.vram_addr >> 32) as u32,
+            44 => self.vram_addr as u32,
+            48 => (self.vram_addr >> 32) as u32,
             52 | 56 => self.source.lock().unwrap()[((o - 52) / 4) as usize],
             _ => return Err(BusError::BadAccess),
         };
@@ -64,8 +68,7 @@ impl MemOps for Gpu {
         }
         let space = self.space.upgrade().ok_or(BusError::BadAccess)?;
         let [x, y, w, h, c, _, _] = *r;
-        let width = self.info.width;
-        let height = self.info.height;
+        let (width, height) = *self.mode.lock().unwrap();
         if v != 3 && (x >= width || y >= height) {
             return Ok(());
         }
@@ -78,8 +81,7 @@ impl MemOps for Gpu {
             }
             let mut row = (c & 0xffffff).to_le_bytes().repeat(w as usize);
             for j in y..y + h {
-                let dst =
-                    self.info.vram_addr + (u64::from(j) * u64::from(width) + u64::from(x)) * 4;
+                let dst = self.vram_addr + (u64::from(j) * u64::from(width) + u64::from(x)) * 4;
                 if a != 255 {
                     space.read_bytes(dst, &mut row, MemAttrs::DEBUG)?;
                     for pixel in row.chunks_exact_mut(4) {
@@ -108,7 +110,7 @@ impl MemOps for Gpu {
             }
             let mut row = vec![0; (x1 - x0) as usize * 4];
             for py in y0..y1 {
-                let dst = self.info.vram_addr + (py as u64 * u64::from(width) + x0 as u64) * 4;
+                let dst = self.vram_addr + (py as u64 * u64::from(width) + x0 as u64) * 4;
                 space.read_bytes(dst, &mut row, MemAttrs::DEBUG)?;
                 for (i, pixel) in row.chunks_exact_mut(4).enumerate() {
                     let a =
@@ -134,10 +136,9 @@ impl MemOps for Gpu {
             let mut row = vec![0; w as usize * 4];
             for j in 0..h {
                 let j = if y > sy { h - 1 - j } else { j };
-                let src = self.info.vram_addr
-                    + (u64::from(sy + j) * u64::from(width) + u64::from(sx)) * 4;
-                let dst =
-                    self.info.vram_addr + (u64::from(y + j) * u64::from(width) + u64::from(x)) * 4;
+                let src =
+                    self.vram_addr + (u64::from(sy + j) * u64::from(width) + u64::from(sx)) * 4;
+                let dst = self.vram_addr + (u64::from(y + j) * u64::from(width) + u64::from(x)) * 4;
                 space.read_bytes(src, &mut row, MemAttrs::DEBUG)?;
                 space.write_bytes(dst, &row, MemAttrs::DEBUG)?;
             }
@@ -150,7 +151,7 @@ impl MemOps for Gpu {
                         if a == 0 {
                             continue;
                         }
-                        let dst = self.info.vram_addr
+                        let dst = self.vram_addr
                             + (u64::from(y + j as u32) * u64::from(width) + u64::from(x + i)) * 4;
                         let mut pixel = (c & 0xffffff).to_le_bytes();
                         if a != 255 {

@@ -1,8 +1,5 @@
 use crate::{BusError, MemAttrs, MemOps, MemResult};
-use std::sync::{
-    Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Mutex;
 pub const BUS_BASE: u64 = 0x3_0000_9000;
 pub const BUS_SIZE: u64 = 0x10000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,7 +28,6 @@ pub struct DeviceInfo {
 }
 #[derive(Debug, Default)]
 pub(crate) struct Bus {
-    pub bootable: AtomicBool,
     entries: Mutex<Vec<(rsemu_core::space::MappingId, DeviceInfo)>>,
 }
 impl Bus {
@@ -74,7 +70,7 @@ impl MemOps for Bus {
             4 => 1,
             8 => e.len() as u32,
             12 => 32,
-            16 => self.bootable.load(Ordering::Acquire) as u32,
+            16 => 0, // reserved (was the host-loaded boot image flag)
             _ if o >= 32 => {
                 let i = ((o - 32) / 32) as usize;
                 let Some((_, a)) = e.get(i) else {
