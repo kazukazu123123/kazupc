@@ -57,11 +57,20 @@ fn controller_dma_irq_and_bounds() {
         u32::from_le_bytes(pc.read_memory(irq, 4).unwrap().try_into().unwrap()) & 4,
         0
     );
+    // lui x2,3; ld x1,0(x2); jal zero,-4
+    pc.load_program(&[0x00003137, 0x00013083, 0xffdff06f])
+        .unwrap();
+    pc.start();
+    pc.tick(5);
+    assert_eq!(pc.cpu_snapshot().regs[1], 0);
+
     put(&pc, 40, 0x3000);
     put(&pc, 20, 1);
     storage.service();
     assert_eq!(get(&pc, 8), 2);
     assert_eq!(pc.read_memory(0x3000, 512).unwrap(), vec![0x53; 512]);
+    pc.tick(2);
+    assert_eq!(pc.cpu_snapshot().regs[1], u64::from_le_bytes([0x53; 8]));
     put(&pc, 40, 0x2000_0000);
     put(&pc, 20, 1);
     storage.service();
