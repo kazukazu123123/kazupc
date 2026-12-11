@@ -1,0 +1,198 @@
+# Single source of truth for the KazuPC device map.
+# cargo xtask gen-hal generates crates/kazupc-hal/src/device_map.rs
+# and include/kazupc_hal.h from this file. Do not edit the
+# generated files by hand; edit here and regenerate:
+#   cargo xtask gen-hal
+
+[bus]
+base = 0x300009000
+magic = 0x4b425553
+version = 1
+record_size = 32
+header_size = 32
+max_devices = 2047
+
+# Device classes (bus record class field) and default MMIO bases.
+# Guests discover devices by class through the bus; the bases are
+# the desktop defaults, not an ABI guarantee.
+
+[[device]]
+name = "other"
+class = 0
+
+[[device]]
+name = "mouse"
+class = 1
+base = 0x300000000
+size = 36
+
+[[device]]
+name = "keyboard"
+class = 2
+base = 0x300001000
+size = 32
+
+[[device]]
+name = "timer"
+class = 3
+base = 0x300002000
+size = 16
+
+[[device]]
+name = "interrupt"
+class = 4
+base = 0x300003000
+size = 8
+
+[[device]]
+name = "present"
+class = 5
+base = 0x300004000
+size = 1580
+
+[[device]]
+name = "gpu"
+class = 6
+base = 0x300005000
+size = 60
+
+[[device]]
+name = "metrics"
+class = 7
+base = 0x300006000
+size = 16
+
+[[device]]
+name = "nvram"
+class = 8
+base = 0x300007000
+size = 4096
+
+[[device]]
+name = "system"
+class = 9
+base = 0x300008000
+size = 4
+
+[[device]]
+name = "smp"
+class = 10
+base = 0x30001a000
+
+[[device]]
+name = "storage"
+class = 11
+base = 0x30000a000
+size = 0x1000
+
+# Register offsets within each device (bytes, aligned u32 unless
+# noted). Keys become KAZUPC_<DEVICE>_<KEY> constants.
+
+[registers.mouse]
+x = 0
+y = 4
+buttons = 8
+wheel = 12
+display = 16
+mode = 20
+delta_x = 24
+delta_y = 28
+captured = 32
+
+[registers.timer]
+now = 0
+compare = 8
+
+[registers.interrupt]
+pending = 0
+ack = 4
+
+[registers.present]
+command = 0
+rect_x = 4
+rect_y = 8
+rect_w = 12
+rect_h = 16
+cursor_x = 20
+cursor_y = 24
+cursor_visible = 28
+cursor_pixels = 32
+mode_width = 1568
+mode_height = 1572
+mode_apply = 1576
+
+[registers.gpu]
+x = 0
+y = 4
+w = 8
+h = 12
+color = 16
+command = 20
+state = 24
+width = 28
+height = 32
+pitch = 36
+format = 40
+vram_lo = 44
+vram_hi = 48
+source_lo = 52
+source_hi = 56
+
+[registers.metrics]
+busy = 0
+ram_bytes = 8
+
+[registers.storage]
+version = 0
+features = 4
+status = 8
+disk_count = 12
+disk_select = 16
+command = 20
+lba_lo = 24
+lba_hi = 28
+sector_count = 32
+error = 36
+dma_lo = 40
+dma_hi = 44
+capacity_lo = 48
+capacity_hi = 52
+sector_size = 56
+disk_flags = 60
+irq_status = 64
+irq_enable = 68
+irq_ack = 72
+ram_bytes_lo = 80
+ram_bytes_hi = 84
+
+# Command / value enumerations.
+
+[values]
+present_full = 1
+present_rect = 2
+gpu_rect = 1
+gpu_glyph = 2
+gpu_alpha_blit = 3
+gpu_bitblt = 4
+system_reboot = 1
+system_shutdown = 2
+storage_read = 1
+storage_write = 2
+storage_flush = 3
+storage_identify = 4
+storage_status_idle = 0
+storage_status_queued = 1
+storage_status_completed = 2
+storage_status_error = 3
+storage_max_disks = 8
+storage_max_sectors = 128
+mouse_mode_absolute = 0
+mouse_mode_relative = 1
+
+# Pending-interrupt bits in the interrupt controller.
+
+[irq]
+mouse = 0
+keyboard = 1
+storage = 2
+vsync_base = 3

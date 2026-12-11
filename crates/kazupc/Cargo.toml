@@ -12,6 +12,7 @@ softbuffer = "0.4"
 tinyfiledialogs = "3.9.1"
 winit = "0.30.13"
 
+
 [[test]]
 name = "cpu"
 path = "../../tests/cpu.rs"
@@ -70,3 +71,7 @@ path = "../../tests/storage_controller.rs"
 [[test]]
 name = "storage_boot"
 path = "../../tests/storage_boot.rs"
+
+[[test]]
+name = "hal_header"
+path = "../../tests/hal_header.rs"

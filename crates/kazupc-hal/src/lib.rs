@@ -1,11 +1,15 @@
 #![no_std]
 
+pub mod device_map;
+
+use device_map::*;
+
 pub fn gpu() -> usize {
-    find(6).unwrap_or(0)
+    find(CLASS_GPU).unwrap_or(0)
 }
 
 pub fn nvram() -> usize {
-    find(8).unwrap_or(0)
+    find(CLASS_NVRAM).unwrap_or(0)
 }
 
 pub fn read(a: usize) -> u32 {
@@ -17,15 +21,20 @@ pub fn write(a: usize, v: u32) {
 }
 
 pub fn timer() -> u64 {
-    unsafe { core::ptr::read_volatile(find(3).unwrap_or(0) as *const u64) }
+    unsafe { core::ptr::read_volatile(find(CLASS_TIMER).unwrap_or(0) as *const u64) }
 }
 
 pub fn deadline(v: u64) {
-    unsafe { core::ptr::write_volatile((find(3).unwrap_or(0) + 8) as *mut u64, v) }
+    unsafe {
+        core::ptr::write_volatile(
+            (find(CLASS_TIMER).unwrap_or(0) + TIMER_COMPARE as usize) as *mut u64,
+            v,
+        )
+    }
 }
 
 pub fn metric(i: usize) -> u64 {
-    find(7).map_or(0, |a| unsafe {
+    find(CLASS_METRICS).map_or(0, |a| unsafe {
         core::ptr::read_volatile((a + 8 * i) as *const u64)
     })
 }
@@ -40,24 +49,24 @@ pub fn ram_bytes() -> u64 {
 }
 
 pub fn key(k: usize) -> bool {
-    find(2).is_some_and(|a| read(a + 4 * (k / 32)) & (1 << (k % 32)) != 0)
+    find(CLASS_KEYBOARD).is_some_and(|a| read(a + 4 * (k / 32)) & (1 << (k % 32)) != 0)
 }
 
 pub fn ack() {
-    if let Some(a) = find(4) {
-        write(a + 4, read(a))
+    if let Some(a) = find(CLASS_INTERRUPT) {
+        write(a + INTERRUPT_ACK as usize, read(a))
     }
 }
 
 /// Pending interrupt bits (mouse 0, keyboard 1, storage 2,
 /// vsync 3 + display index).
 pub fn pending() -> u32 {
-    find(4).map_or(0, read)
+    find(CLASS_INTERRUPT).map_or(0, read)
 }
 
 pub fn ack_mask(mask: u32) {
-    if let Some(a) = find(4) {
-        write(a + 4, mask)
+    if let Some(a) = find(CLASS_INTERRUPT) {
+        write(a + INTERRUPT_ACK as usize, mask)
     }
 }
 
@@ -82,14 +91,14 @@ pub fn interrupts(on: bool) {
 }
 
 pub fn present() {
-    if let Some(a) = find(5) {
-        write(a, 1)
+    if let Some(a) = find(CLASS_PRESENT) {
+        write(a + PRESENT_COMMAND as usize, PRESENT_FULL)
     }
 }
 
 pub fn reboot() -> ! {
-    if let Some(a) = find(9) {
-        write(a, 1);
+    if let Some(a) = find(CLASS_SYSTEM) {
+        write(a, SYSTEM_REBOOT);
     }
     loop {
         idle()
@@ -106,10 +115,11 @@ pub struct Display {
 impl Display {
     pub fn get() -> Self {
         Self {
-            width: read(gpu() + 28) as i32,
-            height: read(gpu() + 32) as i32,
-            pitch: read(gpu() + 36) as usize / 4,
-            base: ((read(gpu() + 48) as u64) << 32 | read(gpu() + 44) as u64) as usize,
+            width: read(gpu() + GPU_WIDTH as usize) as i32,
+            height: read(gpu() + GPU_HEIGHT as usize) as i32,
+            pitch: read(gpu() + GPU_PITCH as usize) as usize / 4,
+            base: ((read(gpu() + GPU_VRAM_HI as usize) as u64) << 32
+                | read(gpu() + GPU_VRAM_LO as usize) as u64) as usize,
         }
     }
 
@@ -120,7 +130,7 @@ impl Display {
     }
 }
 
-pub const BUS: usize = 0x300009000;
+pub const BUS: usize = BUS_BASE;
 
 pub struct Device {
     pub id: u32,
@@ -131,8 +141,8 @@ pub struct Device {
 }
 
 pub fn device_count() -> usize {
-    if read(BUS) == 0x4b425553 && read(BUS + 4) == 1 {
-        (read(BUS + 8) as usize).min(2047)
+    if read(BUS) == BUS_MAGIC && read(BUS + 4) == BUS_VERSION {
+        (read(BUS + 8) as usize).min(BUS_MAX_DEVICES as usize)
     } else {
         0
     }
@@ -142,7 +152,7 @@ pub fn device(i: usize) -> Option<Device> {
     if i >= device_count() {
         return None;
     }
-    let a = BUS + 32 + i * 32;
+    let a = BUS + BUS_HEADER_SIZE as usize + i * BUS_RECORD_SIZE as usize;
     Some(Device {
         id: read(a),
         class: read(a + 4),
@@ -160,28 +170,33 @@ pub fn find(class: u32) -> Option<usize> {
 }
 
 pub fn mouse(offset: usize) -> u32 {
-    find(1).map_or(0, |a| read(a + offset))
+    find(CLASS_MOUSE).map_or(0, |a| read(a + offset))
 }
 
 pub fn mouse_mode(relative: bool) {
-    if let Some(a) = find(1) {
-        write(a + 20, relative as u32);
+    if let Some(a) = find(CLASS_MOUSE) {
+        write(a + MOUSE_MODE as usize, relative as u32);
     }
 }
 
 pub fn mouse_delta() -> (i32, i32) {
-    find(1).map_or((0, 0), |a| (read(a + 24) as i32, read(a + 28) as i32))
+    find(CLASS_MOUSE).map_or((0, 0), |a| {
+        (
+            read(a + MOUSE_DELTA_X as usize) as i32,
+            read(a + MOUSE_DELTA_Y as usize) as i32,
+        )
+    })
 }
 
 pub fn mouse_captured() -> bool {
-    find(1).is_some_and(|a| read(a + 32) != 0)
+    find(CLASS_MOUSE).is_some_and(|a| read(a + MOUSE_CAPTURED as usize) != 0)
 }
 
 pub fn present_rect(x: i32, y: i32, w: i32, h: i32) {
     if w <= 0 || h <= 0 {
         return;
     }
-    if let Some(a) = find(5) {
+    if let Some(a) = find(CLASS_PRESENT) {
         let x0 = x.max(0);
         let y0 = y.max(0);
         let w = x.saturating_add(w).saturating_sub(x0);
@@ -190,51 +205,58 @@ pub fn present_rect(x: i32, y: i32, w: i32, h: i32) {
             return;
         }
         for (i, v) in [x0, y0, w, h].into_iter().enumerate() {
-            write(a + 4 + i * 4, v as u32);
+            write(a + PRESENT_RECT_X as usize + i * 4, v as u32);
         }
-        write(a, 2);
+        write(a + PRESENT_COMMAND as usize, PRESENT_RECT);
     }
 }
 
 pub fn storage_count() -> u32 {
-    find(11).map_or(0, |a| read(a + 12))
+    find(CLASS_STORAGE).map_or(0, |a| read(a + STORAGE_DISK_COUNT as usize))
 }
 
 pub fn storage_capacity(slot: u32) -> u64 {
-    let Some(a) = find(11) else {
+    let Some(a) = find(CLASS_STORAGE) else {
         return 0;
     };
     if slot >= STORAGE_MAX_DISKS {
         return 0;
     }
-    write(a + 16, slot);
-    (read(a + 48) as u64) | ((read(a + 52) as u64) << 32)
+    write(a + STORAGE_DISK_SELECT as usize, slot);
+    (read(a + STORAGE_CAPACITY_LO as usize) as u64)
+        | ((read(a + STORAGE_CAPACITY_HI as usize) as u64) << 32)
 }
 
 pub fn storage_ram_bytes() -> u64 {
-    find(11).map_or(0, |a| (read(a + 80) as u64) | ((read(a + 84) as u64) << 32))
+    find(CLASS_STORAGE).map_or(0, |a| {
+        (read(a + STORAGE_RAM_BYTES_LO as usize) as u64)
+            | ((read(a + STORAGE_RAM_BYTES_HI as usize) as u64) << 32)
+    })
 }
 
-/// Issue one asynchronous KPSC READ and poll for completion.
-pub fn storage_read(slot: u32, lba: u64, count: u32, dma: usize) -> bool {
-    if slot >= STORAGE_MAX_DISKS || count == 0 || count > 128 || dma % 4 != 0 {
+/// Issue one asynchronous KPSC command and poll for completion.
+pub fn storage_command(slot: u32, command: u32, lba: u64, count: u32, dma: usize) -> bool {
+    if slot >= STORAGE_MAX_DISKS {
         return false;
     }
-    let Some(a) = find(11) else {
+    if command != STORAGE_FLUSH && (count == 0 || count > STORAGE_MAX_SECTORS || dma % 4 != 0) {
+        return false;
+    }
+    let Some(a) = find(CLASS_STORAGE) else {
         return false;
     };
-    write(a + 16, slot);
-    write(a + 24, lba as u32);
-    write(a + 28, (lba >> 32) as u32);
-    write(a + 32, count);
-    write(a + 40, dma as u32);
-    write(a + 44, ((dma as u64) >> 32) as u32);
-    write(a + 20, 1);
+    write(a + STORAGE_DISK_SELECT as usize, slot);
+    write(a + STORAGE_LBA_LO as usize, lba as u32);
+    write(a + STORAGE_LBA_HI as usize, (lba >> 32) as u32);
+    write(a + STORAGE_SECTOR_COUNT as usize, count);
+    write(a + STORAGE_DMA_LO as usize, dma as u32);
+    write(a + STORAGE_DMA_HI as usize, ((dma as u64) >> 32) as u32);
+    write(a + STORAGE_COMMAND as usize, command);
     let start = timer();
     loop {
-        match read(a + 8) {
-            2 => return true,
-            3 => return false,
+        match read(a + STORAGE_STATUS as usize) {
+            STORAGE_STATUS_COMPLETED => return true,
+            STORAGE_STATUS_ERROR => return false,
             _ => {}
         }
         if timer().wrapping_sub(start) > 2_000_000 {
@@ -244,4 +266,40 @@ pub fn storage_read(slot: u32, lba: u64, count: u32, dma: usize) -> bool {
     }
 }
 
-pub const STORAGE_MAX_DISKS: u32 = 8;
+pub fn storage_read(slot: u32, lba: u64, count: u32, dma: usize) -> bool {
+    storage_command(slot, STORAGE_READ, lba, count, dma)
+}
+
+pub fn storage_write(slot: u32, lba: u64, count: u32, dma: usize) -> bool {
+    storage_command(slot, STORAGE_WRITE, lba, count, dma)
+}
+
+pub fn storage_flush(slot: u32) -> bool {
+    storage_command(slot, STORAGE_FLUSH, 0, 0, 0)
+}
+
+pub fn shutdown() -> ! {
+    if let Some(a) = find(CLASS_SYSTEM) {
+        write(a, SYSTEM_SHUTDOWN);
+    }
+    loop {
+        idle()
+    }
+}
+
+/// GPU rectangle fill (straight ARGB8888, alpha blended).
+pub fn gpu_rect(x: i32, y: i32, w: i32, h: i32, color: u32) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let a = gpu();
+    if a == 0 {
+        return;
+    }
+    write(a + GPU_X as usize, x as u32);
+    write(a + GPU_Y as usize, y as u32);
+    write(a + GPU_W as usize, w as u32);
+    write(a + GPU_H as usize, h as u32);
+    write(a + GPU_COLOR as usize, color);
+    write(a + GPU_COMMAND as usize, GPU_RECT);
+}
