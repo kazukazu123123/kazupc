@@ -1,0 +1,36 @@
+# KazuPC machine configuration template.
+#
+# Copy this file to kazupc-machine.toml in the directory you launch
+# kazupc from, then edit the values. When kazupc-machine.toml does not
+# exist, kazupc creates it with these defaults on first run.
+# Command line options (--cores, --displays, --speed, --max) override
+# the values in the file.
+
+[machine]
+# Number of harts (CPU cores), 1-64. Hart 0 boots the firmware;
+# secondary harts start parked and are woken by the guest through
+# the SMP controller.
+cores = 1
+# Boot-core step limit per second. 0 means unlimited, which is the
+# fastest the host can run. A nonzero value paces execution, for
+# example speed = 10000000 limits the boot core to about 10 MIPS.
+speed = 0
+# Guest RAM size in MiB, 1-4096, mapped at address 0.
+ram_mb = 128
+
+[display]
+# Number of displays, 1-4, one host window each. Display 0 keeps
+# the legacy VRAM/present/GPU addresses the firmware uses; extra
+# displays are discoverable through the bus device list.
+count = 1
+# Initial display width in pixels, 64-3840. Applies to every
+# display. This is only the starting resolution: the guest can
+# change it at runtime (64x64 to 3840x2160) through the present
+# mode registers, and the host window follows.
+width = 640
+# Initial display height in pixels, 64-2160.
+height = 480
+# Refresh rate in Hz, 1-1000. This is also the vsync IRQ rate:
+# each display raises its vsync interrupt bit (bit 3 + display
+# index) on this grid, so guests can pace drawing to it.
+refresh_rate = 60
