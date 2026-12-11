@@ -120,7 +120,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
     let right = w - 20;
     let vx = left + (right - left) * 55 / 100;
     let by = hh - 70;
-    let bw = ((right - left - 24) / 3).min(180);
+    let bw = ((right - left - 12) / 2).min(180);
     let mut page = 0usize;
     // Focus: 0 sidebar, 1/2 settings, 3 save, 4 discard, 5 boot menu, 6 boot order.
     let mut focus = Focus::new(0);
@@ -152,11 +152,13 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             bounds: Rect::new(left + bw + 12, by, bw, 30),
             label: "Discard",
         },
-        Button {
-            bounds: Rect::new(left + 2 * (bw + 12), by, bw, 30),
-            label: "Boot Menu",
-        },
     ];
+    // Boot Menu is an action, not a page: pinned to the bottom of
+    // the sidebar, separated from the page rows above.
+    let boot_menu_button = Button {
+        bounds: Rect::new(8, hh - 28 - 38, nav - 16, 30),
+        label: "Boot Menu",
+    };
     let hit = |x, y, page, combo: &ComboBox, check: &CheckBox, progress| {
         if combo.open {
             return if combo.visible_bounds(progress).contains(x, y) {
@@ -164,6 +166,9 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             } else {
                 None
             };
+        }
+        if boot_menu_button.bounds.contains(x, y) {
+            return Some(7);
         }
         if let Some(i) = sidebar.hit(x, y) {
             return Some(i);
@@ -204,6 +209,28 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             ui.rect(0, 0, w, 42, 0xff333333);
             ui.text(20, 13, "KCCIOI Setup Utility", 0xffffffff);
             sidebar.draw(ui, page, focus.current() == 0, hover.filter(|i| *i < 2));
+            ui.rect(8, boot_menu_button.bounds.y - 8, nav - 16, 1, 0xffaaaaaa);
+            if hover == Some(7) || focus.current() == 5 {
+                boot_menu_button.bounds.fill(
+                    ui,
+                    if hover == Some(7) {
+                        0xff555555
+                    } else {
+                        0xff454545
+                    },
+                );
+            }
+            ui.text_fit(
+                boot_menu_button.bounds.x + 10,
+                boot_menu_button.bounds.y + 7,
+                boot_menu_button.label,
+                if hover == Some(7) || focus.current() == 5 {
+                    0xffffffff
+                } else {
+                    0xff242424
+                },
+                boot_menu_button.bounds.w - 20,
+            );
             ui.text(
                 left,
                 65,
@@ -385,7 +412,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             } else {
                 dialog = Some(ConfirmDialog::new(Rect::new(0, 0, w, hh)));
             }
-        } else if buttons[2].activated(&e, x, y, focus.current() == 5) {
+        } else if boot_menu_button.activated(&e, x, y, focus.current() == 5) {
             if (d, l, order) == original {
                 cursor.hide(ui);
                 return boot_menu(ui);
@@ -494,7 +521,8 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                         0 => sidebar.bounds,
                         1 => combo.bounds,
                         2 => check.bounds,
-                        3..=5 => buttons[f - 3].bounds,
+                        3..=4 => buttons[f - 3].bounds,
+                        5 => boot_menu_button.bounds,
                         6 => boot_list,
                         _ => Rect::new(0, 0, 0, 0),
                     };
@@ -507,7 +535,8 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                         0 | 1 => sidebar.bounds,
                         2 => combo.bounds,
                         3 => check.bounds,
-                        4..=6 => buttons[item - 4].bounds,
+                        4..=5 => buttons[item - 4].bounds,
+                        7 => boot_menu_button.bounds,
                         10..=17 => boot_row(item - 10),
                         _ => Rect::new(0, 0, 0, 0),
                     };
@@ -659,7 +688,7 @@ fn boot_menu(ui: &Ui) -> (usize, u32) {
                             } else {
                                 "not bootable"
                             },
-                            if active { 0xffcccccc } else { 0xff888888 },
+                            if active { 0xffcccccc } else { 0xff555555 },
                         );
                     }
                 }
