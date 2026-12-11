@@ -30,14 +30,11 @@ struct Registers {
     pending: Option<Request>,
 }
 
-/// Mounted disks plus their per-slot write-protect flags. Slot 0
-/// (the fixed internal disk) is read-only by default and the disk
-/// manager reasserts that on every apply, so guests can boot from
-/// it but never modify it; installers target a removable slot.
+/// Mounted disks, one per slot. Every slot is a plain writable
+/// disk; there is no fixed or write-protected slot.
 #[derive(Debug)]
 struct Slots {
     disks: Vec<Option<VirtualDisk>>,
-    read_only: [bool; MAX_DISKS],
 }
 
 /// KazuPC Storage Controller: queued commands, bounded RAM-only DMA, completion IRQ.
@@ -57,7 +54,6 @@ impl StorageController {
             irq,
             slots: Mutex::new(Slots {
                 disks: std::iter::repeat_with(|| None).take(MAX_DISKS).collect(),
-                read_only: [true, false, false, false, false, false, false, false],
             }),
             regs: Mutex::new(Registers::default()),
         }
@@ -75,16 +71,6 @@ impl StorageController {
         }
         slots.disks = disks;
         Ok(())
-    }
-
-    /// Set the write-protect flag for one slot. Writes to a
-    /// read-only slot fail with ERROR 6 and leave the image
-    /// untouched; reads and flush (a no-op, nothing is dirty)
-    /// still succeed.
-    pub fn set_read_only(&self, slot: usize, read_only: bool) {
-        if slot < MAX_DISKS {
-            self.slots.lock().unwrap().read_only[slot] = read_only;
-        }
     }
 
     pub fn reset(&self) {
@@ -109,12 +95,6 @@ impl StorageController {
                 let space = self.space.upgrade().ok_or(3u32)?;
                 let mut buf = vec![0; size as usize];
                 let mut slots = self.slots.lock().unwrap();
-                if r.operation == 2 && slots.disks[r.select].is_some() && slots.read_only[r.select]
-                {
-                    // Reject before any DMA or file access so a
-                    // read-only image is never partially written.
-                    return Err(6);
-                }
                 let disk = slots
                     .disks
                     .get_mut(r.select)
@@ -141,14 +121,6 @@ impl StorageController {
             }
             3 => {
                 let mut slots = self.slots.lock().unwrap();
-                if slots.read_only[r.select] {
-                    // Nothing can be dirty on a read-only slot.
-                    return if slots.disks[r.select].is_some() {
-                        Ok(())
-                    } else {
-                        Err(1)
-                    };
-                }
                 let disk = slots
                     .disks
                     .get_mut(r.select)
@@ -223,11 +195,7 @@ impl MemOps for StorageController {
             }
             60 => {
                 // Bit 0 present, bit 1 writable.
-                if selected.is_some() {
-                    if slots.read_only[r.select] { 1 } else { 3 }
-                } else {
-                    0
-                }
+                if selected.is_some() { 3 } else { 0 }
             }
             64 => r.irq_status,
             68 => r.irq_enable,

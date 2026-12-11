@@ -90,7 +90,7 @@ fn save(d: u32, l: bool, order: BootOrder) {
 
 fn slot_label(slot: u32) -> &'static str {
     match slot {
-        0 => "Internal Disk",
+        0 => "Disk 0",
         1 => "Disk 1",
         2 => "Disk 2",
         3 => "Disk 3",

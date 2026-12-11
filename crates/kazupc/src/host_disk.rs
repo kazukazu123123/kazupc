@@ -10,6 +10,9 @@ pub struct HostDiskUi {
     pub manager: Arc<Mutex<DiskManager>>,
 }
 impl HostDiskUi {
+    pub fn new(manager: Arc<Mutex<DiskManager>>) -> Self {
+        Self { manager }
+    }
     pub fn menu() -> Result<Submenu, String> {
         let menu = Submenu::new("Disk", true);
         menu.append(&MenuItem::with_id(
@@ -20,16 +23,7 @@ impl HostDiskUi {
         ))
         .map_err(|e| e.to_string())?;
         let manage = Submenu::new("Manage Disks", true);
-        let internal = MenuItem::with_id(
-            "disk.internal",
-            "internal.kvd (fixed, read-only)",
-            false,
-            None,
-        );
-        let internal_sub =
-            Submenu::with_items("Internal Disk", true, &[&internal]).map_err(|e| e.to_string())?;
-        manage.append(&internal_sub).map_err(|e| e.to_string())?;
-        for slot in 1..MAX_DISKS {
+        for slot in 0..MAX_DISKS {
             let insert = MenuItem::with_id(format!("disk.{slot}.insert"), "Insert...", true, None);
             let eject = MenuItem::with_id(format!("disk.{slot}.eject"), "Eject...", true, None);
             let sub = Submenu::with_items(format!("Disk {slot}"), true, &[&insert, &eject])
@@ -180,7 +174,7 @@ impl HostDiskUi {
         let Ok(slot) = parts[1].parse::<usize>() else {
             return;
         };
-        if slot == 0 || slot >= MAX_DISKS {
+        if slot >= MAX_DISKS {
             return;
         }
         match parts[2] {
@@ -242,7 +236,7 @@ pub fn command(args: &[std::ffi::OsString]) -> Result<(), String> {
                 disk.sectors() * 512,
                 disk.allocated_blocks()
             );
-            if &sector[..8] == b"KZBOOT01" {
+            if &sector[..4] == b"BOOT" {
                 println!(
                     "Boot payload: {} bytes; load {:#x}; entry {:#x}",
                     u64::from_le_bytes(sector[8..16].try_into().unwrap()),

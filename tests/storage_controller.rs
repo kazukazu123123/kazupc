@@ -26,10 +26,7 @@ fn controller_dma_irq_and_bounds() {
     storage
         .replace_disks(vec![Some(VirtualDisk::create(&path, 1024 * 1024).unwrap())])
         .unwrap();
-    // Slot 0 is read-only by default; this test exercises DMA
-    // writes, so opt out explicitly (see internal_disk_is_read_only).
-    assert_eq!(get(&pc, 60), 1);
-    storage.set_read_only(0, false);
+    // Every slot is present+writable; there is no fixed slot.
     assert_eq!(get(&pc, 60), 3);
     assert_eq!(get(&pc, 0), 1);
     assert_eq!(get(&pc, 12), 1);
@@ -132,11 +129,11 @@ fn host_and_guest_reset_apply_staged_disks() {
 }
 
 #[test]
-fn internal_disk_is_read_only() {
-    let internal = std::env::temp_dir().join(format!("kazupc-ro0-{}.kvd", std::process::id()));
-    let target = std::env::temp_dir().join(format!("kazupc-ro1-{}.kvd", std::process::id()));
-    VirtualDisk::create(&internal, 1024 * 1024).unwrap();
-    VirtualDisk::create(&target, 1024 * 1024).unwrap();
+fn slot_zero_is_a_plain_writable_disk() {
+    let disk0 = std::env::temp_dir().join(format!("kazupc-disk0-{}.kvd", std::process::id()));
+    let disk1 = std::env::temp_dir().join(format!("kazupc-disk1-{}.kvd", std::process::id()));
+    VirtualDisk::create(&disk0, 1024 * 1024).unwrap();
+    VirtualDisk::create(&disk1, 1024 * 1024).unwrap();
     let mut pc = KazuPC::new(KazuPCConfig {
         ram_size: 1024 * 1024,
         ..Default::default()
@@ -144,8 +141,8 @@ fn internal_disk_is_read_only() {
     .unwrap();
     let controller = pc.enable_storage(BASE).unwrap();
     let mut manager = DiskManager::new();
-    manager.stage(0, Some(&internal)).unwrap();
-    manager.stage(1, Some(&target)).unwrap();
+    manager.stage(0, Some(&disk0)).unwrap();
+    manager.stage(1, Some(&disk1)).unwrap();
     manager.apply(&controller).unwrap();
 
     let command = |slot: u32, operation: u32, lba: u32, dma: u32| {
@@ -158,28 +155,28 @@ fn internal_disk_is_read_only() {
         (get(&pc, 8), get(&pc, 36))
     };
 
-    // DISK_FLAGS: slot 0 present but not writable, slot 1 both.
+    // DISK_FLAGS: both slots present and writable; empty slot is 0.
     put(&pc, 16, 0);
-    assert_eq!(get(&pc, 60), 1);
+    assert_eq!(get(&pc, 60), 3);
     put(&pc, 16, 1);
     assert_eq!(get(&pc, 60), 3);
+    put(&pc, 16, 7);
+    assert_eq!(get(&pc, 60), 0);
 
+    // Slot 0 accepts writes like any other slot (the installer
+    // protection is guest-side boot-disk exclusion, not host
+    // write protection).
     pc.write_memory(0x2000, &[0xa5u8; 512]).unwrap();
-    // WRITE to the internal disk is rejected with ERROR 6 and the
-    // image is untouched (sector still reads back as zeros).
-    assert_eq!(command(0, 2, 0, 0x2000), (3, 6));
-    assert_eq!(command(0, 1, 0, 0x3000), (2, 0));
-    assert_eq!(pc.read_memory(0x3000, 512).unwrap(), vec![0; 512]);
-    // FLUSH on the read-only slot succeeds as a no-op.
+    assert_eq!(command(0, 2, 0, 0x2000), (2, 0));
     assert_eq!(command(0, 3, 0, 0), (2, 0));
-    // The removable slot accepts the same write.
+    assert_eq!(command(0, 1, 0, 0x3000), (2, 0));
+    assert_eq!(pc.read_memory(0x3000, 512).unwrap(), vec![0xa5; 512]);
     assert_eq!(command(1, 2, 0, 0x2000), (2, 0));
-    assert_eq!(command(1, 3, 0, 0), (2, 0));
     assert_eq!(command(1, 1, 0, 0x3000), (2, 0));
     assert_eq!(pc.read_memory(0x3000, 512).unwrap(), vec![0xa5; 512]);
 
     drop(controller);
     drop(pc);
-    std::fs::remove_file(internal).unwrap();
-    std::fs::remove_file(target).unwrap();
+    std::fs::remove_file(disk0).unwrap();
+    std::fs::remove_file(disk1).unwrap();
 }

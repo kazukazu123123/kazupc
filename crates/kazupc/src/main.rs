@@ -922,9 +922,8 @@ fn main() -> Result<(), String> {
         if v == "--max" {
             speed = 0;
         } else if v == "--disk" {
-            // Slot 0 is the fixed internal disk; --disk fills 1..MAX_DISKS.
-            if disk_paths.len() >= MAX_DISKS - 1 {
-                return Err(format!("At most {} disks", MAX_DISKS - 1));
+            if disk_paths.len() >= MAX_DISKS {
+                return Err(format!("At most {MAX_DISKS} disks"));
             }
             disk_paths.push(PathBuf::from(args.next().ok_or("Missing --disk path")?));
         } else if v == "--displays" {
@@ -952,22 +951,37 @@ fn main() -> Result<(), String> {
                 .parse::<u64>()
                 .map_err(|_| "Invalid speed")?;
         } else {
-            return Err("Usage: kazupc [--disk image.kvd]... [--cores N] [--displays N] [--max | --speed N] (slot 0 is the fixed read-only internal.kvd)".into());
+            return Err("Usage: kazupc [--disk image.kvd]... [--cores N] [--displays N] [--max | --speed N]".into());
         }
     }
-    // The internal disk is always present in slot 0, created on first
-    // run. Firmware boots it before removable media.
-    let internal = PathBuf::from("internal.kvd");
-    if !internal.exists() {
-        VirtualDisk::create(&internal, 64 * 1024 * 1024).map_err(|e| e.to_string())?;
+    // All eight slots are plain disks from the [disks] config
+    // section (empty path = not attached). A configured path that
+    // does not exist yet is created as a 64 MiB image so a fresh
+    // machine boots with its default disk0. --disk images fill the
+    // lowest-numbered empty slots.
+    let mut slots: [Option<PathBuf>; MAX_DISKS] = Default::default();
+    for (slot, path) in config.disks.iter().enumerate() {
+        if path.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(path);
+        if !path.exists() {
+            VirtualDisk::create(&path, 64 * 1024 * 1024)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        slots[slot] = Some(path);
+    }
+    for path in &disk_paths {
+        let Some(slot) = slots.iter().position(Option::is_none) else {
+            return Err("No empty disk slot for --disk (all 8 slots are configured)".into());
+        };
+        slots[slot] = Some(path.clone());
     }
     let disks = Arc::new(Mutex::new(DiskManager::new()));
-    disks.lock().unwrap().stage(0, Some(internal.as_path()))?;
-    for (slot, path) in disk_paths.iter().enumerate() {
-        disks
-            .lock()
-            .unwrap()
-            .stage(slot + 1, Some(path.as_path()))?;
+    for (slot, path) in slots.iter().enumerate() {
+        if let Some(path) = path {
+            disks.lock().unwrap().stage(slot, Some(path.as_path()))?;
+        }
     }
     let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
     let frame_proxy = event_loop.create_proxy();
@@ -1184,7 +1198,7 @@ fn main() -> Result<(), String> {
         running_item: None,
         running_state,
         commands: command_tx,
-        disks: HostDiskUi { manager: disks },
+        disks: HostDiskUi::new(disks),
         worker_error,
         windows: vec![None; displays.len()],
         fps: Arc::new(AtomicU64::new(0)),
