@@ -229,6 +229,10 @@ fn gen_rust(spec: &Spec) -> Result<String, String> {
 }
 
 const C_API: &str = r#"
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* ---- Bus enumeration ---- */
 
 typedef struct {
@@ -546,6 +550,10 @@ static inline int kazupc_storage_write(uint32_t slot, uint64_t lba,
 static inline int kazupc_storage_flush(uint32_t slot) {
     return kazupc_storage_command(slot, KAZUPC_STORAGE_FLUSH, 0, 0, 0);
 }
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
 
 #endif /* KAZUPC_HAL_H */
 "#;

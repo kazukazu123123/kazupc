@@ -134,6 +134,10 @@
 #define KAZUPC_IRQ_STORAGE 0x2u
 #define KAZUPC_IRQ_VSYNC_BASE 0x3u
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* ---- Bus enumeration ---- */
 
 typedef struct {
@@ -451,5 +455,9 @@ static inline int kazupc_storage_write(uint32_t slot, uint64_t lba,
 static inline int kazupc_storage_flush(uint32_t slot) {
     return kazupc_storage_command(slot, KAZUPC_STORAGE_FLUSH, 0, 0, 0);
 }
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
 
 #endif /* KAZUPC_HAL_H */
