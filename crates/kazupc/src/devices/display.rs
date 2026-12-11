@@ -19,7 +19,9 @@ pub(crate) type DisplayMode = Arc<Mutex<(u32, u32)>>;
 pub(crate) fn mode_len(mode: (u32, u32)) -> usize {
     mode.0 as usize * mode.1 as usize * 4
 }
+
 pub type DisplayId = u32;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DisplayConfig {
     pub width: u32,
@@ -27,6 +29,7 @@ pub struct DisplayConfig {
     pub vram_addr: u64,
     pub refresh_rate: u32,
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DisplayInfo {
     pub id: DisplayId,
@@ -36,6 +39,7 @@ pub struct DisplayInfo {
     pub vram_addr: u64,
     pub refresh_rate: u32,
 }
+
 pub struct Frame {
     pub display_id: DisplayId,
     pub generation: u64,
@@ -43,6 +47,7 @@ pub struct Frame {
     pub height: u32,
     pub pixels: Vec<u8>,
 }
+
 pub(crate) struct Display {
     pub info: DisplayInfo,
     pub mode: DisplayMode,
@@ -55,6 +60,7 @@ pub(crate) struct Display {
     pub next_vsync: Option<Instant>,
     pub present: Option<(MappingId, Arc<Present>, u64)>,
 }
+
 impl Display {
     /// DisplayInfo with the current guest-selected mode filled in.
     pub fn current_info(&self) -> DisplayInfo {
@@ -108,6 +114,7 @@ pub(crate) struct Present {
     /// Scanned-out frame and flip counter (present counter read).
     pub front: std::sync::Mutex<(u64, Vec<u8>)>,
 }
+
 impl Present {
     pub fn new(
         space: &Arc<rsemu_core::space::AddressSpace>,
@@ -128,10 +135,12 @@ impl Present {
             front: std::sync::Mutex::new((0, vec![0; mode_len(initial)])),
         }
     }
+
     fn dims(&self) -> (u32, u32) {
         *self.mode.lock().unwrap()
     }
 }
+
 impl Present {
     /// Vblank flip: scan out the queued frame and cursor plane.
     /// Called by the machine on the refresh grid before the vsync
@@ -157,6 +166,7 @@ impl Present {
         }
         f.0 = f.0.wrapping_add(1);
     }
+
     /// Reset scanout state: black front buffer, no queued flip,
     /// cursor hidden. Returns the new flip counter.
     pub fn reset(&self) -> u64 {
@@ -169,6 +179,7 @@ impl Present {
         f.0 = f.0.wrapping_add(1);
         f.0
     }
+
     pub fn pixels(&self) -> Vec<u8> {
         let (width, height) = self.dims();
         let mut pixels = self.front.lock().unwrap().1.clone();
@@ -199,6 +210,7 @@ impl Present {
         pixels
     }
 }
+
 impl crate::MemOps for Present {
     fn read(&self, o: u64, d: &mut [u8], _: crate::MemAttrs) -> crate::MemResult {
         if d.len() != 4 {
@@ -215,6 +227,7 @@ impl crate::MemOps for Present {
         d.copy_from_slice(&value.to_le_bytes());
         Ok(())
     }
+
     fn write(&self, o: u64, d: &[u8], _: crate::MemAttrs) -> crate::MemResult {
         if d.len() != 4 {
             return Err(crate::BusError::BadAccess);

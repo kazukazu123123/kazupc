@@ -1,4 +1,5 @@
 use crate::{Event, Rect, Ui, theme as t};
+
 pub struct ScrollBar {
     pub bounds: Rect,
     pub total: usize,
@@ -6,10 +7,12 @@ pub struct ScrollBar {
     pub offset: usize,
     pub drag: Option<i32>,
 }
+
 impl ScrollBar {
     pub fn max_offset(&self) -> usize {
         self.total.saturating_sub(self.visible)
     }
+
     pub fn thumb(&self) -> Rect {
         let r = self.bounds;
         let h = r.h.max(0);
@@ -28,10 +31,12 @@ impl ScrollBar {
         };
         Rect::new(r.x, r.y + y, r.w, size)
     }
+
     pub fn draw(&self, ui: &Ui) {
         self.bounds.fill(ui, t::FIELD);
         self.thumb().fill(ui, t::ACTIVE);
     }
+
     pub fn update(&mut self, e: &Event, x: i32, y: i32) -> bool {
         let old = self.offset;
         let max = self.max_offset();

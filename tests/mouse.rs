@@ -1,8 +1,11 @@
 use kazupc::KazuPC;
+
 const BASE: u64 = 0x20000;
+
 fn reg(pc: &KazuPC, o: u64) -> i32 {
     i32::from_le_bytes(pc.read_memory(BASE + o, 4).unwrap().try_into().unwrap())
 }
+
 #[test]
 fn mouse_modes_and_reset() {
     let mut pc = KazuPC::default();
@@ -29,6 +32,7 @@ fn mouse_modes_and_reset() {
     assert_eq!(reg(&pc, 20), 0);
     assert_eq!(reg(&pc, 32), 0);
 }
+
 #[test]
 fn guest_reads_consume_relative_motion() {
     let mut pc = KazuPC::default();
@@ -49,6 +53,7 @@ fn guest_reads_consume_relative_motion() {
     assert_eq!(pc.read_memory(0x100, 4).unwrap(), (-19i32).to_le_bytes());
     assert_eq!(pc.read_memory(0x104, 4).unwrap(), [0; 4]);
 }
+
 #[test]
 fn shared_mouse_and_keyboard_survive_machine_rebuild() {
     // Config reload on reset rebuilds the machine around the same

@@ -1,13 +1,17 @@
 use std::{env, fs, path::PathBuf, process::Command};
+
 fn u16_at(b: &[u8], p: usize) -> usize {
     u16::from_le_bytes(b[p..p + 2].try_into().unwrap()) as usize
 }
+
 fn u32_at(b: &[u8], p: usize) -> u32 {
     u32::from_le_bytes(b[p..p + 4].try_into().unwrap())
 }
+
 fn u64_at(b: &[u8], p: usize) -> u64 {
     u64::from_le_bytes(b[p..p + 8].try_into().unwrap())
 }
+
 fn rom(b: &[u8]) -> Vec<u8> {
     const BASE: u64 = 0x100000000;
     assert!(
@@ -43,6 +47,7 @@ fn rom(b: &[u8]) -> Vec<u8> {
     assert!(!out.is_empty(), "Empty firmware ROM");
     out
 }
+
 fn main() {
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../..");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());

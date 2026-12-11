@@ -4,6 +4,7 @@ use std::{
     sync::{Arc, Condvar, Mutex},
     thread::{self, JoinHandle},
 };
+
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoreState {
@@ -13,17 +14,20 @@ pub enum CoreState {
     Halted,
     Waiting,
 }
+
 struct Control {
     state: CoreState,
     entry: Option<u64>,
     quit: bool,
     busy: bool,
 }
+
 pub(crate) struct Secondary {
     irq: Arc<LocalIrq>,
     control: Arc<(Mutex<Control>, Condvar)>,
     thread: Option<JoinHandle<()>>,
 }
+
 impl Secondary {
     pub fn new(id: u32, space: Arc<AddressSpace>) -> Result<Self, String> {
         let control = Arc::new((
@@ -91,9 +95,11 @@ impl Secondary {
             thread: Some(thread),
         })
     }
+
     pub fn state(&self) -> CoreState {
         self.control.0.lock().unwrap().state
     }
+
     pub fn start(&self, entry: u64) -> Result<(), String> {
         let mut s = self.control.0.lock().unwrap();
         if !matches!(s.state, CoreState::Parked | CoreState::Halted) {
@@ -104,6 +110,7 @@ impl Secondary {
         self.control.1.notify_one();
         Ok(())
     }
+
     pub fn pause(&self) {
         let mut s = self.control.0.lock().unwrap();
         if matches!(s.state, CoreState::Running | CoreState::Waiting) {
@@ -113,6 +120,7 @@ impl Secondary {
             }
         }
     }
+
     pub fn resume(&self) {
         let mut s = self.control.0.lock().unwrap();
         if s.state == CoreState::Paused {
@@ -120,6 +128,7 @@ impl Secondary {
             self.control.1.notify_one();
         }
     }
+
     pub fn park(&self) {
         let mut s = self.control.0.lock().unwrap();
         s.state = CoreState::Parked;
@@ -129,6 +138,7 @@ impl Secondary {
         }
     }
 }
+
 impl Drop for Secondary {
     fn drop(&mut self) {
         {
@@ -146,19 +156,23 @@ use std::sync::{
     Weak,
     atomic::{AtomicBool, Ordering},
 };
+
 pub const SMP_BASE: u64 = 0x3_0001_a000;
 pub const SMP_SIZE: u64 = 0x1000;
+
 pub(crate) struct Smp {
     irqs: Vec<Arc<LocalIrq>>,
     cores: Vec<Weak<(Mutex<Control>, Condvar)>>,
     enabled: AtomicBool,
     entries: Mutex<Vec<u64>>,
 }
+
 impl std::fmt::Debug for Smp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Smp").finish()
     }
 }
+
 impl Smp {
     pub fn new(cores: &[Secondary]) -> Self {
         Self {
@@ -170,9 +184,11 @@ impl Smp {
             entries: Mutex::new(vec![0; cores.len()]),
         }
     }
+
     pub fn enable(&self, v: bool) {
         self.enabled.store(v, Ordering::Release);
     }
+
     pub fn reset(&self) {
         self.entries.lock().unwrap().fill(0);
         for irq in &self.irqs {
@@ -180,6 +196,7 @@ impl Smp {
         }
     }
 }
+
 impl MemOps for Smp {
     fn read(&self, o: u64, d: &mut [u8], _: MemAttrs) -> MemResult {
         if o >= 0x800 {
@@ -226,6 +243,7 @@ impl MemOps for Smp {
         d.copy_from_slice(&v.to_le_bytes());
         Ok(())
     }
+
     fn write(&self, o: u64, d: &[u8], _: MemAttrs) -> MemResult {
         if o >= 0x800 {
             return self.irq_write(o, d);
@@ -283,11 +301,13 @@ impl MemOps for Smp {
 
 use std::sync::atomic::AtomicU64;
 use std::time::Instant;
+
 struct LocalIrq {
     ipi: AtomicBool,
     compare: AtomicU64,
     epoch: Mutex<Instant>,
 }
+
 impl LocalIrq {
     fn new() -> Self {
         Self {
@@ -296,9 +316,11 @@ impl LocalIrq {
             epoch: Mutex::new(Instant::now()),
         }
     }
+
     fn now(&self) -> u64 {
         self.epoch.lock().unwrap().elapsed().as_micros() as u64
     }
+
     fn pending(&self) -> u64 {
         (if self.ipi.load(Ordering::Acquire) {
             8
@@ -310,16 +332,19 @@ impl LocalIrq {
             0
         })
     }
+
     fn reset(&self) {
         self.ipi.store(false, Ordering::Release);
         self.compare.store(u64::MAX, Ordering::Release);
         *self.epoch.lock().unwrap() = Instant::now();
     }
 }
+
 impl Smp {
     pub fn pending(&self, id: usize) -> u64 {
         self.irqs[id].pending()
     }
+
     fn irq_read(&self, o: u64, d: &mut [u8]) -> MemResult {
         let id = ((o - 0x800) / 32) as usize;
         let r = (o - 0x800) % 32;
@@ -333,6 +358,7 @@ impl Smp {
         }
         Ok(())
     }
+
     fn irq_write(&self, o: u64, d: &[u8]) -> MemResult {
         let id = ((o - 0x800) / 32) as usize;
         let r = (o - 0x800) % 32;

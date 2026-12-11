@@ -1,9 +1,11 @@
 use kazupc::{DisplayConfig, KazuPC, KazuPCConfig, Metrics, State, VirtualDisk};
 use std::sync::{Arc, atomic::Ordering};
 use std::time::{Duration, Instant};
+
 fn path(name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("kazupc-{name}-{}.kvd", std::process::id()))
 }
+
 #[test]
 fn raw_boot_record_roundtrip() {
     let file = path("boot-record");
@@ -23,6 +25,7 @@ fn raw_boot_record_roundtrip() {
     drop(disk);
     std::fs::remove_file(file).unwrap();
 }
+
 #[test]
 fn firmware_boots_a_guest_from_kvd() {
     let file = path("boot-emulation");

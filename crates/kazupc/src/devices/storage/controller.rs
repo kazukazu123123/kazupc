@@ -46,6 +46,7 @@ pub struct StorageController {
     slots: Mutex<Slots>,
     regs: Mutex<Registers>,
 }
+
 impl StorageController {
     pub fn new(space: &Arc<AddressSpace>, ram_size: u64, irq: Arc<InterruptSignal>) -> Self {
         Self {

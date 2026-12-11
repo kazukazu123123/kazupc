@@ -1,12 +1,15 @@
 use crate::{BusError, MemAttrs, MemOps, MemResult};
 use std::sync::atomic::{AtomicU32, Ordering};
+
 #[derive(Debug, Default)]
 pub(crate) struct SystemController(AtomicU32);
+
 impl SystemController {
     pub fn take(&self) -> u32 {
         self.0.swap(0, Ordering::AcqRel)
     }
 }
+
 impl MemOps for SystemController {
     fn read(&self, o: u64, d: &mut [u8], _: MemAttrs) -> MemResult {
         if o != 0 || d.len() != 4 {
@@ -15,6 +18,7 @@ impl MemOps for SystemController {
         d.copy_from_slice(&self.0.load(Ordering::Acquire).to_le_bytes());
         Ok(())
     }
+
     fn write(&self, o: u64, d: &[u8], _: MemAttrs) -> MemResult {
         if o != 0 || d.len() != 4 {
             return Err(BusError::BadAccess);

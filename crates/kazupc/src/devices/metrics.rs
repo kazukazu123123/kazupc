@@ -1,10 +1,12 @@
 use crate::{BusError, MemAttrs, MemOps, MemResult};
 use std::sync::atomic::{AtomicU64, Ordering};
+
 #[derive(Debug, Default)]
 pub struct Metrics {
     pub busy: AtomicU64,
     pub ram: AtomicU64,
 }
+
 impl MemOps for Metrics {
     fn read(&self, o: u64, d: &mut [u8], _: MemAttrs) -> MemResult {
         let v = match o {
@@ -18,6 +20,7 @@ impl MemOps for Metrics {
         d.copy_from_slice(&v.to_le_bytes());
         Ok(())
     }
+
     fn write(&self, _: u64, _: &[u8], _: MemAttrs) -> MemResult {
         Err(BusError::BadAccess)
     }

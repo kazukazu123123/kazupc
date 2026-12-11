@@ -1,8 +1,10 @@
 use crate::{Rect, Ui, theme as t};
+
 pub struct Sidebar<'a> {
     pub bounds: Rect,
     pub labels: &'a [&'a str],
 }
+
 impl Sidebar<'_> {
     pub fn row(&self, i: usize) -> Rect {
         Rect::new(
@@ -12,9 +14,11 @@ impl Sidebar<'_> {
             30,
         )
     }
+
     pub fn hit(&self, x: i32, y: i32) -> Option<usize> {
         (0..self.labels.len()).find(|&i| self.row(i).contains(x, y))
     }
+
     pub fn draw(&self, ui: &Ui, selected: usize, focus: bool, hover: Option<usize>) {
         self.bounds.fill(ui, t::PANEL);
         for (i, label) in self.labels.iter().enumerate() {

@@ -1,4 +1,5 @@
 use kazupc::{DisplayConfig, KazuPC, State};
+
 #[test]
 fn guest_reset_clears_devices_and_restarts() {
     let mut pc = KazuPC::default();

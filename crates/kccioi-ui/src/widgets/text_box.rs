@@ -1,4 +1,5 @@
 use crate::{Event, Rect, Ui, theme as t};
+
 pub struct TextBox<const N: usize> {
     pub bounds: Rect,
     bytes: [u8; N],
@@ -6,6 +7,7 @@ pub struct TextBox<const N: usize> {
     cursor: usize,
     anchor: usize,
 }
+
 impl<const N: usize> TextBox<N> {
     pub fn new(bounds: Rect) -> Self {
         Self {
@@ -16,15 +18,19 @@ impl<const N: usize> TextBox<N> {
             anchor: 0,
         }
     }
+
     pub fn text(&self) -> &str {
         core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
     }
+
     pub fn cursor(&self) -> usize {
         self.cursor
     }
+
     pub fn selection(&self) -> core::ops::Range<usize> {
         self.anchor.min(self.cursor)..self.anchor.max(self.cursor)
     }
+
     fn erase_selection(&mut self) -> bool {
         let r = self.selection();
         if r.is_empty() {
@@ -36,6 +42,7 @@ impl<const N: usize> TextBox<N> {
         self.anchor = r.start;
         true
     }
+
     pub fn insert(&mut self, b: u8) -> bool {
         if !(32..=126).contains(&b) || self.len - self.selection().len() == N {
             return false;
@@ -49,6 +56,7 @@ impl<const N: usize> TextBox<N> {
         self.anchor = self.cursor;
         true
     }
+
     pub fn update(&mut self, e: &Event, focus: bool) -> bool {
         if !focus {
             return false;
@@ -100,6 +108,7 @@ impl<const N: usize> TextBox<N> {
             _ => false,
         }
     }
+
     pub fn draw(&self, ui: &Ui, focus: bool) {
         let r = self.bounds;
         r.fill(ui, t::FIELD);

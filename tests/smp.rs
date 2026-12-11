@@ -1,5 +1,6 @@
 use kazupc::{CoreState, KazuPC, KazuPCConfig};
 use std::time::{Duration, Instant};
+
 #[test]
 fn secondary_harts_share_memory() {
     let mut pc = KazuPC::new(KazuPCConfig {

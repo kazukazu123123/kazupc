@@ -1,9 +1,12 @@
 use kazupc::{DiskManager, KazuPC, KazuPCConfig, VirtualDisk};
+
 const BASE: u64 = 0x3_0000_a000;
+
 fn put(pc: &KazuPC, offset: u64, value: u32) {
     pc.write_memory(BASE + offset, &value.to_le_bytes())
         .unwrap();
 }
+
 fn get(pc: &KazuPC, offset: u64) -> u32 {
     u32::from_le_bytes(
         pc.read_memory(BASE + offset, 4)

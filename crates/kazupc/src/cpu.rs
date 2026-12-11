@@ -114,9 +114,11 @@ impl Cpu {
             waiting: hart.is_waiting(),
         }
     }
+
     pub fn is_waiting(&self) -> bool {
         self.core.lock().unwrap().hart.is_waiting()
     }
+
     pub fn set_interrupt(&self, mask: u64, asserted: bool) {
         let mut core = self.core.lock().unwrap();
         if asserted {
@@ -127,6 +129,7 @@ impl Cpu {
         let mask = core.irq_mask;
         core.hart.set_interrupt(mask);
     }
+
     pub fn run(&self, max_steps: usize) -> RunResult {
         let mut core = self.core.lock().unwrap();
         let BriskCore { hart, space, .. } = &mut *core;

@@ -2,6 +2,7 @@ use crate::devices::display::DisplayMode;
 use crate::{BusError, MemAttrs, MemOps, MemResult};
 use rsemu_core::space::AddressSpace;
 use std::sync::{Arc, Mutex, Weak};
+
 #[derive(Debug)]
 pub(crate) struct Gpu {
     space: Weak<AddressSpace>,
@@ -10,11 +11,13 @@ pub(crate) struct Gpu {
     regs: Mutex<[u32; 7]>,
     source: Mutex<[u32; 2]>,
 }
+
 impl Gpu {
     pub(crate) fn reset(&self) {
         *self.regs.lock().unwrap() = [0; 7];
         *self.source.lock().unwrap() = [0; 2];
     }
+
     pub fn new(space: &Arc<AddressSpace>, vram_addr: u64, mode: DisplayMode) -> Self {
         Self {
             space: Arc::downgrade(space),
@@ -25,6 +28,7 @@ impl Gpu {
         }
     }
 }
+
 impl MemOps for Gpu {
     fn read(&self, o: u64, d: &mut [u8], _: MemAttrs) -> MemResult {
         if d.len() != 4 || o % 4 != 0 {
@@ -45,6 +49,7 @@ impl MemOps for Gpu {
         d.copy_from_slice(&value.to_le_bytes());
         Ok(())
     }
+
     fn write(&self, o: u64, d: &[u8], _: MemAttrs) -> MemResult {
         if d.len() == 4 && matches!(o, 52 | 56) {
             self.source.lock().unwrap()[((o - 52) / 4) as usize] =
@@ -166,12 +171,14 @@ impl MemOps for Gpu {
         Ok(())
     }
 }
+
 fn blend(pixel: &mut [u8], c: u32, a: u32) {
     for (k, p) in pixel[..3].iter_mut().enumerate() {
         *p = ((((c >> (k * 8)) & 255) * a + u32::from(*p) * (255 - a) + 127) / 255) as u8;
     }
     pixel[3] = 0;
 }
+
 fn font(c: u8) -> [u8; 7] {
     match c.to_ascii_uppercase() {
         b'A' => [14, 17, 17, 31, 17, 17, 17],

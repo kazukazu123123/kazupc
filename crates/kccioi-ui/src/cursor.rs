@@ -1,4 +1,5 @@
 use crate::Ui;
+
 const ARROW: [&[u8; 16]; 24] = [
     b"X...............",
     b"XX..............",
@@ -25,6 +26,7 @@ const ARROW: [&[u8; 16]; 24] = [
     b"........XX......",
     b"................",
 ];
+
 const HAND: [&[u8; 16]; 24] = [
     b"....XXX.........",
     b"...XWWWX........",
@@ -51,11 +53,13 @@ const HAND: [&[u8; 16]; 24] = [
     b"................",
     b"................",
 ];
+
 pub struct Cursor {
     x: i32,
     y: i32,
     shape: Option<bool>,
 }
+
 impl Cursor {
     pub const fn new() -> Self {
         Self {
@@ -64,15 +68,18 @@ impl Cursor {
             shape: None,
         }
     }
+
     pub fn bounds(&self) -> crate::Rect {
         crate::Rect::new(self.x, self.y, 0, 0)
     }
+
     pub fn hide(&mut self, _: &Ui) {
         self.shape = None;
         if let Some(a) = kazupc_hal::find(5) {
             kazupc_hal::write(a + 28, 0);
         }
     }
+
     pub fn show(&mut self, _: &Ui, x: i32, y: i32, hand: bool) {
         let Some(a) = kazupc_hal::find(5) else {
             return;

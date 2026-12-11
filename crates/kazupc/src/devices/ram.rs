@@ -11,6 +11,7 @@ impl Ram {
             store: Arc::new(RamStore::try_new(size).map_err(|e| format!("{e:?}"))?),
         })
     }
+
     pub fn region(&self) -> Region {
         Region::ram("ram", Arc::clone(&self.store))
     }

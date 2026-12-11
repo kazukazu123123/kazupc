@@ -26,6 +26,7 @@ pub struct VirtualDisk {
     sectors: u64,
     blocks: BTreeMap<u64, u64>,
 }
+
 impl VirtualDisk {
     pub fn create(path: impl AsRef<Path>, bytes: u64) -> io::Result<Self> {
         Self::create_inner(path.as_ref(), bytes, false)

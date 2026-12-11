@@ -23,18 +23,21 @@ pub enum State {
     Running,
     Paused,
 }
+
 #[derive(Debug)]
 pub enum StopReason {
     CpuExit(Exit),
     StepBudget,
     Requested,
 }
+
 #[derive(Debug)]
 pub struct StoppedEvent {
     pub steps: usize,
     pub cycles: u64,
     pub reason: StopReason,
 }
+
 type Handler<T> = Box<dyn FnMut(&T)>;
 
 #[derive(Debug, Clone, Copy)]
@@ -44,6 +47,7 @@ pub struct KazuPCConfig {
     pub speed: u64,
     pub console_addr: u64,
 }
+
 impl Default for KazuPCConfig {
     fn default() -> Self {
         Self {
@@ -88,11 +92,13 @@ pub struct KazuPC {
     exceptions: Vec<Handler<Exit>>,
     last_exit: Option<Exit>,
 }
+
 impl Default for KazuPC {
     fn default() -> Self {
         Self::new(KazuPCConfig::default()).expect("default configuration")
     }
 }
+
 impl KazuPC {
     pub fn new(config: KazuPCConfig) -> Result<Self, String> {
         if config.ram_size == 0
@@ -173,6 +179,7 @@ impl KazuPC {
             last_exit: None,
         })
     }
+
     pub fn install_firmware(&mut self, address: u64, bytes: &[u8]) -> Result<(), String> {
         if self.state != State::Stopped || bytes.is_empty() {
             return Err("Invalid firmware or running PC".into());
@@ -193,9 +200,11 @@ impl KazuPC {
         self.cpu = Cpu::new(self.space.clone(), address, 0);
         Ok(())
     }
+
     pub fn core_count(&self) -> u32 {
         self.config.cores
     }
+
     pub fn core_state(&self, id: u32) -> Option<crate::CoreState> {
         if id == 0 {
             return Some(match self.state {
@@ -206,6 +215,7 @@ impl KazuPC {
         }
         self.secondary.get((id - 1) as usize).map(|c| c.state())
     }
+
     pub fn start_core(&self, id: u32, entry: u64) -> Result<(), String> {
         if self.state != State::Running || id == 0 || entry % 2 != 0 {
             return Err("Invalid core start".into());
@@ -215,6 +225,7 @@ impl KazuPC {
             .ok_or("Invalid core ID")?
             .start(entry)
     }
+
     pub fn park_core(&self, id: u32) -> Result<(), String> {
         if id == 0 {
             return Err("Cannot park boot core".into());
@@ -225,33 +236,43 @@ impl KazuPC {
             .park();
         Ok(())
     }
+
     pub fn ram_size(&self) -> u64 {
         self.config.ram_size
     }
+
     pub fn console_addr(&self) -> u64 {
         self.config.console_addr
     }
+
     pub fn state(&self) -> State {
         self.state
     }
+
     pub fn on_started(&mut self, f: impl FnMut(&()) + 'static) {
         self.started.push(Box::new(f));
     }
+
     pub fn on_stopped(&mut self, f: impl FnMut(&StoppedEvent) + 'static) {
         self.stopped.push(Box::new(f));
     }
+
     pub fn on_paused(&mut self, f: impl FnMut(&()) + 'static) {
         self.paused.push(Box::new(f));
     }
+
     pub fn on_resumed(&mut self, f: impl FnMut(&()) + 'static) {
         self.resumed.push(Box::new(f));
     }
+
     pub fn on_reset(&mut self, f: impl FnMut(&()) + 'static) {
         self.reset_handlers.push(Box::new(f));
     }
+
     pub fn on_exception(&mut self, f: impl FnMut(&Exit) + 'static) {
         self.exceptions.push(Box::new(f));
     }
+
     pub fn start(&mut self) {
         if self.state != State::Stopped {
             return;
@@ -265,6 +286,7 @@ impl KazuPC {
             f(&());
         }
     }
+
     pub fn pause(&mut self) {
         if self.state == State::Running {
             for c in &self.secondary {
@@ -277,6 +299,7 @@ impl KazuPC {
             }
         }
     }
+
     pub fn resume(&mut self) {
         if self.state == State::Paused {
             for c in &self.secondary {
@@ -289,6 +312,7 @@ impl KazuPC {
             }
         }
     }
+
     fn finish(&mut self, reason: StopReason) {
         self.smp.enable(false);
         for c in &self.secondary {
@@ -304,11 +328,13 @@ impl KazuPC {
             f(&event);
         }
     }
+
     pub fn stop(&mut self) {
         if self.state != State::Stopped {
             self.finish(StopReason::Requested);
         }
     }
+
     /// Park the mouse at the center of display 0 (or the first
     /// display) in absolute coordinates.
     fn center_mouse(&self) {
@@ -318,6 +344,7 @@ impl KazuPC {
         let (width, height) = *display.mode.lock().unwrap();
         mouse.center(width as i32 / 2, height as i32 / 2);
     }
+
     /// Warm reset: retain RAM, ROM and NVRAM; reset built-in devices.
     pub fn reset(&mut self) {
         self.stop();
@@ -365,37 +392,46 @@ impl KazuPC {
             f(&());
         }
     }
+
     /// Target steps per second; zero means unlimited.
     pub fn set_speed(&mut self, steps_per_second: u64) {
         self.speed = steps_per_second;
     }
+
     pub fn speed(&self) -> u64 {
         self.speed
     }
+
     /// Host time spent executing guest code since the last call,
     /// excluding speed-limit pacing sleeps.
     pub fn take_exec_time(&mut self) -> Duration {
         std::mem::take(&mut self.exec_time)
     }
+
     /// Total guest steps executed since the last reset.
     pub fn total_steps(&self) -> usize {
         self.steps
     }
+
     /// Execute a cooperative slice; does not stop on slice exhaustion.
     pub fn is_waiting(&self) -> bool {
         self.cpu.is_waiting()
     }
+
     /// Snapshot of the boot hart for the CPU State window.
     pub fn cpu_snapshot(&self) -> crate::CpuSnapshot {
         self.cpu.snapshot()
     }
+
     /// The CPU exit that stopped the machine, if any. Cleared on start.
     pub fn last_exit(&self) -> Option<Exit> {
         self.last_exit
     }
+
     pub(crate) fn set_interrupt(&self, mask: u64, asserted: bool) {
         self.cpu.set_interrupt(mask, asserted);
     }
+
     pub fn add_system_controller(&mut self, address: u64) -> Result<(), String> {
         if self.system.is_some() {
             return Err("System controller already mapped".into());
@@ -405,10 +441,12 @@ impl KazuPC {
         self.system = Some(s);
         Ok(())
     }
+
     pub fn add_interrupt_controller(&mut self, address: u64) -> Result<(), String> {
         self.add_device("interrupt-controller", address, 8, self.input_irq.clone())?;
         Ok(())
     }
+
     pub fn add_timer(&mut self, address: u64) -> Result<(), String> {
         if self.timer.is_some() {
             return Err("Timer already mapped".into());
@@ -418,6 +456,7 @@ impl KazuPC {
         self.timer = Some(timer);
         Ok(())
     }
+
     pub fn enable_storage(
         &mut self,
         address: u64,
@@ -436,6 +475,7 @@ impl KazuPC {
         self.device_resets.push(Box::new(move || reset.reset()));
         Ok(c)
     }
+
     /// Vblank: flip each display's queued frame to scanout, then
     /// raise its vsync IRQ bit (8 << display index) on the refresh
     /// grid. Guests pace animation by waiting for this interrupt
@@ -458,6 +498,7 @@ impl KazuPC {
             d.next_vsync = Some(deadline);
         }
     }
+
     pub fn wait_for_work(&self, limit: Duration) {
         let vsync = self
             .displays
@@ -483,6 +524,7 @@ impl KazuPC {
         };
         self.input_irq.wait(timeout);
     }
+
     pub fn tick(&mut self, max_steps: usize) {
         if self.state != State::Running {
             return;
@@ -531,9 +573,11 @@ impl KazuPC {
             self.finish(StopReason::CpuExit(exit));
         }
     }
+
     pub fn run(&mut self) {
         self.run_for(10_000);
     }
+
     pub fn run_for(&mut self, max_steps: usize) {
         self.start();
         if self.state != State::Running {
@@ -549,18 +593,22 @@ impl KazuPC {
             self.finish(StopReason::StepBudget);
         }
     }
+
     pub fn read_memory(&self, address: u64, size: usize) -> MemResult<Vec<u8>> {
         let mut data = vec![0; size];
         self.space.read_bytes(address, &mut data, MemAttrs::DEBUG)?;
         Ok(data)
     }
+
     pub fn write_memory(&self, address: u64, data: &[u8]) -> MemResult {
         self.space.write_bytes(address, data, MemAttrs::DEBUG)
     }
+
     pub fn load_program(&self, program: &[u32]) -> MemResult {
         let data: Vec<u8> = program.iter().flat_map(|w| w.to_le_bytes()).collect();
         self.write_memory(RAM_BASE, &data)
     }
+
     pub fn add_display(&mut self, config: DisplayConfig) -> Result<DisplayId, String> {
         if self.state != State::Stopped {
             return Err("Stop CPU before adding display".into());
@@ -606,6 +654,7 @@ impl KazuPC {
         }
         Ok(id)
     }
+
     pub fn enable_gpu(&mut self, id: DisplayId, address: u64) -> Result<(), String> {
         let d = self.displays.get(&id).ok_or("Unknown display")?;
         let gpu = Arc::new(crate::devices::gpu::Gpu::new(
@@ -617,6 +666,7 @@ impl KazuPC {
         self.device_resets.push(Box::new(move || gpu.reset()));
         Ok(())
     }
+
     pub fn enable_present(&mut self, id: DisplayId, address: u64) -> Result<(), String> {
         if self.state != State::Stopped {
             return Err("Stop CPU first".into());
@@ -640,6 +690,7 @@ impl KazuPC {
         d.present = Some((mapping, p, 0));
         Ok(())
     }
+
     pub fn remove_display(&mut self, id: DisplayId) -> Result<(), String> {
         if self.state != State::Stopped {
             return Err("Stop CPU before removing display".into());
@@ -664,27 +715,35 @@ impl KazuPC {
         }
         Ok(())
     }
+
     pub fn list_displays(&self) -> Vec<DisplayInfo> {
         self.displays.values().map(|d| d.current_info()).collect()
     }
+
     pub fn get_display(&self, id: DisplayId) -> Option<DisplayInfo> {
         self.displays.get(&id).map(|d| d.current_info())
     }
+
     pub fn display_count(&self) -> usize {
         self.displays.len()
     }
+
     pub fn has_display(&self, id: DisplayId) -> bool {
         self.displays.contains_key(&id)
     }
+
     pub fn on_display_added(&mut self, f: impl FnMut(&DisplayInfo) + 'static) {
         self.display_added.push(Box::new(f));
     }
+
     pub fn on_display_removed(&mut self, f: impl FnMut(&DisplayInfo) + 'static) {
         self.display_removed.push(Box::new(f));
     }
+
     pub fn on_frame(&mut self, f: impl FnMut(&Frame) + 'static) {
         self.frame_handlers.push(Box::new(f));
     }
+
     pub fn capture_frame(&self, id: DisplayId) -> Result<Frame, String> {
         let d = self.displays.get(&id).ok_or("Unknown display")?;
         let (width, height) = *d.mode.lock().unwrap();
@@ -708,6 +767,7 @@ impl KazuPC {
             pixels,
         })
     }
+
     pub fn poll_displays(&mut self) -> Result<(), String> {
         if self.frame_handlers.is_empty() {
             return Ok(());
@@ -751,6 +811,7 @@ impl KazuPC {
     pub fn add_mouse(&mut self, address: u64) -> Result<Arc<crate::Mouse>, String> {
         self.add_mouse_with(Arc::new(crate::Mouse::default()), address)
     }
+
     /// Map an existing mouse device, e.g. one shared with a host UI
     /// across a machine rebuild. The device is reset and centered
     /// on display 0, as on a warm reset.
@@ -768,9 +829,11 @@ impl KazuPC {
         self.center_mouse();
         Ok(device)
     }
+
     pub fn add_keyboard(&mut self, address: u64) -> Result<Arc<crate::Keyboard>, String> {
         self.add_keyboard_with(Arc::new(crate::Keyboard::default()), address)
     }
+
     /// Map an existing keyboard device shared with a host UI across
     /// a machine rebuild. The device is reset, as on a warm reset.
     pub fn add_keyboard_with(
@@ -785,6 +848,7 @@ impl KazuPC {
         self.device_resets.push(Box::new(move || reset.reset()));
         Ok(device)
     }
+
     pub fn add_device(
         &mut self,
         name: &str,
@@ -815,6 +879,7 @@ impl KazuPC {
         self.bus.add(m, class, address, size, irq);
         Ok(m)
     }
+
     pub fn list_devices(&self) -> Vec<crate::DeviceInfo> {
         self.bus.list()
     }

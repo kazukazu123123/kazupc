@@ -1,4 +1,5 @@
 use kazupc::KazuPC;
+
 #[test]
 fn wfi_input_wakes() {
     let mut cpu = KazuPC::default();
@@ -18,6 +19,7 @@ fn wfi_input_wakes() {
     cpu.tick(100);
     assert_eq!(cpu.read_memory(0x100, 4).unwrap(), 42u32.to_le_bytes());
 }
+
 #[test]
 fn wfi_timer_wakes() {
     let mut cpu = KazuPC::default();
@@ -35,6 +37,7 @@ fn wfi_timer_wakes() {
     cpu.tick(100);
     assert_eq!(cpu.read_memory(0x100, 4).unwrap(), 42u32.to_le_bytes());
 }
+
 #[test]
 fn irq_ack() {
     let mut cpu = kazupc::KazuPC::default();

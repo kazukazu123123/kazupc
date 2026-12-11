@@ -1,4 +1,5 @@
 use crate::{Event, Rect, Ui, theme as t};
+
 pub struct ComboBox<'a> {
     pub bounds: Rect,
     pub options: &'a [&'a str],
@@ -7,6 +8,7 @@ pub struct ComboBox<'a> {
     pub highlight: usize,
     pub viewport: Rect,
 }
+
 impl ComboBox<'_> {
     pub fn popup_bounds(&self) -> Rect {
         let v = self.viewport;
@@ -25,11 +27,13 @@ impl ComboBox<'_> {
             h,
         )
     }
+
     pub fn row(&self, i: usize) -> Rect {
         let r = self.popup_bounds();
         let y = r.y + i as i32 * 26;
         Rect::new(r.x, y, r.w, (r.y + r.h - y).clamp(0, 26))
     }
+
     pub fn hit(&self, x: i32, y: i32) -> Option<usize> {
         if self.open {
             (0..self.options.len()).find(|&i| self.row(i).h == 26 && self.row(i).contains(x, y))
@@ -37,6 +41,7 @@ impl ComboBox<'_> {
             None
         }
     }
+
     pub fn draw(&self, ui: &Ui, hover: bool) {
         let r = self.bounds;
         r.fill(ui, if hover { t::FIELD_HOVER } else { t::FIELD });
@@ -50,6 +55,7 @@ impl ComboBox<'_> {
         );
         ui.text(r.x + r.w - 20, r.y + 6, "v", t::TEXT);
     }
+
     pub fn visible_bounds(&self, progress: u32) -> Rect {
         let r = self.popup_bounds();
         let h = (i64::from(r.h) * i64::from(progress.min(1024)) / 1024) as i32;
@@ -64,9 +70,11 @@ impl ComboBox<'_> {
             h,
         )
     }
+
     pub fn popup(&self, ui: &Ui, hover: Option<usize>) {
         self.popup_animated(ui, hover, if self.open { 1024 } else { 0 });
     }
+
     pub fn popup_animated(&self, ui: &Ui, hover: Option<usize>, progress: u32) {
         let clip = self.visible_bounds(progress);
         if clip.h <= 0 {
@@ -101,6 +109,7 @@ impl ComboBox<'_> {
             );
         }
     }
+
     pub fn update(&mut self, e: &Event, x: i32, y: i32, focus: bool) -> bool {
         if self.options.is_empty() {
             return false;

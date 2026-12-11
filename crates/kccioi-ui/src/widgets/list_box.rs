@@ -1,14 +1,17 @@
 use crate::{Event, Rect, Ui, theme as t};
+
 pub struct ListBox<'a> {
     pub bounds: Rect,
     pub items: &'a [&'a str],
     pub selected: usize,
     pub offset: usize,
 }
+
 impl ListBox<'_> {
     pub fn visible(&self) -> usize {
         (self.bounds.h.max(0) / 26) as usize
     }
+
     pub fn hit(&self, x: i32, y: i32) -> Option<usize> {
         if !self.bounds.contains(x, y) {
             return None;
@@ -17,6 +20,7 @@ impl ListBox<'_> {
         let i = self.offset.saturating_add(row);
         (row < self.visible() && i < self.items.len()).then_some(i)
     }
+
     pub fn draw(&self, ui: &Ui, hover: Option<usize>) {
         self.bounds.fill(ui, t::FIELD);
         for (row, label) in self
@@ -46,6 +50,7 @@ impl ListBox<'_> {
             );
         }
     }
+
     pub fn update(&mut self, e: &Event, x: i32, y: i32, focus: bool) -> bool {
         let old = (self.selected, self.offset);
         if self.items.is_empty() {

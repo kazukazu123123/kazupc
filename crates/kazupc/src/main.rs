@@ -24,6 +24,7 @@ use winit::{
     keyboard::{KeyCode, PhysicalKey},
     window::{CursorGrabMode, Window, WindowId},
 };
+
 const STATUS_BAR_HEIGHT: u32 = if cfg!(windows) { 22 } else { 0 };
 // The Win32 menu bar eats into the requested inner height, so the
 // window must be taller by this much for the guest frame to map
@@ -33,6 +34,7 @@ const MENU_BAR_HEIGHT: u32 = if cfg!(windows) { 20 } else { 0 };
 // count so a config reload on reset can add or remove displays
 // without recreating the render thread.
 const MAX_DISPLAYS: usize = 4;
+
 #[cfg(windows)]
 fn fmt_mips(v: f64) -> String {
     if v >= 100.0 {
@@ -43,6 +45,7 @@ fn fmt_mips(v: f64) -> String {
         format!("{v:.2}")
     }
 }
+
 /// Render a CPU snapshot as fixed-width text for the CPU State window.
 #[cfg(windows)]
 fn format_cpu_state(snapshot: &CpuSnapshot, steps: usize, state: State) -> String {
@@ -88,12 +91,15 @@ fn format_cpu_state(snapshot: &CpuSnapshot, steps: usize, state: State) -> Strin
     }
     out
 }
+
 enum MachineCommand {
     Run(bool),
     Speed(u64),
     Reset,
 }
+
 type SharedFrames = Arc<(Mutex<Vec<Option<kazupc::Frame>>>, Condvar)>;
+
 struct App {
     menu: Option<Menu>,
     speed: u64,
@@ -153,6 +159,7 @@ struct App {
     suppress_g: bool,
     error: Option<String>,
 }
+
 fn key(k: KeyCode) -> Option<u8> {
     use KeyCode::*;
     Some(match k {
@@ -335,6 +342,7 @@ impl App {
             }
         }
     }
+
     fn uncapture(&mut self) {
         if let Some(w) = self.windows.first().and_then(Option::as_ref) {
             if self.grabbed {
@@ -347,6 +355,7 @@ impl App {
         self.mouse.set_captured(false);
         self.mouse.release();
     }
+
     fn sync_mouse(&mut self) {
         let relative = self.mouse.relative_mode();
         if !relative {
@@ -360,10 +369,12 @@ impl App {
         }
         self.last_relative = relative;
     }
+
     fn confirm(message: &str) -> bool {
         tinyfiledialogs::message_box_yes_no("KazuPC", message, MessageBoxIcon::Question, YesNo::No)
             == YesNo::Yes
     }
+
     fn menu_event(&mut self, id: &str, el: &ActiveEventLoop) {
         match id {
             "machine.speed" => {
@@ -470,6 +481,7 @@ impl App {
             _ => {}
         }
     }
+
     fn start_render_thread(
         &self,
         windows: Vec<Arc<Window>>,
@@ -571,10 +583,12 @@ impl App {
             }
         });
     }
+
     fn fail(&mut self, e: String, el: &ActiveEventLoop) {
         self.error = Some(e);
         el.exit();
     }
+
     /// Pin the status bar to the bottom of display 0's client
     /// area. Position comes from the real client rect, not winit's
     /// inner size: the menu bar makes the two disagree by
@@ -619,6 +633,7 @@ impl App {
             }
         }
     }
+
     #[cfg(windows)]
     fn update_status(&mut self) {
         let Some(bar) = self.status_bar else {
@@ -675,6 +690,7 @@ impl App {
         }
     }
 }
+
 impl ApplicationHandler for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.windows.iter().any(Option::is_some) {
@@ -806,6 +822,7 @@ impl ApplicationHandler for App {
             self.fail(e, el);
         }
     }
+
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         #[cfg(windows)]
         if self.licenses.as_ref().is_some_and(|(_, w)| w.id() == id) {
@@ -924,7 +941,9 @@ impl ApplicationHandler for App {
             _ => {}
         }
     }
+
     fn user_event(&mut self, _el: &ActiveEventLoop, _event: ()) {}
+
     fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
         if self.grabbed && self.focused {
             if let DeviceEvent::MouseMotion { delta: (x, y) } = event {
@@ -932,6 +951,7 @@ impl ApplicationHandler for App {
             }
         }
     }
+
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         // Follow display/speed changes from a config reload on reset.
         let shared_displays = self.displays_shared.lock().unwrap().clone();
@@ -1029,6 +1049,7 @@ struct CliOverrides {
     display_count: Option<usize>,
     disks: Vec<PathBuf>,
 }
+
 fn effective_config(
     mut config: host_config::HostConfig,
     cli: &CliOverrides,
@@ -1044,6 +1065,7 @@ fn effective_config(
     }
     config
 }
+
 /// Resolve [disks] paths plus --disk images into slot assignments.
 /// A configured path that does not exist leaves the slot empty with
 /// a warning; images are never created automatically. --disk images
@@ -1076,6 +1098,7 @@ fn resolve_slots(
     }
     Ok(slots)
 }
+
 fn staged_manager(slots: &[Option<PathBuf>; MAX_DISKS]) -> Result<DiskManager, String> {
     let mut manager = DiskManager::new();
     for (slot, path) in slots.iter().enumerate() {
@@ -1085,6 +1108,7 @@ fn staged_manager(slots: &[Option<PathBuf>; MAX_DISKS]) -> Result<DiskManager, S
     }
     Ok(manager)
 }
+
 /// Host-side devices and channels shared across machine rebuilds, so
 /// the UI keeps working with the same mouse/keyboard handles and
 /// disk manager when a config reload replaces the machine.
@@ -1102,6 +1126,7 @@ struct SharedDevices {
     reset_flag: Arc<AtomicBool>,
     frame_proxy: EventLoopProxy<()>,
 }
+
 fn build_machine(
     config: &host_config::HostConfig,
     shared: &SharedDevices,
@@ -1194,6 +1219,7 @@ fn build_machine(
         .collect::<Result<Vec<_>, _>>()?;
     Ok((cpu, infos, controller))
 }
+
 fn publish(
     shared: &SharedDevices,
     config: &host_config::HostConfig,
@@ -1212,6 +1238,7 @@ fn publish(
     shared.frame_epoch.fetch_add(1, Ordering::AcqRel);
     shared.frames.1.notify_all();
 }
+
 fn structural_change(a: &host_config::HostConfig, b: &host_config::HostConfig) -> bool {
     a.cores != b.cores
         || a.ram_mb != b.ram_mb
@@ -1220,6 +1247,7 @@ fn structural_change(a: &host_config::HostConfig, b: &host_config::HostConfig) -
         || a.display_height != b.display_height
         || a.refresh_rate != b.refresh_rate
 }
+
 /// Reset with a config reload. `already_reset` is true for
 /// guest-initiated resets, where the machine has already reset (and
 /// restarted, unless it was a shutdown) inside `tick` before the

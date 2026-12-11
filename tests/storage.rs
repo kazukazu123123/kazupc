@@ -1,4 +1,5 @@
 use kazupc::VirtualDisk;
+
 #[test]
 fn virtual_disk_roundtrip() {
     let path = std::env::temp_dir().join(format!("kazupc-storage-{}.kvd", std::process::id()));

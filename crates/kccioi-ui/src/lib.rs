@@ -1,4 +1,5 @@
 #![no_std]
+
 mod cursor;
 mod geometry;
 pub mod theme;
@@ -6,11 +7,13 @@ pub mod widgets;
 pub use geometry::Rect;
 
 pub use cursor::Cursor;
+
 pub struct Ui {
     pub display: kazupc_hal::Display,
     gpu: usize,
     clip: core::cell::Cell<Option<Rect>>,
 }
+
 impl Ui {
     pub fn new() -> Self {
         Self {
@@ -19,9 +22,11 @@ impl Ui {
             clip: core::cell::Cell::new(None),
         }
     }
+
     pub fn set_clip(&self, clip: Option<Rect>) {
         self.clip.set(clip);
     }
+
     pub fn rect(&self, x: i32, y: i32, w: i32, hh: i32, c: u32) {
         let clip =
             self.clip
@@ -41,17 +46,21 @@ impl Ui {
         kazupc_hal::write(self.gpu + 16, c);
         kazupc_hal::write(self.gpu + 20, 1);
     }
+
     pub fn rounded(&self, x: i32, y: i32, w: i32, hh: i32, c: u32) {
         self.rect(x + 3, y, w - 6, hh, c);
         self.rect(x, y + 3, w, hh - 6, c);
         self.rect(x + 1, y + 1, w - 2, hh - 2, c);
     }
+
     pub fn text(&self, x: i32, y: i32, s: &str, c: u32) {
         self.draw_text(x, y, s, c, false, i32::MIN, i32::MAX)
     }
+
     pub fn text_fit(&self, x: i32, y: i32, s: &str, c: u32, max_width: i32) {
         self.text_fit_clipped(x, y, s, c, max_width, i32::MIN, i32::MAX);
     }
+
     pub fn text_fit_clipped(
         &self,
         x: i32,
@@ -92,9 +101,11 @@ impl Ui {
             bottom,
         );
     }
+
     pub fn heading(&self, x: i32, y: i32, s: &str, c: u32) {
         self.draw_text(x, y, s, c, true, i32::MIN, i32::MAX)
     }
+
     pub fn text_width(s: &str, large: bool) -> i32 {
         let (w, hh, data) = if large {
             (36, 38, &include_bytes!("font32.bin")[..])
@@ -110,6 +121,7 @@ impl Ui {
             .sum();
         ((width + 32) / 64) as i32
     }
+
     fn draw_text(&self, x: i32, y: i32, s: &str, c: u32, large: bool, top: i32, bottom: i32) {
         let (w, hh, data) = if large {
             (36, 38, &include_bytes!("font32.bin")[..])
@@ -152,6 +164,7 @@ impl Ui {
             pen += u16::from_le_bytes([data[start], data[start + 1]]) as i64;
         }
     }
+
     fn mask(&self, x: i32, y: i32, w: u32, h: u32, c: u32, src: u64) {
         kazupc_hal::write(self.gpu, x as u32);
         kazupc_hal::write(self.gpu + 4, y as u32);
@@ -162,6 +175,7 @@ impl Ui {
         kazupc_hal::write(self.gpu + 56, (src >> 32) as u32);
         kazupc_hal::write(self.gpu + 20, 3);
     }
+
     pub fn number(&self, x: i32, y: i32, mut n: u64, c: u32) {
         let mut b = [0u8; 20];
         let mut i = 20;
@@ -175,10 +189,12 @@ impl Ui {
         }
         self.text(x, y, core::str::from_utf8(&b[i..]).unwrap_or(""), c)
     }
+
     pub fn bar(&self, x: i32, y: i32, w: i32, s: &str, bg: u32, fg: u32) {
         self.rect(x, y, w, 36, bg);
         self.text(x + 12, y + 11, s, fg)
     }
+
     pub fn alert(&self, title: &str, a: &str, b: &str) {
         let x = (self.display.width - 560) / 2;
         let y = (self.display.height - 190) / 2;
@@ -212,6 +228,7 @@ impl Ui {
         }
     }
 }
+
 pub fn release(k: usize) {
     loop {
         kazupc_hal::ack();
@@ -221,6 +238,7 @@ pub fn release(k: usize) {
         kazupc_hal::idle()
     }
 }
+
 pub fn wait_key(keys: &[usize], held: &mut u32) -> usize {
     loop {
         kazupc_hal::ack();
@@ -242,6 +260,7 @@ pub fn wait_key(keys: &[usize], held: &mut u32) -> usize {
 pub fn inside(x: i32, y: i32, l: i32, t: i32, w: i32, h: i32) -> bool {
     x >= l && x < l + w && y >= t && y < t + h
 }
+
 pub struct Event {
     pub key: usize,
     pub click: bool,
@@ -250,12 +269,14 @@ pub struct Event {
     pub shift: bool,
     pub ctrl: bool,
 }
+
 pub struct Input {
     pub x: i32,
     pub y: i32,
     down: bool,
     held: u64,
 }
+
 impl Input {
     pub fn new() -> Self {
         Self {
@@ -265,9 +286,11 @@ impl Input {
             held: 0,
         }
     }
+
     pub fn wait(&mut self) -> Event {
         self.wait_inner(u64::MAX, false)
     }
+
     /// Wait for input or the next display 0 vsync, whichever first.
     /// Animation paced this way presents on the refresh grid
     /// instead of a free-running timer that judders against it.
@@ -275,9 +298,11 @@ impl Input {
         kazupc_hal::ack_mask(8);
         self.wait_inner(u64::MAX, true)
     }
+
     pub fn wait_until(&mut self, deadline: u64) -> Event {
         self.wait_inner(deadline, false)
     }
+
     fn wait_inner(&mut self, deadline: u64, vsync: bool) -> Event {
         kazupc_hal::deadline(deadline);
         let keys = [
@@ -341,6 +366,7 @@ impl Input {
         }
     }
 }
+
 pub fn release_mouse() {
     loop {
         kazupc_hal::ack();

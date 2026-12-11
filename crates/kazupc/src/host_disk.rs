@@ -9,10 +9,12 @@ use tinyfiledialogs::{MessageBoxIcon, YesNo};
 pub struct HostDiskUi {
     pub manager: Arc<Mutex<DiskManager>>,
 }
+
 impl HostDiskUi {
     pub fn new(manager: Arc<Mutex<DiskManager>>) -> Self {
         Self { manager }
     }
+
     pub fn menu() -> Result<Submenu, String> {
         let menu = Submenu::new("Disk", true);
         menu.append(&MenuItem::with_id(
@@ -33,6 +35,7 @@ impl HostDiskUi {
         menu.append(&manage).map_err(|e| e.to_string())?;
         Ok(menu)
     }
+
     fn message(text: &str, error: bool) {
         tinyfiledialogs::message_box_ok(
             "KazuPC Disk",
@@ -44,6 +47,7 @@ impl HostDiskUi {
             },
         );
     }
+
     fn create(&self) {
         let Some(size) = tinyfiledialogs::input_box(
             "Create KazuPC Virtual Disk",
@@ -122,6 +126,7 @@ impl HostDiskUi {
             Err(e) => Self::message(&format!("Could not create {}: {e}", path.display()), true),
         }
     }
+
     fn insert(&self, slot: usize) {
         let Some(path) = tinyfiledialogs::open_file_dialog(
             &format!("Insert KVD into Disk {slot}"),
@@ -143,6 +148,7 @@ impl HostDiskUi {
             Err(e) => Self::message(&e, true),
         }
     }
+
     fn eject(&self, slot: usize) {
         if tinyfiledialogs::message_box_yes_no(
             "Eject Disk",
@@ -162,6 +168,7 @@ impl HostDiskUi {
             Err(e) => Self::message(&e, true),
         }
     }
+
     pub fn dispatch(&self, id: &str) {
         if id == "disk.create" {
             self.create();
@@ -251,6 +258,7 @@ pub fn command(args: &[std::ffi::OsString]) -> Result<(), String> {
         _ => Err(usage.into()),
     }
 }
+
 fn address(value: &std::ffi::OsStr) -> Result<u64, String> {
     let value = value.to_string_lossy();
     if let Some(hex) = value.strip_prefix("0x") {

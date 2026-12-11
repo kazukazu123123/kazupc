@@ -16,4 +16,3 @@ The CPU core is brisk, a zero-dependency in-house RV64IMAFDC + M/S/U core with S
 This repository contains only the PC core and firmware. Guest programs (samples and the installer) live in the separate kazupc-guests project, expected as a sibling directory; their boot payloads are built there and installed into KVD images with the host `kvd` CLI.
 
 Warm reset retains RAM, ROM and NVRAM, resets built-in devices and parks secondary harts. Custom device reset is not automatic. Firmware hands off to address zero. No filesystem bootloader or guest SMP scheduler exists yet.
-

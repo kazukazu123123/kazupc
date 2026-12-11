@@ -2,16 +2,20 @@
 pub struct Focus {
     current: usize,
 }
+
 impl Focus {
     pub const fn new(current: usize) -> Self {
         Self { current }
     }
+
     pub fn current(self) -> usize {
         self.current
     }
+
     pub fn set(&mut self, id: usize) {
         self.current = id;
     }
+
     pub fn advance(&mut self, order: &[usize], reverse: bool) {
         if order.is_empty() {
             return;

@@ -1,8 +1,10 @@
 use crate::{Event, Rect, Ui, theme as t};
+
 pub struct CheckBox {
     pub bounds: Rect,
     pub checked: bool,
 }
+
 impl CheckBox {
     pub fn draw(&self, ui: &Ui, hover: bool, focus: bool) {
         let r = self.bounds;
@@ -23,6 +25,7 @@ impl CheckBox {
             r.w - 34,
         );
     }
+
     pub fn update(&mut self, e: &Event, x: i32, y: i32, focus: bool) -> bool {
         if (e.click && self.bounds.contains(x, y)) || (focus && matches!(e.key, 40 | 79 | 80 | 44))
         {

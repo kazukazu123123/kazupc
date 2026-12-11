@@ -4,7 +4,9 @@ use std::{
     path::{Path, PathBuf},
     sync::Mutex,
 };
+
 pub const NVRAM_SIZE: usize = 4096;
+
 fn checksum(data: &[u8]) -> u32 {
     let mut crc = !0u32;
     for &b in data {
@@ -15,11 +17,13 @@ fn checksum(data: &[u8]) -> u32 {
     }
     !crc
 }
+
 #[derive(Debug)]
 pub struct Nvram {
     path: PathBuf,
     data: Mutex<([u8; NVRAM_SIZE], bool)>,
 }
+
 impl Nvram {
     pub fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
         let path = path.as_ref().to_owned();
@@ -45,6 +49,7 @@ impl Nvram {
         })
     }
 }
+
 impl MemOps for Nvram {
     fn read(&self, o: u64, d: &mut [u8], _: MemAttrs) -> MemResult {
         let o = usize::try_from(o).map_err(|_| BusError::BadAccess)?;
@@ -53,6 +58,7 @@ impl MemOps for Nvram {
         d.copy_from_slice(data.0.get(o..end).ok_or(BusError::BadAccess)?);
         Ok(())
     }
+
     fn write(&self, o: u64, d: &[u8], _: MemAttrs) -> MemResult {
         let o = usize::try_from(o).map_err(|_| BusError::BadAccess)?;
         let end = o.checked_add(d.len()).ok_or(BusError::BadAccess)?;

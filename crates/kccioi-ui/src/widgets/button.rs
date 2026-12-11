@@ -1,8 +1,10 @@
 use crate::{Event, Rect, Ui, theme as t};
+
 pub struct Button<'a> {
     pub bounds: Rect,
     pub label: &'a str,
 }
+
 impl Button<'_> {
     pub fn draw(&self, ui: &Ui, hover: bool, focus: bool) {
         self.bounds.fill(
@@ -23,6 +25,7 @@ impl Button<'_> {
             self.bounds.w - 16,
         );
     }
+
     pub fn activated(&self, e: &Event, x: i32, y: i32, focus: bool) -> bool {
         (e.click && self.bounds.contains(x, y)) || (focus && e.key == 40)
     }

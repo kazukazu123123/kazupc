@@ -3,11 +3,13 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 #[derive(Debug)]
 struct Device;
+
 impl MemOps for Device {
     fn read(&self, _: u64, dst: &mut [u8], _: MemAttrs) -> MemResult {
         dst.fill(42);
         Ok(())
     }
+
     fn write(&self, _: u64, _: &[u8], _: MemAttrs) -> MemResult {
         Ok(())
     }

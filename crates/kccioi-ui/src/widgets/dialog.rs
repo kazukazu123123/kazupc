@@ -1,14 +1,17 @@
 use crate::{Event, Focus, Rect, Ui, theme as t, widgets::Button};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DialogResult {
     Pending,
     Cancel,
     Confirm,
 }
+
 pub struct ConfirmDialog {
     pub bounds: Rect,
     focus: Focus,
 }
+
 impl ConfirmDialog {
     pub fn new(viewport: Rect) -> Self {
         let w = 400
@@ -25,6 +28,7 @@ impl ConfirmDialog {
             focus: Focus::new(0),
         }
     }
+
     fn buttons(&self) -> [Button<'static>; 2] {
         let r = self.bounds;
         let w = (r.w - 36) / 2;
@@ -39,9 +43,11 @@ impl ConfirmDialog {
             },
         ]
     }
+
     pub fn hover(&self, x: i32, y: i32) -> bool {
         self.buttons().iter().any(|b| b.bounds.contains(x, y))
     }
+
     pub fn draw(&self, ui: &Ui, x: i32, y: i32) {
         let r = self.bounds;
         Rect::new(r.x + 4, r.y + 4, r.w, r.h).fill(ui, 0xff777777);
@@ -67,6 +73,7 @@ impl ConfirmDialog {
             b.draw(ui, b.bounds.contains(x, y), self.focus.current() == i);
         }
     }
+
     pub fn update(&mut self, e: &Event, x: i32, y: i32) -> DialogResult {
         if e.key == 41 {
             return DialogResult::Cancel;

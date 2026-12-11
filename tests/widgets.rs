@@ -1,4 +1,5 @@
 use kccioi_ui::{Event, Rect, widgets::*};
+
 fn event(key: usize, click: bool, wheel: i32) -> Event {
     Event {
         key,
@@ -9,6 +10,7 @@ fn event(key: usize, click: bool, wheel: i32) -> Event {
         ctrl: false,
     }
 }
+
 #[test]
 fn button_and_checkbox() {
     let r = Rect::new(0, 0, 100, 28);
@@ -26,6 +28,7 @@ fn button_and_checkbox() {
     assert!(c.update(&event(44, false, 0), 0, 0, true));
     assert!(c.checked);
 }
+
 #[test]
 fn combo_selection_and_cancel() {
     let mut c = ComboBox {
@@ -48,6 +51,7 @@ fn combo_selection_and_cancel() {
     assert_eq!(c.selected, 1);
     assert!(!c.open);
 }
+
 #[test]
 fn list_scroll_and_sidebar() {
     let mut l = ListBox {
@@ -68,6 +72,7 @@ fn list_scroll_and_sidebar() {
     assert_eq!(s.hit(8, 49), None);
     assert_eq!(s.hit(8, 50), Some(0));
 }
+
 #[test]
 fn scroll_and_progress_limits() {
     let mut s = ScrollBar {
@@ -89,6 +94,7 @@ fn scroll_and_progress_limits() {
     };
     assert_eq!(p.filled_width(), 100);
 }
+
 #[test]
 fn text_edit_capacity() {
     let mut t = TextBox::<3>::new(Rect::new(0, 0, 100, 28));
@@ -123,6 +129,7 @@ fn drag_scrollbar_outside() {
     s.update(&e, 200, 200);
     assert_eq!(s.drag, None);
 }
+
 #[test]
 fn popup_flips_and_clamps() {
     let c = ComboBox {
@@ -137,6 +144,7 @@ fn popup_flips_and_clamps() {
     assert_eq!((r.x, r.y, r.w, r.h), (60, 28, 40, 52));
     assert_eq!(c.hit(65, 55), Some(1));
 }
+
 #[test]
 fn text_shift_selection_replacement() {
     let mut t = TextBox::<3>::new(Rect::new(0, 0, 100, 28));
@@ -162,6 +170,7 @@ fn text_shift_selection_replacement() {
     t.update(&e, true);
     assert_eq!(t.text(), "");
 }
+
 #[test]
 fn focus_skips_unavailable_controls() {
     let mut f = kccioi_ui::Focus::new(0);
@@ -201,6 +210,7 @@ fn animation_eases_and_reverses() {
     assert_eq!(a.value(225_100), mid);
     assert_eq!(a.value(375_100), 1024);
 }
+
 #[test]
 fn popup_animation_anchors_to_field() {
     let mut c = ComboBox {

@@ -1,9 +1,11 @@
 use crate::{Rect, Ui, theme as t};
+
 pub struct ProgressBar {
     pub bounds: Rect,
     pub value: u64,
     pub max: u64,
 }
+
 impl ProgressBar {
     pub fn filled_width(&self) -> i32 {
         if self.max == 0 {
@@ -13,6 +15,7 @@ impl ProgressBar {
                 as i32
         }
     }
+
     pub fn draw(&self, ui: &Ui) {
         self.bounds.fill(ui, t::FIELD);
         Rect::new(

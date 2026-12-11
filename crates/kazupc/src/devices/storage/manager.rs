@@ -11,11 +11,13 @@ pub struct DiskManager {
     active: Vec<Option<PathBuf>>,
     staged: Vec<Option<Option<PathBuf>>>,
 }
+
 impl Default for DiskManager {
     fn default() -> Self {
         Self::new()
     }
 }
+
 impl DiskManager {
     pub fn new() -> Self {
         Self {
@@ -23,20 +25,24 @@ impl DiskManager {
             staged: vec![None; MAX_DISKS],
         }
     }
+
     pub fn active(&self, slot: usize) -> Option<&Path> {
         self.active.get(slot).and_then(Option::as_deref)
     }
+
     pub fn staged(&self, slot: usize) -> Option<Option<&Path>> {
         self.staged
             .get(slot)
             .and_then(|v| v.as_ref().map(Option::as_deref))
     }
+
     pub fn effective(&self, slot: usize) -> Option<&Path> {
         if let Some(Some(path)) = self.staged.get(slot) {
             return path.as_deref();
         }
         self.active(slot)
     }
+
     /// Validate and queue a KVD mount, or queue an ejection when path is None.
     pub fn stage(&mut self, slot: usize, path: Option<impl AsRef<Path>>) -> Result<(), String> {
         if slot >= MAX_DISKS {
@@ -59,6 +65,7 @@ impl DiskManager {
         self.staged[slot] = Some(path);
         Ok(())
     }
+
     /// Called after a confirmed Reset, or once before the initial CPU start.
     /// Failed opens leave both active and staged configurations unchanged.
     pub fn apply(&mut self, controller: &StorageController) -> Result<(), String> {

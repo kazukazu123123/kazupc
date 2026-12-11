@@ -1,7 +1,9 @@
 use crate::{BusError, MemAttrs, MemOps, MemResult};
 use std::sync::Mutex;
+
 pub const BUS_BASE: u64 = 0x3_0000_9000;
 pub const BUS_SIZE: u64 = 0x10000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum DeviceClass {
@@ -18,6 +20,7 @@ pub enum DeviceClass {
     Smp = 10,
     Storage = 11,
 }
+
 #[derive(Debug, Clone, Copy)]
 pub struct DeviceInfo {
     pub id: u32,
@@ -26,14 +29,17 @@ pub struct DeviceInfo {
     pub size: u64,
     pub irq: u32,
 }
+
 #[derive(Debug, Default)]
 pub(crate) struct Bus {
     entries: Mutex<Vec<(rsemu_core::space::MappingId, DeviceInfo)>>,
 }
+
 impl Bus {
     pub fn list(&self) -> Vec<DeviceInfo> {
         self.entries.lock().unwrap().iter().map(|x| x.1).collect()
     }
+
     pub fn add(
         &self,
         m: rsemu_core::space::MappingId,
@@ -55,10 +61,12 @@ impl Bus {
             },
         ));
     }
+
     pub fn remove(&self, m: rsemu_core::space::MappingId) {
         self.entries.lock().unwrap().retain(|x| x.0 != m);
     }
 }
+
 impl MemOps for Bus {
     fn read(&self, o: u64, d: &mut [u8], _: MemAttrs) -> MemResult {
         if d.len() != 4 || o % 4 != 0 {
@@ -93,6 +101,7 @@ impl MemOps for Bus {
         d.copy_from_slice(&v.to_le_bytes());
         Ok(())
     }
+
     fn write(&self, _: u64, _: &[u8], _: MemAttrs) -> MemResult {
         Err(BusError::BadAccess)
     }

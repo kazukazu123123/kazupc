@@ -1,4 +1,5 @@
 use kazupc::{DisplayConfig, KazuPC};
+
 #[test]
 fn display_registers() {
     let mut pc = KazuPC::default();

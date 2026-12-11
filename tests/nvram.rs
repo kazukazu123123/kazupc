@@ -1,4 +1,5 @@
 use kazupc::{MemAttrs, MemOps, Nvram};
+
 #[test]
 fn nvram_persists() {
     let path = std::env::temp_dir().join(format!("kazupc-test-{}.nvram", std::process::id()));
