@@ -754,13 +754,22 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                         let view_top = list_top.max(i128::from(content_top));
                         let view_bottom = list_bottom.min(i128::from(content_bottom));
                         if view_bottom > view_top {
-                            Rect::new(
+                            // The list lives entirely inside the
+                            // content area (right of the sidebar):
+                            // clip to it explicitly so rows can
+                            // never paint over the sidebar, whatever
+                            // the damage region was.
+                            let list_rect = Rect::new(
                                 left,
                                 view_top as i32,
                                 right - left,
                                 (view_bottom - view_top) as i32,
-                            )
-                            .fill(ui, 0xffdddddd);
+                            );
+                            ui.set_clip(Some(match damage {
+                                Some(r) => intersect(r, list_rect),
+                                None => list_rect,
+                            }));
+                            list_rect.fill(ui, 0xffdddddd);
                             let col_w = (right - left) / device_cols as i32;
                             if total_devices == 0 {
                                 ui.text_fit_clipped(
@@ -807,39 +816,55 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                                         };
                                         (device_class_name(device.class), device.base, 0xff242424)
                                     } else {
+                                        // Fake bases wrap in a small
+                                        // window so the hex text stays
+                                        // short however many fakes
+                                        // there are.
+                                        let fake_index = index.saturating_sub(device_count as u64);
                                         (
                                             "Fake Device",
-                                            0xf000u64.saturating_add(
-                                                index
-                                                    .saturating_sub(device_count as u64)
-                                                    .saturating_mul(0x1000),
-                                            ),
+                                            0xf000 + (fake_index % 16) * 0x1000,
                                             0xff9b2020,
                                         )
                                     };
+                                    // Two columns inside the content
+                                    // width; name and address get
+                                    // disjoint shares of the column
+                                    // so they cannot overlap.
                                     let x = left + col as i32 * col_w;
+                                    let this_col_w = if col as usize + 1 == device_cols {
+                                        right - x
+                                    } else {
+                                        col_w
+                                    };
+                                    let name_w = ((this_col_w - 16) * 46 / 100).max(0);
+                                    let addr_x = x + 6 + name_w + 6;
                                     ui.text_fit_clipped(
-                                        x + 8,
+                                        x + 6,
                                         entry_y,
                                         name,
                                         name_color,
-                                        84.min(col_w - 8),
+                                        name_w,
                                         view_top as i32,
                                         view_bottom as i32,
                                     );
                                     let mut buffer = [0u8; 18];
                                     ui.text_fit_clipped(
-                                        x + 92,
+                                        addr_x,
                                         entry_y,
                                         hex_text(base, &mut buffer),
                                         0xff666666,
-                                        col_w - 100,
+                                        (x + this_col_w - 4 - addr_x).max(0),
                                         view_top as i32,
                                         view_bottom as i32,
                                     );
                                 }
                             }
                         }
+                        ui.set_clip(Some(match damage {
+                            Some(r) => intersect(r, content_viewport),
+                            None => content_viewport,
+                        }));
                         ui.set_offset_y(-(scroll[1].min(i64::MAX as u64) as i64));
                     }
                 }
