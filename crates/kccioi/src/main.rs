@@ -39,7 +39,7 @@ const DEFAULT_BOOT_ORDER: BootOrder = [0, 1, 2, 3, 4, 5, 6, 7];
 /// Saturation point for the debug fake-device count: doubling
 /// stops here instead of overflowing, however long the list
 /// stays open.
-const FAKE_COUNT_MAX: usize = (u32::MAX / 2) as usize;
+const FAKE_COUNT_MAX: u64 = u64::MAX / 2;
 
 #[derive(Clone, Copy)]
 struct Settings {
@@ -203,7 +203,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
     let (mut d, mut l, mut order) = (settings.delay, settings.logo, settings.order);
     use kccioi_ui::{
         Focus, Input, Rect,
-        widgets::{Button, CheckBox, ComboBox, ConfirmDialog, DialogResult, Sidebar},
+        widgets::{Button, CheckBox, ComboBox, ConfirmDialog, DialogResult, ScrollBar, Sidebar},
     };
     kazupc_hal::deadline(u64::MAX);
     let mut input = Input::new();
@@ -217,6 +217,23 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
     let vx = left + (right - left) * 55 / 100;
     let by = hh - 70;
     let bw = ((right - left - 12) / 2).min(180);
+    // The right-hand content area scrolls as a whole when it
+    // outgrows the screen; the header, sidebar, button row and
+    // footer stay fixed. Content coordinates are the unscrolled
+    // layout coordinates used below, and each page keeps its own
+    // scroll offset in pixels.
+    let content_top = 42;
+    let content_bottom = (by - 8).max(content_top + 1);
+    let content_viewport = Rect::new(nav, content_top, w - nav, content_bottom - content_top);
+    let mut scroll = [0u64; 2];
+    let mut prev_max_scroll = [0u64; 2];
+    let mut scrollbar = ScrollBar {
+        bounds: Rect::new(w - 16, content_top, 12, content_bottom - content_top),
+        total: 0,
+        visible: (content_bottom - content_top).max(1) as usize,
+        offset: 0,
+        drag: None,
+    };
     let mut page = 0usize;
     // Focus: 0 sidebar, 1/2 settings, 3 save, 4 discard,
     // 5 boot menu, 6 boot order, 7 detected devices.
@@ -271,29 +288,27 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
     // Detected devices accordion on the System page. The list
     // height eases exponentially (1/256 pixels, same 35 ms time
     // constant as the boot rows) and the Mounted disks row below
-    // shifts with it. The list is always two columns of 20 px
-    // rows; as the total grows (the debug fake devices below can
-    // change it while the list is open) rows are added downward
-    // without a page-area cap: the list grows over the rows and
-    // buttons below it and is clipped only by the screen bottom,
-    // while the count keeps growing.
+    // shifts with it in content coordinates. The list is always
+    // two columns of 20 px rows; as the total grows (the debug
+    // fake devices below can change it while the list is open)
+    // rows are added downward without a height cap, and the
+    // page scrolls to reach them while the count keeps growing.
     let device_count = kazupc_hal::device_count();
     let device_row = Rect::new(left, 208, right - left, 32);
     let device_list_top = 242;
-    // Rows that fit from the list top to the screen bottom.
-    // This only bounds drawing and height arithmetic; the
-    // accordion itself has no height cap.
-    let screen_device_rows = (((hh - device_list_top) / 20) + 1).max(1) as usize;
     let mut devices_open = false;
-    let mut devices_h = 0i32;
+    // Animated accordion height in 1/256 pixels. This is i64
+    // because the fake-device count (and therefore the list
+    // height) is unbounded; all arithmetic saturates.
+    let mut devices_h = 0i64;
     let mut devices_moving = false;
     // Debug easter egg: expanding the list with Shift held adds
     // fake devices that double every 500 ms without limit for as
     // long as the list stays open. The count saturates at
-    // u32::MAX / 2 so the doubling can never overflow; drawing
+    // u64::MAX / 2 so the doubling can never overflow; drawing
     // is clipped to the visible rows regardless. Collapsing the
     // list removes them; a normal expand never creates any.
-    let mut fake_count = 0usize;
+    let mut fake_count = 0u64;
     let mut fake_next = 0u64;
     let buttons = [
         Button {
@@ -311,40 +326,68 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
         bounds: Rect::new(8, hh - 28 - 38, nav - 16, 30),
         label: "Boot Menu",
     };
-    let hit = |x, y, page, combo: &ComboBox, check: &CheckBox, progress| {
-        if combo.open {
-            return if combo.visible_bounds(progress).contains(x, y) {
-                combo.hit(x, y).map(|i| i + 20)
-            } else {
-                None
-            };
-        }
-        if boot_menu_button.bounds.contains(x, y) {
-            return Some(8);
-        }
-        if page == 1 && device_row.contains(x, y) {
-            return Some(9);
-        }
-        if let Some(i) = sidebar.hit(x, y) {
-            return Some(i);
-        }
-        if page == 0 && combo.bounds.contains(x, y) {
-            return Some(2);
-        }
-        if page == 0 && check.bounds.contains(x, y) {
-            return Some(3);
-        }
-        if page == 0 {
-            if let Some(i) = (0..boot_n).find(|&i| boot_row(i).contains(x, y)) {
-                return Some(i + 10);
+    let scrollbar_bounds = scrollbar.bounds;
+    // Pointer hit testing: sidebar, Boot Menu and the button
+    // row are fixed in screen coordinates; content controls are
+    // in content coordinates, so the pointer is translated by
+    // the page scroll offset and must be inside the viewport.
+    let hit =
+        |x, y, page, combo: &ComboBox, check: &CheckBox, progress, scroll: u64, max_scroll: u64| {
+            if boot_menu_button.bounds.contains(x, y) {
+                return Some(8);
             }
-        }
-        buttons
-            .iter()
-            .position(|b| b.bounds.contains(x, y))
-            .map(|i| i + 4)
+            if let Some(i) = sidebar.hit(x, y) {
+                return Some(i);
+            }
+            if let Some(i) = buttons.iter().position(|b| b.bounds.contains(x, y)) {
+                return Some(i + 4);
+            }
+            if !content_viewport.contains(x, y) {
+                return None;
+            }
+            if max_scroll > 0 && scrollbar_bounds.contains(x, y) {
+                return Some(18);
+            }
+            // Content y of the pointer, saturating far below every
+            // control when the scroll offset is astronomical.
+            let cy = scroll
+                .checked_add(y.max(0) as u64)
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or(i32::MAX);
+            if combo.open {
+                return if combo.visible_bounds(progress).contains(x, cy) {
+                    combo.hit(x, cy).map(|i| i + 20)
+                } else {
+                    None
+                };
+            }
+            if page == 1 && device_row.contains(x, cy) {
+                return Some(9);
+            }
+            if page == 0 && combo.bounds.contains(x, cy) {
+                return Some(2);
+            }
+            if page == 0 && check.bounds.contains(x, cy) {
+                return Some(3);
+            }
+            if page == 0 {
+                if let Some(i) = (0..boot_n).find(|&i| boot_row(i).contains(x, cy)) {
+                    return Some(i + 10);
+                }
+            }
+            None
+        };
+    let intersect = |a: Rect, b: Rect| {
+        let x = a.x.max(b.x);
+        let y = a.y.max(b.y);
+        Rect::new(
+            x,
+            y,
+            (a.x + a.w).min(b.x + b.w) - x,
+            (a.y + a.h).min(b.y + b.h) - y,
+        )
     };
-    let mut hover = hit(input.x, input.y, page, &combo, &check, 0);
+    let mut hover = hit(input.x, input.y, page, &combo, &check, 0, scroll[page], 0);
     let original = (d, l, order);
     let mut dialog: Option<ConfirmDialog> = None;
     let mut backdrop_ready = false;
@@ -415,30 +458,69 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             dirty = true;
             damage = None;
         }
-        let total_devices = device_count.saturating_add(fake_count);
+        let total_devices = (device_count as u64).saturating_add(fake_count);
         // Fixed two columns; rows grow downward without a
-        // height cap, pushing the Mounted disks row down and
-        // eventually offscreen. Height arithmetic saturates at
-        // the screen bottom so an unbounded total cannot
-        // overflow it.
+        // height cap in content coordinates, pushing the
+        // Mounted disks row down; the page scroll reaches it.
+        // Height arithmetic saturates so an unbounded total
+        // cannot overflow it.
         let device_cols = 2usize;
-        let device_rows = total_devices.max(1).div_ceil(device_cols);
-        let device_list_h = device_rows.min(screen_device_rows) as i32 * 20;
+        let device_rows = total_devices.max(1).div_ceil(device_cols as u64);
         if page == 1 && dialog.is_none() {
-            let target = if devices_open { device_list_h << 8 } else { 0 };
-            let diff = target - devices_h;
+            let target = if devices_open {
+                device_rows
+                    .saturating_mul(20)
+                    .saturating_mul(256)
+                    .min(i64::MAX as u64) as i64
+            } else {
+                0
+            };
+            let diff = i128::from(target) - i128::from(devices_h);
             if diff.abs() <= 128 {
                 devices_h = target;
                 devices_moving = false;
             } else {
-                let step = (i64::from(diff) * dt as i64 / (dt as i64 + 35_000)) as i32;
-                devices_h += if step == 0 { diff.signum() } else { step };
+                let step = diff * i128::from(dt) / (i128::from(dt) + 35_000);
+                devices_h += if step == 0 {
+                    diff.signum() as i64
+                } else {
+                    step as i64
+                };
                 devices_moving = true;
             }
         } else {
             devices_moving = false;
         }
+        let devices_h_px = (devices_h >> 8).max(0) as u64;
+        // Content height of each page in pixels, measured from
+        // the viewport top. The System page grows with the
+        // animated accordion height.
+        let content_h = [
+            (boot_list.y + boot_list.h + 16 - content_top).max(0) as u64,
+            (288 - content_top) as u64 + devices_h_px,
+        ];
+        let viewport_h = (content_bottom - content_top).max(1) as u64;
+        let max_scroll = [
+            content_h[0].saturating_sub(viewport_h),
+            content_h[1].saturating_sub(viewport_h),
+        ];
+        // Stick to the bottom while the content grows (fake
+        // devices doubling) if the user had scrolled there.
+        for p in 0..2 {
+            if scroll[p] > 0
+                && scroll[p] >= prev_max_scroll[p]
+                && max_scroll[p] > prev_max_scroll[p]
+            {
+                scroll[p] = max_scroll[p];
+            }
+            scroll[p] = scroll[p].min(max_scroll[p]);
+        }
+        prev_max_scroll = max_scroll;
+        scrollbar.total = content_h[page].min(usize::MAX as u64) as usize;
+        scrollbar.visible = viewport_h.min(usize::MAX as u64) as usize;
+        scrollbar.offset = scroll[page].min(usize::MAX as u64) as usize;
         ui.set_clip(damage);
+        ui.set_offset_y(0);
         if dirty && !backdrop_ready {
             ui.rect(0, 0, w, hh, 0xffeeeeea);
             ui.rect(0, 0, w, 42, 0xff333333);
@@ -466,6 +548,13 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                 },
                 boot_menu_button.bounds.w - 20,
             );
+            // Scrollable content area: clip to the viewport and
+            // translate content coordinates by the scroll offset.
+            ui.set_clip(Some(match damage {
+                Some(r) => intersect(r, content_viewport),
+                None => content_viewport,
+            }));
+            ui.set_offset_y(-(scroll[page].min(i64::MAX as u64) as i64));
             ui.text(
                 left,
                 65,
@@ -579,7 +668,6 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     );
                 }
             } else {
-                let devices_h_px = devices_h >> 8;
                 for (i, label) in [
                     "Processor",
                     "CPU cores",
@@ -590,9 +678,18 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                 .iter()
                 .enumerate()
                 {
-                    // Rows below the accordion shift with its
-                    // animated height.
-                    let y = 108 + i as i32 * 36 + if i > 3 { devices_h_px } else { 0 };
+                    // Rows above the accordion are in content
+                    // coordinates (drawn with the scroll offset);
+                    // the Mounted disks row sits below the
+                    // possibly astronomical accordion, so its
+                    // screen position is computed directly.
+                    let y = if i > 3 {
+                        ui.set_offset_y(0);
+                        let screen_y = 252i128 + devices_h_px as i128 - scroll[1] as i128;
+                        screen_y.clamp(-100, i128::from(hh) + 100) as i32
+                    } else {
+                        108 + i as i32 * 36
+                    };
                     let active = i == 3 && (hover == Some(9) || focus.current() == 7);
                     if active {
                         device_row.fill(
@@ -625,7 +722,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                         ),
                         2 => ui.number(vx, y, kazupc_hal::metric(1) / 1048576, value_color),
                         3 => {
-                            ui.number(vx, y, total_devices as u64, value_color);
+                            ui.number(vx, y, total_devices, value_color);
                             ui.text(
                                 right - 16,
                                 y,
@@ -637,74 +734,114 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     }
                     ui.rect(left, y + 24, right - left, 1, 0xffd5d5d0);
                     if i == 3 && devices_h_px > 0 {
-                        // Reveal the list through the animated
-                        // height: entries are clipped to the
-                        // currently open part of the accordion.
-                        Rect::new(left, device_list_top, right - left, devices_h_px)
+                        // Device list, drawn in screen
+                        // coordinates: only the rows intersecting
+                        // the viewport are drawn, however large
+                        // the total grows.
+                        ui.set_offset_y(0);
+                        let list_top = device_list_top as i128 - scroll[1] as i128;
+                        let list_bottom = list_top + devices_h_px as i128;
+                        let view_top = list_top.max(i128::from(content_top));
+                        let view_bottom = list_bottom.min(i128::from(content_bottom));
+                        if view_bottom > view_top {
+                            Rect::new(
+                                left,
+                                view_top as i32,
+                                right - left,
+                                (view_bottom - view_top) as i32,
+                            )
                             .fill(ui, 0xffdddddd);
-                        let col_w = (right - left) / device_cols as i32;
-                        if total_devices == 0 {
-                            ui.text_fit_clipped(
-                                left + 8,
-                                device_list_top,
-                                "No devices",
-                                0xff666666,
-                                right - left - 16,
-                                device_list_top,
-                                device_list_top + devices_h_px,
-                            );
-                        }
-                        // Only entries visible on screen are
-                        // drawn; the rest are clipped by the
-                        // screen bottom no matter how large the
-                        // total grows, so this loop is bounded
-                        // by the visible area.
-                        let drawn_devices =
-                            total_devices.min(device_cols.saturating_mul(screen_device_rows));
-                        for index in 0..drawn_devices {
-                            // Entries past the real device count
-                            // are the Shift-expand debug fakes.
-                            let (name, base, name_color) = if index < device_count {
-                                let Some(device) = kazupc_hal::device(index) else {
-                                    continue;
-                                };
-                                (device_class_name(device.class), device.base, 0xff242424)
-                            } else {
-                                (
-                                    "Fake Device",
-                                    0xf000u64.saturating_add(
-                                        ((index - device_count) as u64).saturating_mul(0x1000),
-                                    ),
-                                    0xff9b2020,
-                                )
-                            };
-                            let x = left + (index % device_cols) as i32 * col_w;
-                            let entry_y = device_list_top + (index / device_cols) as i32 * 20;
-                            if entry_y >= device_list_top + devices_h_px {
-                                continue;
+                            let col_w = (right - left) / device_cols as i32;
+                            if total_devices == 0 {
+                                ui.text_fit_clipped(
+                                    left + 8,
+                                    list_top.clamp(-100, i128::from(hh) + 100) as i32,
+                                    "No devices",
+                                    0xff666666,
+                                    right - left - 16,
+                                    view_top as i32,
+                                    view_bottom as i32,
+                                );
                             }
-                            ui.text_fit_clipped(
-                                x + 8,
-                                entry_y,
-                                name,
-                                name_color,
-                                84.min(col_w - 8),
-                                device_list_top,
-                                device_list_top + devices_h_px,
-                            );
-                            let mut buffer = [0u8; 18];
-                            ui.text_fit_clipped(
-                                x + 92,
-                                entry_y,
-                                hex_text(base, &mut buffer),
-                                0xff666666,
-                                col_w - 100,
-                                device_list_top,
-                                device_list_top + devices_h_px,
-                            );
+                            // First row intersecting the viewport.
+                            let first_row =
+                                if scroll[1] + content_top as u64 > device_list_top as u64 {
+                                    (scroll[1] + content_top as u64 - device_list_top as u64) / 20
+                                } else {
+                                    0
+                                };
+                            let visible_rows = (content_bottom - content_top) / 20 + 2;
+                            for row in first_row..first_row.saturating_add(visible_rows as u64) {
+                                if row >= device_rows {
+                                    break;
+                                }
+                                let entry_y =
+                                    device_list_top as i128 + row as i128 * 20 - scroll[1] as i128;
+                                if entry_y >= list_bottom || entry_y >= i128::from(content_bottom) {
+                                    break;
+                                }
+                                if entry_y + 20 <= i128::from(content_top) {
+                                    continue;
+                                }
+                                let entry_y = entry_y as i32;
+                                for col in 0..device_cols as u64 {
+                                    let index =
+                                        row.saturating_mul(device_cols as u64).saturating_add(col);
+                                    if index >= total_devices {
+                                        break;
+                                    }
+                                    let (name, base, name_color) = if index < device_count as u64 {
+                                        let Some(device) = kazupc_hal::device(index as usize)
+                                        else {
+                                            continue;
+                                        };
+                                        (device_class_name(device.class), device.base, 0xff242424)
+                                    } else {
+                                        (
+                                            "Fake Device",
+                                            0xf000u64.saturating_add(
+                                                index
+                                                    .saturating_sub(device_count as u64)
+                                                    .saturating_mul(0x1000),
+                                            ),
+                                            0xff9b2020,
+                                        )
+                                    };
+                                    let x = left + col as i32 * col_w;
+                                    ui.text_fit_clipped(
+                                        x + 8,
+                                        entry_y,
+                                        name,
+                                        name_color,
+                                        84.min(col_w - 8),
+                                        view_top as i32,
+                                        view_bottom as i32,
+                                    );
+                                    let mut buffer = [0u8; 18];
+                                    ui.text_fit_clipped(
+                                        x + 92,
+                                        entry_y,
+                                        hex_text(base, &mut buffer),
+                                        0xff666666,
+                                        col_w - 100,
+                                        view_top as i32,
+                                        view_bottom as i32,
+                                    );
+                                }
+                            }
                         }
+                        ui.set_offset_y(-(scroll[1].min(i64::MAX as u64) as i64));
                     }
                 }
+            }
+            if page == 0 {
+                combo.popup_animated(ui, hover.and_then(|i| i.checked_sub(20)), progress);
+            }
+            // Fixed area again: scrollbar, buttons, footer.
+            ui.set_offset_y(0);
+            ui.set_clip(damage);
+            if max_scroll[page] > 0 {
+                scrollbar.draw(ui);
             }
             for (i, b) in buttons.iter().enumerate() {
                 b.draw(ui, hover == Some(i + 4), focus.current() == i + 3);
@@ -718,10 +855,8 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                 w - 24,
             );
         }
-        if dirty && page == 0 && !backdrop_ready {
-            combo.popup_animated(ui, hover.and_then(|i| i.checked_sub(20)), progress);
-        }
         ui.set_clip(None);
+        ui.set_offset_y(0);
         if let Some(ref modal) = dialog {
             if !backdrop_ready {
                 kccioi_ui::effects::backdrop(ui);
@@ -787,8 +922,20 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             boot_drag,
             devices_open,
             fake_count,
+            scroll,
         );
         let (x, y) = (input.x, input.y);
+        // Pointer position in content coordinates, or -1 when
+        // the pointer is over fixed chrome instead of the
+        // scrollable viewport.
+        let cy = if content_viewport.contains(x, y) {
+            scroll[page]
+                .checked_add(y.max(0) as u64)
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or(i32::MAX)
+        } else {
+            -1
+        };
         let was_dragging = boot_drag.is_some();
         if was_dragging {
             // Other controls must not fire from the drag
@@ -805,9 +952,9 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     boot_drag = None;
                 } else {
                     let insert =
-                        ((y - boot_list.y).div_euclid(23)).clamp(0, boot_n as i32 - 1) as usize;
+                        ((cy - boot_list.y).div_euclid(23)).clamp(0, boot_n as i32 - 1) as usize;
                     if e.down {
-                        boot_drag = Some((from, insert, grab_dy, y));
+                        boot_drag = Some((from, insert, grab_dy, cy));
                     } else {
                         // Release: insert the dragged slot at the
                         // previewed row, shifting the others, then
@@ -824,7 +971,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                         boot_sel = insert;
                         // Settle from the release position into
                         // the insertion row.
-                        row_y[slot as usize] = (y - grab_dy)
+                        row_y[slot as usize] = (cy - grab_dy)
                             .clamp(boot_list.y, boot_list.y + (boot_n - 1) as i32 * 23)
                             << 8;
                         rows_moving = true;
@@ -832,22 +979,47 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     }
                 }
             }
+        } else if max_scroll[page] > 0
+            && (scrollbar.drag.is_some() || (e.click && scrollbar.bounds.contains(x, y)))
+        {
+            // Scrollbar thumb drag / track paging. The widget
+            // works in pixels, matching the scroll offset.
+            scrollbar.total = content_h[page].min(usize::MAX as u64) as usize;
+            scrollbar.visible = viewport_h.min(usize::MAX as u64) as usize;
+            scrollbar.offset = scroll[page].min(usize::MAX as u64) as usize;
+            scrollbar.update(&e, x, y);
+            scroll[page] = (scrollbar.offset as u64).min(max_scroll[page]);
+        } else if e.wheel != 0
+            && !combo.open
+            && max_scroll[page] > 0
+            && content_viewport.contains(x, y)
+        {
+            // Mouse wheel over the content area scrolls the
+            // page. Host deltas are 120 per notch (line) or
+            // raw pixels; either way one notch moves 60 px.
+            let notches = (e.wheel.unsigned_abs() / 120).max(1) as u64;
+            let step = (60 * notches).min(600);
+            scroll[page] = if e.wheel > 0 {
+                scroll[page].saturating_sub(step)
+            } else {
+                scroll[page].saturating_add(step).min(max_scroll[page])
+            };
         } else if page == 0 && (combo.open || focus.current() == 1 || e.click) && {
             let (cx, cy) =
-                if combo.open && e.click && !combo.visible_bounds(progress).contains(x, y) {
+                if combo.open && e.click && !combo.visible_bounds(progress).contains(x, cy) {
                     (-1, -1)
                 } else {
-                    (x, y)
+                    (x, cy)
                 };
             combo.update(&e, cx, cy, focus.current() == 1)
         } {
             focus.set(1);
             d = combo.selected as u32 + 2;
-        } else if page == 0 && check.update(&e, x, y, focus.current() == 2) {
+        } else if page == 0 && check.update(&e, x, cy, focus.current() == 2) {
             focus.set(2);
             l = check.checked;
         } else if page == 1
-            && ((e.click && device_row.contains(x, y))
+            && ((e.click && device_row.contains(x, cy))
                 || (focus.current() == 7 && (e.key == 40 || e.key == 44)))
         {
             devices_open = !devices_open;
@@ -856,6 +1028,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                 fake_next = kazupc_hal::timer().saturating_add(500_000);
             } else if !devices_open {
                 fake_count = 0;
+                scroll[1] = 0;
             }
             focus.set(7);
         } else if buttons[0].activated(&e, x, y, focus.current() == 3) {
@@ -882,7 +1055,16 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     // that left the menu is not seen again here.
                     backdrop_ready = false;
                     input = Input::new();
-                    hover = hit(input.x, input.y, page, &combo, &check, progress);
+                    hover = hit(
+                        input.x,
+                        input.y,
+                        page,
+                        &combo,
+                        &check,
+                        progress,
+                        scroll[page],
+                        max_scroll[page],
+                    );
                     dirty = true;
                     damage = None;
                     continue;
@@ -894,10 +1076,10 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     page = i;
                     focus.set(0);
                 } else if page == 0 {
-                    if let Some(i) = (0..boot_n).find(|&i| boot_row(i).contains(x, y)) {
+                    if let Some(i) = (0..boot_n).find(|&i| boot_row(i).contains(x, cy)) {
                         boot_sel = i;
                         focus.set(6);
-                        boot_drag = Some((i, i, y - boot_row(i).y, y));
+                        boot_drag = Some((i, i, cy - boot_row(i).y, cy));
                     }
                 }
             }
@@ -976,9 +1158,29 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                 80 if page == 1 && focus.current() == 7 => {
                     devices_open = false;
                     fake_count = 0;
+                    scroll[1] = 0;
                 }
                 40 if focus.current() == 0 => focus.set(if page == 0 { 1 } else { 7 }),
                 _ => {}
+            }
+        }
+        // Keyboard focus stays visible: scroll the page just
+        // enough to reveal the newly focused content control.
+        if e.key != 0 && dialog.is_none() {
+            let target = match focus.current() {
+                1 if page == 0 => Some(combo.bounds),
+                2 if page == 0 => Some(check.bounds),
+                6 if page == 0 && boot_n > 0 => Some(boot_row(boot_sel)),
+                7 if page == 1 => Some(device_row),
+                _ => None,
+            };
+            if let Some(r) = target {
+                if (r.y as u64) < scroll[page] + content_top as u64 {
+                    scroll[page] = (r.y - content_top).max(0) as u64;
+                } else if (r.y + r.h) as u64 > scroll[page] + content_bottom as u64 {
+                    scroll[page] = (r.y + r.h - content_bottom).max(0) as u64;
+                }
+                scroll[page] = scroll[page].min(max_scroll[page]);
             }
         }
         let now = kazupc_hal::timer();
@@ -992,7 +1194,16 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
         let next_hover = if boot_drag.is_some() {
             None
         } else {
-            hit(x, y, page, &combo, &check, next_progress)
+            hit(
+                x,
+                y,
+                page,
+                &combo,
+                &check,
+                next_progress,
+                scroll[page],
+                max_scroll[page],
+            )
         };
         dirty = dialog.is_some()
             || old
@@ -1008,13 +1219,18 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     boot_drag,
                     devices_open,
                     fake_count,
+                    scroll,
                 )
             || hover != next_hover
             || progress != next_progress
             || rows_moving
             || devices_moving;
         damage = None;
-        if dirty && dialog.is_none() && old.0 == page {
+        // Damage regions are in content coordinates; when the
+        // page can scroll, redraw fully instead of translating
+        // every region.
+        if dirty && dialog.is_none() && old.0 == page && max_scroll[page] == 0 && scroll[page] == 0
+        {
             let mut region = Rect::new(0, 0, 0, 0);
             if page == 0
                 && (progress != next_progress

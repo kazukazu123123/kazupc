@@ -12,6 +12,12 @@ pub struct Ui {
     pub display: kazupc_hal::Display,
     gpu: usize,
     clip: core::cell::Cell<Option<Rect>>,
+    /// Vertical translation applied to drawing coordinates, in
+    /// screen pixels. Setup uses a large negative offset to
+    /// scroll its content area while the sidebar and buttons
+    /// stay fixed; the clip (also in screen coordinates) bounds
+    /// what is actually drawn.
+    offset_y: core::cell::Cell<i64>,
 }
 
 impl Ui {
@@ -20,6 +26,7 @@ impl Ui {
             display: kazupc_hal::Display::get(),
             gpu: kazupc_hal::gpu(),
             clip: core::cell::Cell::new(None),
+            offset_y: core::cell::Cell::new(0),
         }
     }
 
@@ -27,15 +34,24 @@ impl Ui {
         self.clip.set(clip);
     }
 
+    pub fn set_offset_y(&self, offset_y: i64) {
+        self.offset_y.set(offset_y);
+    }
+
     pub fn rect(&self, x: i32, y: i32, w: i32, hh: i32, c: u32) {
         let clip =
             self.clip
                 .get()
                 .unwrap_or(Rect::new(0, 0, self.display.width, self.display.height));
-        let x0 = x.max(0).max(clip.x);
-        let y0 = y.max(0).max(clip.y);
-        let x1 = (x + w).min(self.display.width).min(clip.x + clip.w);
-        let y1 = (y + hh).min(self.display.height).min(clip.y + clip.h);
+        let y = i64::from(y).saturating_add(self.offset_y.get());
+        let x0 = i64::from(x).max(0).max(i64::from(clip.x));
+        let y0 = y.max(0).max(i64::from(clip.y));
+        let x1 = (i64::from(x) + i64::from(w))
+            .min(i64::from(self.display.width))
+            .min(i64::from(clip.x) + i64::from(clip.w));
+        let y1 = (y + i64::from(hh))
+            .min(i64::from(self.display.height))
+            .min(i64::from(clip.y) + i64::from(clip.h));
         if x1 <= x0 || y1 <= y0 {
             return;
         }
@@ -132,12 +148,20 @@ impl Ui {
             self.clip
                 .get()
                 .unwrap_or(Rect::new(0, 0, self.display.width, self.display.height));
-        let y0 = y.max(top).max(clip.y);
-        let y1 = y.saturating_add(hh as i32).min(bottom).min(clip.y + clip.h);
+        let offset_y = self.offset_y.get();
+        let y = i64::from(y).saturating_add(offset_y);
+        let top = i64::from(top).saturating_add(offset_y);
+        let bottom = i64::from(bottom).saturating_add(offset_y);
+        let y0 = y.max(top).max(i64::from(clip.y));
+        let y1 = (y + hh as i64)
+            .min(bottom)
+            .min(i64::from(clip.y) + i64::from(clip.h));
         if y1 <= y0 {
             return;
         }
-        let skip = (y0 - y) as usize * w;
+        let y0 = y0 as i32;
+        let y1 = y1 as i32;
+        let skip = (i64::from(y0) - y) as usize * w;
         let mut pen = x as i64 * 64;
         for b in s.bytes() {
             let start = (if (32..=126).contains(&b) { b - 32 } else { 31 }) as usize * (3 + w * hh);
