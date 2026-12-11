@@ -2,7 +2,9 @@
 // payload to a user-chosen removable disk (KPSC slots 1-7) as a
 // KZBOOT01 boot image, then offers to reboot. The internal disk
 // (slot 0) is read-only, so it is never an install target; the
-// firmware boot order falls through to the chosen disk.
+// firmware boot order falls through to the chosen disk. The disk
+// the installer itself booted from (slot in a0, saved by start.S)
+// is never offered as a target, like a real PC installer.
 //
 // Screens: Welcome -> Select disk -> Confirm -> Installing
 // (progress bar) -> Done, a no-disk screen when no writable disk
@@ -43,6 +45,8 @@ static uint8_t sector[512] __attribute__((aligned(512)));
 static uint8_t staging[512] __attribute__((aligned(512)));
 
 static int target_slot = 1;
+// Boot slot passed by the firmware in a0 (see start.S).
+extern long boot_slot;
 
 static int kpsc_write(uint64_t lba, const uint8_t *dma) {
     KPSC[0x10 / 4] = (uint32_t)target_slot; // DISK_SELECT
@@ -91,6 +95,7 @@ struct DiskInfo {
     int present;
     int writable;
     int bootable;
+    int boot_disk;
     uint64_t capacity_mib;
 };
 static struct DiskInfo disks[7]; // slots 1-7
@@ -105,7 +110,8 @@ static void probe_disks(void) {
         uint64_t sectors = (uint64_t)KPSC[0x30 / 4] |
                            ((uint64_t)KPSC[0x34 / 4] << 32);
         d->present = (flags & 1) != 0 && sectors != 0;
-        d->writable = d->present && (flags & 2) != 0;
+        d->boot_disk = slot == (int)boot_slot;
+        d->writable = d->present && (flags & 2) != 0 && !d->boot_disk;
         d->capacity_mib = sectors / 2048;
         d->bootable = 0;
         if (d->writable)
@@ -462,7 +468,9 @@ static void draw(void) {
             } else {
                 end = append_number(end, d->capacity_mib);
                 end = append_text(end, " MIB");
-                if (!d->writable)
+                if (d->boot_disk)
+                    append_text(end, " (INSTALLER)");
+                else if (!d->writable)
                     append_text(end, " (READ-ONLY)");
                 else if (d->bootable)
                     append_text(end, " (BOOTABLE)");

@@ -15,8 +15,14 @@ core::arch::global_asm!(
     "li sp, 0x08000000",
     "1:",
     "andi sp, sp, -16",
+    // boot() returns the entry address packed with the boot slot
+    // in the top byte; the guest receives the slot in a0.
     "call boot",
-    "jr a0"
+    "mv t0, a0",
+    "srli a0, t0, 56",
+    "slli t1, t0, 8",
+    "srli t1, t1, 8",
+    "jr t1"
 );
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
@@ -546,7 +552,7 @@ fn wait(duration: u64) -> SplashAction {
 
 /// F12 boot menu: pick one slot to boot once, ignoring the saved
 /// boot order. Returns the entry address, or None on Esc.
-fn boot_menu(ui: &Ui) -> Option<usize> {
+fn boot_menu(ui: &Ui) -> Option<(usize, u32)> {
     use kccioi_ui::{Input, Rect};
     kazupc_hal::deadline(u64::MAX);
     release(69);
@@ -693,8 +699,8 @@ fn boot_menu(ui: &Ui) -> Option<usize> {
         if attempt {
             if let Some(entry) = &entries[selected] {
                 let slot = entry.slot;
-                if let Some(address) = disk_boot::boot_slot(slot) {
-                    return Some(address);
+                if let Some(booted) = disk_boot::boot_slot(slot) {
+                    return Some(booted);
                 }
                 // The disk changed or failed to load; refresh the
                 // list and let the user pick again.
@@ -736,9 +742,9 @@ extern "C" fn boot() -> usize {
     };
     kazupc_hal::ack();
     kazupc_hal::interrupts(false);
-    if let Some(entry) = entry {
+    if let Some((entry, slot)) = entry {
         clear_screen(&ui);
-        return entry;
+        return entry | (slot as usize) << 56;
     }
     no_boot(&ui, settings)
 }
@@ -784,9 +790,9 @@ fn no_boot(ui: &Ui, settings: Settings) -> usize {
                 }
                 if kazupc_hal::key(69) {
                     match boot_menu(ui) {
-                        Some(entry) => {
+                        Some((entry, slot)) => {
                             clear_screen(ui);
-                            return entry;
+                            return entry | (slot as usize) << 56;
                         }
                         None => break,
                     }

@@ -23,8 +23,12 @@ pub fn probe(slot: u32) -> Option<u64> {
     read_header(slot).map(|header| header.bytes)
 }
 
-/// Validate one slot, DMA-load its payload and return the entry address.
-pub fn boot_slot(slot: u32) -> Option<usize> {
+/// Validate one slot, DMA-load its payload and return the entry
+/// address with the slot it came from. The slot is handed to the
+/// guest in a0 (see the boot protocol in docs/storage.md) so a
+/// program such as the installer can tell which disk it booted
+/// from and avoid overwriting it.
+pub fn boot_slot(slot: u32) -> Option<(usize, u32)> {
     let header = read_header(slot)?;
     let mut count = header.sectors;
     let mut lba = header.start;
@@ -38,11 +42,11 @@ pub fn boot_slot(slot: u32) -> Option<usize> {
         destination += u64::from(chunk) * 512;
         count -= u64::from(chunk);
     }
-    Some(header.entry as usize)
+    Some((header.entry as usize, slot))
 }
 
 /// Try each slot in the given priority order until one boots.
-pub fn boot_in_order(order: &[u32; 8]) -> Option<usize> {
+pub fn boot_in_order(order: &[u32; 8]) -> Option<(usize, u32)> {
     order.iter().find_map(|&slot| boot_slot(slot))
 }
 
