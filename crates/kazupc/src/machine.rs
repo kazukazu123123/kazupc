@@ -749,7 +749,17 @@ impl KazuPC {
     }
 
     pub fn add_mouse(&mut self, address: u64) -> Result<Arc<crate::Mouse>, String> {
-        let device = Arc::new(crate::Mouse::default());
+        self.add_mouse_with(Arc::new(crate::Mouse::default()), address)
+    }
+    /// Map an existing mouse device, e.g. one shared with a host UI
+    /// across a machine rebuild. The device is reset and centered
+    /// on display 0, as on a warm reset.
+    pub fn add_mouse_with(
+        &mut self,
+        device: Arc<crate::Mouse>,
+        address: u64,
+    ) -> Result<Arc<crate::Mouse>, String> {
+        device.reset();
         device.connect_interrupt(self.input_irq.clone());
         self.add_device("mouse", address, 36, device.clone())?;
         let reset = device.clone();
@@ -759,7 +769,16 @@ impl KazuPC {
         Ok(device)
     }
     pub fn add_keyboard(&mut self, address: u64) -> Result<Arc<crate::Keyboard>, String> {
-        let device = Arc::new(crate::Keyboard::default());
+        self.add_keyboard_with(Arc::new(crate::Keyboard::default()), address)
+    }
+    /// Map an existing keyboard device shared with a host UI across
+    /// a machine rebuild. The device is reset, as on a warm reset.
+    pub fn add_keyboard_with(
+        &mut self,
+        device: Arc<crate::Keyboard>,
+        address: u64,
+    ) -> Result<Arc<crate::Keyboard>, String> {
+        device.reset();
         device.connect_interrupt(self.input_irq.clone());
         self.add_device("keyboard", address, 32, device.clone())?;
         let reset = device.clone();

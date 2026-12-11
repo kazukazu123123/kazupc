@@ -3,7 +3,7 @@ mod host_disk;
 use host_disk::HostDiskUi;
 use kazupc::{
     CpuSnapshot, DiskManager, DisplayConfig, KazuPC, KazuPCConfig, Keyboard, MAX_DISKS, Mouse,
-    State, VirtualDisk, format_crash_report,
+    State, StorageController, format_crash_report,
 };
 use muda::{CheckMenuItem, Menu, MenuEvent, MenuItem, Submenu};
 use std::{
@@ -20,7 +20,7 @@ use tinyfiledialogs::{MessageBoxIcon, YesNo};
 use winit::{
     application::ApplicationHandler,
     event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent},
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     keyboard::{KeyCode, PhysicalKey},
     window::{CursorGrabMode, Window, WindowId},
 };
@@ -29,6 +29,10 @@ const STATUS_BAR_HEIGHT: u32 = if cfg!(windows) { 22 } else { 0 };
 // window must be taller by this much for the guest frame to map
 // dot-by-dot instead of being scaled down by the menu height.
 const MENU_BAR_HEIGHT: u32 = if cfg!(windows) { 20 } else { 0 };
+// Windows and frame slots are preallocated for the maximum display
+// count so a config reload on reset can add or remove displays
+// without recreating the render thread.
+const MAX_DISPLAYS: usize = 4;
 #[cfg(windows)]
 fn fmt_mips(v: f64) -> String {
     if v >= 100.0 {
@@ -122,7 +126,15 @@ struct App {
     disks: HostDiskUi,
     worker_error: Arc<Mutex<Option<String>>>,
     displays: Vec<kazupc::DisplayInfo>,
+    // Display list published by the worker; changes when a reset
+    // reloads the config with a different display setup.
+    displays_shared: Arc<Mutex<Vec<kazupc::DisplayInfo>>>,
+    // Effective speed published by the worker (menu changes and
+    // config reloads both land here).
+    speed_shared: Arc<AtomicU64>,
+    synced_speed: u64,
     frames: SharedFrames,
+    frame_epoch: Arc<AtomicU64>,
     mouse: Arc<Mouse>,
     keyboard: Arc<Keyboard>,
     windows: Vec<Option<Arc<Window>>>,
@@ -460,6 +472,7 @@ impl App {
         // loop blocks the winit event loop while a menu is open, and
         // the guest screen must keep updating through it.
         let frames = self.frames.clone();
+        let frame_epoch = self.frame_epoch.clone();
         let fps = self.fps.clone();
         let shutdown = self.shutdown.clone();
         std::thread::spawn(move || {
@@ -467,6 +480,7 @@ impl App {
             let mut frame_dims: Vec<Option<(u32, u32)>> = vec![None; windows.len()];
             let mut fps_count = 0u64;
             let mut fps_since = Instant::now();
+            let mut seen_epoch = frame_epoch.load(Ordering::Acquire);
             while !shutdown.load(Ordering::Acquire) {
                 let (lock, wake) = &*frames;
                 let guard = lock.lock().unwrap();
@@ -474,6 +488,15 @@ impl App {
                     .wait_timeout(guard, Duration::from_millis(100))
                     .unwrap();
                 drop(guard);
+                // A rebuilt machine restarts frame generations;
+                // forget what was drawn so new frames are not
+                // mistaken for already-drawn ones.
+                let epoch = frame_epoch.load(Ordering::Acquire);
+                if epoch != seen_epoch {
+                    seen_epoch = epoch;
+                    drawn = vec![None; windows.len()];
+                    frame_dims = vec![None; windows.len()];
+                }
                 let guard = lock.lock().unwrap();
                 let snapshot: Vec<Option<(u64, u32, u32, Vec<u8>)>> = guard
                     .iter()
@@ -499,7 +522,7 @@ impl App {
                     // the host window (display 0 keeps room for
                     // the status bar, as at creation).
                     if let Some((_, width, height, _)) = frame {
-                        if frame_dims[index].is_some_and(|dims| dims != (*width, *height)) {
+                        if frame_dims[index] != Some((*width, *height)) {
                             let bar = if index == 0 {
                                 STATUS_BAR_HEIGHT + MENU_BAR_HEIGHT
                             } else {
@@ -601,19 +624,22 @@ impl ApplicationHandler for App {
             let mut first = None;
             let mut surfaces = Vec::new();
             let mut render_windows = Vec::new();
-            for (index, display) in self.displays.iter().enumerate() {
+            for index in 0..MAX_DISPLAYS {
+                let display = self.displays.get(index);
+                let (width, height) = display.map_or((640, 480), |d| (d.width, d.height));
                 let w = Arc::new(
                     el.create_window(
                         Window::default_attributes()
                             .with_title(format!("KazuPC Display {index}"))
+                            .with_visible(display.is_some())
                             .with_resizable(false)
                             .with_enabled_buttons(
                                 winit::window::WindowButtons::CLOSE
                                     | winit::window::WindowButtons::MINIMIZE,
                             )
                             .with_inner_size(winit::dpi::PhysicalSize::new(
-                                display.width,
-                                display.height
+                                width,
+                                height
                                     + if index == 0 {
                                         STATUS_BAR_HEIGHT + MENU_BAR_HEIGHT
                                     } else {
@@ -764,8 +790,7 @@ impl ApplicationHandler for App {
                 let _ = index;
             }
             WindowEvent::CursorMoved { position, .. } => {
-                if let Some(w) = &self.windows[index] {
-                    let display = &self.displays[index];
+                if let (Some(w), Some(display)) = (&self.windows[index], self.displays.get(index)) {
                     let bar = if index == 0 { STATUS_BAR_HEIGHT } else { 0 };
                     let s = w.inner_size();
                     if s.width > 0 && s.height > bar {
@@ -854,9 +879,36 @@ impl ApplicationHandler for App {
         }
     }
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        // Follow display/speed changes from a config reload on reset.
+        let shared_displays = self.displays_shared.lock().unwrap().clone();
+        if shared_displays != self.displays {
+            self.displays = shared_displays;
+            for (index, window) in self.windows.iter().enumerate() {
+                if let Some(window) = window {
+                    let display = self.displays.get(index);
+                    window.set_visible(display.is_some());
+                    if let Some(display) = display {
+                        let bar = if index == 0 {
+                            STATUS_BAR_HEIGHT + MENU_BAR_HEIGHT
+                        } else {
+                            0
+                        };
+                        let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(
+                            display.width,
+                            display.height + bar,
+                        ));
+                    }
+                }
+            }
+        }
+        let shared_speed = self.speed_shared.load(Ordering::Acquire);
+        if shared_speed != self.synced_speed {
+            self.synced_speed = shared_speed;
+            self.speed = shared_speed;
+        }
         let message = self.worker_error.lock().unwrap().take();
         if let Some(message) = message {
-            tinyfiledialogs::message_box_ok("KazuPC Disk", &message, MessageBoxIcon::Error);
+            tinyfiledialogs::message_box_ok("KazuPC", &message, MessageBoxIcon::Error);
         }
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             self.menu_event(&event.id.0, el);
@@ -907,58 +959,40 @@ impl ApplicationHandler for App {
         el.set_control_flow(ControlFlow::WaitUntil(self.next));
     }
 }
-fn main() -> Result<(), String> {
-    if std::env::args_os().nth(1) == Some(std::ffi::OsString::from("kvd")) {
-        return host_disk::command(&std::env::args_os().skip(2).collect::<Vec<_>>());
+
+/// Command line options that override the config file, re-applied
+/// on every config reload so a reset keeps honoring them.
+#[derive(Default)]
+struct CliOverrides {
+    cores: Option<u32>,
+    speed: Option<u64>,
+    display_count: Option<usize>,
+    disks: Vec<PathBuf>,
+}
+fn effective_config(
+    mut config: host_config::HostConfig,
+    cli: &CliOverrides,
+) -> host_config::HostConfig {
+    if let Some(cores) = cli.cores {
+        config.cores = cores;
     }
-    let mut args = std::env::args_os().skip(1);
-    // kazupc-machine.toml supplies defaults; CLI options override.
-    let config = host_config::load()?;
-    let mut speed = config.speed;
-    let mut cores = config.cores;
-    let mut display_count = config.display_count;
-    let mut disk_paths: Vec<PathBuf> = Vec::new();
-    while let Some(v) = args.next() {
-        if v == "--max" {
-            speed = 0;
-        } else if v == "--disk" {
-            if disk_paths.len() >= MAX_DISKS {
-                return Err(format!("At most {MAX_DISKS} disks"));
-            }
-            disk_paths.push(PathBuf::from(args.next().ok_or("Missing --disk path")?));
-        } else if v == "--displays" {
-            display_count = args
-                .next()
-                .ok_or("Missing display count")?
-                .to_string_lossy()
-                .parse::<usize>()
-                .map_err(|_| "Invalid display count")?;
-            if !(1..=4).contains(&display_count) {
-                return Err("Display count must be 1..=4".into());
-            }
-        } else if v == "--cores" {
-            cores = args
-                .next()
-                .ok_or("Missing core count")?
-                .to_string_lossy()
-                .parse::<u32>()
-                .map_err(|_| "Invalid core count")?;
-        } else if v == "--speed" {
-            speed = args
-                .next()
-                .ok_or("Missing speed")?
-                .to_string_lossy()
-                .parse::<u64>()
-                .map_err(|_| "Invalid speed")?;
-        } else {
-            return Err("Usage: kazupc [--disk image.kvd]... [--cores N] [--displays N] [--max | --speed N]".into());
-        }
+    if let Some(speed) = cli.speed {
+        config.speed = speed;
     }
-    // All eight slots are plain disks from the [disks] config
-    // section (empty path = not attached). A configured path that
-    // does not exist yet is created as a 64 MiB image so a fresh
-    // machine boots with its default disk0. --disk images fill the
-    // lowest-numbered empty slots.
+    if let Some(count) = cli.display_count {
+        config.display_count = count;
+    }
+    config
+}
+/// Resolve [disks] paths plus --disk images into slot assignments.
+/// A configured path that does not exist leaves the slot empty with
+/// a warning; images are never created automatically. --disk images
+/// fill the lowest-numbered empty slots and must exist (validated
+/// when staged).
+fn resolve_slots(
+    config: &host_config::HostConfig,
+    cli_disks: &[PathBuf],
+) -> Result<[Option<PathBuf>; MAX_DISKS], String> {
     let mut slots: [Option<PathBuf>; MAX_DISKS] = Default::default();
     for (slot, path) in config.disks.iter().enumerate() {
         if path.is_empty() {
@@ -966,44 +1000,359 @@ fn main() -> Result<(), String> {
         }
         let path = PathBuf::from(path);
         if !path.exists() {
-            VirtualDisk::create(&path, 64 * 1024 * 1024)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
+            eprintln!(
+                "warning: disk{slot} image {} does not exist; slot {slot} is empty",
+                path.display()
+            );
+            continue;
         }
         slots[slot] = Some(path);
     }
-    for path in &disk_paths {
+    for path in cli_disks {
         let Some(slot) = slots.iter().position(Option::is_none) else {
             return Err("No empty disk slot for --disk (all 8 slots are configured)".into());
         };
         slots[slot] = Some(path.clone());
     }
-    let disks = Arc::new(Mutex::new(DiskManager::new()));
+    Ok(slots)
+}
+fn staged_manager(slots: &[Option<PathBuf>; MAX_DISKS]) -> Result<DiskManager, String> {
+    let mut manager = DiskManager::new();
     for (slot, path) in slots.iter().enumerate() {
         if let Some(path) = path {
-            disks.lock().unwrap().stage(slot, Some(path.as_path()))?;
+            manager.stage(slot, Some(path.as_path()))?;
         }
     }
+    Ok(manager)
+}
+/// Host-side devices and channels shared across machine rebuilds, so
+/// the UI keeps working with the same mouse/keyboard handles and
+/// disk manager when a config reload replaces the machine.
+struct SharedDevices {
+    mouse: Arc<Mouse>,
+    keyboard: Arc<Keyboard>,
+    metrics: Arc<kazupc::Metrics>,
+    nvram: Arc<kazupc::Nvram>,
+    disks: Arc<Mutex<DiskManager>>,
+    errors: Arc<Mutex<Option<String>>>,
+    frames: SharedFrames,
+    frame_epoch: Arc<AtomicU64>,
+    displays: Arc<Mutex<Vec<kazupc::DisplayInfo>>>,
+    speed: Arc<AtomicU64>,
+    reset_flag: Arc<AtomicBool>,
+    frame_proxy: EventLoopProxy<()>,
+}
+fn build_machine(
+    config: &host_config::HostConfig,
+    shared: &SharedDevices,
+    manager: &mut DiskManager,
+) -> Result<(KazuPC, Vec<kazupc::DisplayInfo>, Arc<StorageController>), String> {
+    let mut cpu = KazuPC::new(KazuPCConfig {
+        cores: config.cores,
+        ram_size: config.ram_mb * 1024 * 1024,
+        ..Default::default()
+    })?;
+    // Display 0 keeps the legacy addresses firmware and guests
+    // expect; extra displays sit in a high MMIO window and are
+    // discoverable through the bus device list.
+    let mut display_ids = Vec::new();
+    for index in 0..config.display_count {
+        let display = cpu.add_display(DisplayConfig {
+            width: config.display_width,
+            height: config.display_height,
+            vram_addr: 0x2_0000_0000 + index as u64 * 0x1000_0000,
+            refresh_rate: config.refresh_rate,
+        })?;
+        let (present, gpu) = if index == 0 {
+            (0x3_0000_4000, 0x3_0000_5000)
+        } else {
+            (
+                0x3_0010_0000 + index as u64 * 0x1_0000,
+                0x3_0010_8000 + index as u64 * 0x1_0000,
+            )
+        };
+        cpu.enable_present(display, present)?;
+        cpu.enable_gpu(display, gpu)?;
+        display_ids.push(display);
+    }
+    cpu.add_mouse_with(shared.mouse.clone(), 0x3_0000_0000)?;
+    cpu.add_keyboard_with(shared.keyboard.clone(), 0x3_0000_1000)?;
+    cpu.add_timer(0x3_0000_2000)?;
+    cpu.add_interrupt_controller(0x3_0000_3000)?;
+    cpu.add_system_controller(0x3_0000_8000)?;
+    let controller = cpu.enable_storage(0x3_0000_a000)?;
+    manager.apply(&controller)?;
+    // Staged disk menu changes apply on every reset, including
+    // guest-initiated ones. The flag lets the worker notice guest
+    // resets so it can reload the config afterwards.
+    let reset_disks = shared.disks.clone();
+    let reset_controller = controller.clone();
+    let reset_errors = shared.errors.clone();
+    let reset_flag = shared.reset_flag.clone();
+    cpu.on_reset(move |_| {
+        if let Err(e) = reset_disks.lock().unwrap().apply(&reset_controller) {
+            *reset_errors.lock().unwrap() = Some(format!("Disk reset failed: {e}"));
+        }
+        reset_flag.store(true, Ordering::Release);
+    });
+    cpu.set_speed(config.speed);
+    shared
+        .metrics
+        .ram
+        .store(config.ram_mb * 1024 * 1024, Ordering::Relaxed);
+    cpu.add_device("metrics", 0x3_0000_6000, 16, shared.metrics.clone())?;
+    cpu.add_device(
+        "nvram",
+        0x3_0000_7000,
+        kazupc::NVRAM_SIZE as u64,
+        shared.nvram.clone(),
+    )?;
+    cpu.install_firmware(
+        0x1_0000_0000,
+        include_bytes!(concat!(env!("OUT_DIR"), "/kccioi.rom")),
+    )?;
+    let frames = shared.frames.clone();
+    let frame_proxy = shared.frame_proxy.clone();
+    cpu.on_frame(move |f| {
+        let _ = frame_proxy.send_event(());
+        if let Ok(mut slots) = frames.0.lock() {
+            if let Some(slot) = slots.get_mut(f.display_id as usize) {
+                *slot = Some(kazupc::Frame {
+                    display_id: f.display_id,
+                    generation: f.generation,
+                    width: f.width,
+                    height: f.height,
+                    pixels: f.pixels.clone(),
+                });
+            }
+        }
+        frames.1.notify_all();
+    });
+    let infos = display_ids
+        .iter()
+        .map(|id| cpu.get_display(*id).ok_or("Missing display"))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((cpu, infos, controller))
+}
+fn publish(
+    shared: &SharedDevices,
+    config: &host_config::HostConfig,
+    infos: Vec<kazupc::DisplayInfo>,
+) {
+    *shared.displays.lock().unwrap() = infos;
+    shared.speed.store(config.speed, Ordering::Release);
+    // Clear frames and bump the epoch so the render thread redraws
+    // from the new machine instead of trusting old generations.
+    {
+        let mut slots = shared.frames.0.lock().unwrap();
+        for slot in slots.iter_mut() {
+            *slot = None;
+        }
+    }
+    shared.frame_epoch.fetch_add(1, Ordering::AcqRel);
+    shared.frames.1.notify_all();
+}
+fn structural_change(a: &host_config::HostConfig, b: &host_config::HostConfig) -> bool {
+    a.cores != b.cores
+        || a.ram_mb != b.ram_mb
+        || a.display_count != b.display_count
+        || a.display_width != b.display_width
+        || a.display_height != b.display_height
+        || a.refresh_rate != b.refresh_rate
+}
+/// Reset with a config reload. `already_reset` is true for
+/// guest-initiated resets, where the machine has already reset (and
+/// restarted, unless it was a shutdown) inside `tick` before the
+/// worker could intervene; no guest code runs between that reset
+/// and this call, so applying the new config here is still atomic
+/// from the guest's point of view. A missing or invalid config file
+/// keeps the running configuration and reports an error. When the
+/// config changed, it wins over staged disk menu changes; when it
+/// did not, staged changes apply as before.
+#[allow(clippy::too_many_arguments)]
+fn reset_with_reload(
+    cpu: &mut KazuPC,
+    controller: &mut Arc<StorageController>,
+    current: &mut host_config::HostConfig,
+    cli: &CliOverrides,
+    shared: &SharedDevices,
+    already_reset: bool,
+    start_after: bool,
+) {
+    let report = |message: String| {
+        *shared.errors.lock().unwrap() = Some(message);
+    };
+    let plain_reset = |cpu: &mut KazuPC| {
+        if !already_reset {
+            cpu.reset();
+            if start_after {
+                cpu.start();
+            }
+        }
+    };
+    let next = match host_config::reload() {
+        Ok(file) => effective_config(file, cli),
+        Err(e) => {
+            report(format!("Config reload failed, keeping current config: {e}"));
+            plain_reset(cpu);
+            return;
+        }
+    };
+    if next == *current {
+        plain_reset(cpu);
+        return;
+    }
+    if structural_change(current, &next) {
+        // RAM, cores or displays changed: rebuild the machine,
+        // reusing the shared host devices. Build first so a failure
+        // leaves the current machine untouched; stop it first so
+        // secondary harts do not run against shared devices and
+        // disk files while the new machine is built.
+        if !already_reset {
+            cpu.stop();
+        }
+        let built = resolve_slots(&next, &cli.disks)
+            .and_then(|slots| staged_manager(&slots))
+            .and_then(|mut manager| {
+                build_machine(&next, shared, &mut manager).map(|built| (built, manager))
+            });
+        match built {
+            Ok(((new_cpu, infos, new_controller), manager)) => {
+                *shared.disks.lock().unwrap() = manager;
+                *cpu = new_cpu;
+                *controller = new_controller;
+                publish(shared, &next, infos);
+                *current = next;
+                if start_after {
+                    cpu.start();
+                }
+            }
+            Err(e) => {
+                report(format!("Config reload failed, keeping current config: {e}"));
+                plain_reset(cpu);
+            }
+        }
+        return;
+    }
+    // Speed and/or disks only: apply in place, retaining RAM.
+    cpu.set_speed(next.speed);
+    shared.speed.store(next.speed, Ordering::Release);
+    if next.disks != current.disks {
+        let staged = resolve_slots(&next, &cli.disks).and_then(|slots| staged_manager(&slots));
+        match staged {
+            Ok(mut manager) => {
+                if already_reset {
+                    // The guest reset already applied staged menu
+                    // changes; the reloaded config wins over them.
+                    match manager.apply(controller) {
+                        Ok(()) => {
+                            *shared.disks.lock().unwrap() = manager;
+                            current.disks = next.disks.clone();
+                        }
+                        Err(e) => report(format!("Disk config reload failed: {e}")),
+                    }
+                } else {
+                    *shared.disks.lock().unwrap() = manager;
+                    current.disks = next.disks.clone();
+                    cpu.reset();
+                    if start_after {
+                        cpu.start();
+                    }
+                }
+            }
+            Err(e) => {
+                report(format!("Disk config reload failed: {e}"));
+                plain_reset(cpu);
+            }
+        }
+    } else {
+        plain_reset(cpu);
+    }
+    current.speed = next.speed;
+}
+
+fn main() -> Result<(), String> {
+    if std::env::args_os().nth(1) == Some(std::ffi::OsString::from("kvd")) {
+        return host_disk::command(&std::env::args_os().skip(2).collect::<Vec<_>>());
+    }
+    let mut args = std::env::args_os().skip(1);
+    // kazupc-machine.toml supplies defaults; CLI options override,
+    // including on config reloads at reset.
+    let file_config = host_config::load()?;
+    let mut cli = CliOverrides::default();
+    while let Some(v) = args.next() {
+        if v == "--max" {
+            cli.speed = Some(0);
+        } else if v == "--disk" {
+            if cli.disks.len() >= MAX_DISKS {
+                return Err(format!("At most {MAX_DISKS} disks"));
+            }
+            cli.disks
+                .push(PathBuf::from(args.next().ok_or("Missing --disk path")?));
+        } else if v == "--displays" {
+            let count = args
+                .next()
+                .ok_or("Missing display count")?
+                .to_string_lossy()
+                .parse::<usize>()
+                .map_err(|_| "Invalid display count")?;
+            if !(1..=4).contains(&count) {
+                return Err("Display count must be 1..=4".into());
+            }
+            cli.display_count = Some(count);
+        } else if v == "--cores" {
+            cli.cores = Some(
+                args.next()
+                    .ok_or("Missing core count")?
+                    .to_string_lossy()
+                    .parse::<u32>()
+                    .map_err(|_| "Invalid core count")?,
+            );
+        } else if v == "--speed" {
+            cli.speed = Some(
+                args.next()
+                    .ok_or("Missing speed")?
+                    .to_string_lossy()
+                    .parse::<u64>()
+                    .map_err(|_| "Invalid speed")?,
+            );
+        } else {
+            return Err("Usage: kazupc [--disk image.kvd]... [--cores N] [--displays N] [--max | --speed N]".into());
+        }
+    }
+    let config = effective_config(file_config, &cli);
+    let speed = config.speed;
+    let disks = Arc::new(Mutex::new(DiskManager::new()));
     let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
     let frame_proxy = event_loop.create_proxy();
-    let worker_disks = disks.clone();
     let worker_error = Arc::new(Mutex::new(None::<String>));
-    let worker_errors = worker_error.clone();
     let frames: SharedFrames = Arc::new((
-        Mutex::new((0..display_count).map(|_| None).collect::<Vec<_>>()),
+        Mutex::new((0..MAX_DISPLAYS).map(|_| None).collect::<Vec<_>>()),
         Condvar::new(),
     ));
+    let frame_epoch = Arc::new(AtomicU64::new(0));
+    let displays_shared = Arc::new(Mutex::new(Vec::new()));
+    let speed_shared = Arc::new(AtomicU64::new(speed));
     let shutdown = Arc::new(AtomicBool::new(false));
     let (command_tx, command_rx) = mpsc::channel::<MachineCommand>();
     let running_state = Arc::new(AtomicBool::new(true));
     let worker_running_state = running_state.clone();
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    let worker_frames = frames.clone();
-    let worker_shutdown = shutdown.clone();
-    let metrics = Arc::new(kazupc::Metrics::default());
-    metrics
-        .ram
-        .store(config.ram_mb * 1024 * 1024, Ordering::Relaxed);
-    let worker_metrics = metrics.clone();
+    let worker_frames_sample = frames.clone();
+    let shared = SharedDevices {
+        mouse: Arc::new(Mouse::default()),
+        keyboard: Arc::new(Keyboard::default()),
+        metrics: Arc::new(kazupc::Metrics::default()),
+        nvram: Arc::new(kazupc::Nvram::open("kccioi.nvram").map_err(|e| e.to_string())?),
+        disks: disks.clone(),
+        errors: worker_error.clone(),
+        frames: frames.clone(),
+        frame_epoch: frame_epoch.clone(),
+        displays: displays_shared.clone(),
+        speed: speed_shared.clone(),
+        reset_flag: Arc::new(AtomicBool::new(false)),
+        frame_proxy,
+    };
     let cpu_state = Arc::new(Mutex::new(None));
     let worker_cpu_state = cpu_state.clone();
     let crash_report = Arc::new(Mutex::new(None));
@@ -1012,81 +1361,15 @@ fn main() -> Result<(), String> {
     let worker_ips = actual_ips.clone();
     let present_fps = Arc::new(AtomicU64::new(0));
     let worker_present_fps = present_fps.clone();
-    let worker_frames_sample = frames.clone();
+    let worker_shutdown = shutdown.clone();
     let worker = std::thread::spawn(move || -> Result<(), String> {
-        let mut cpu = KazuPC::new(KazuPCConfig {
-            cores,
-            ram_size: config.ram_mb * 1024 * 1024,
-            ..Default::default()
-        })?;
-        // Display 0 keeps the legacy addresses firmware and guests
-        // expect; extra displays sit in a high MMIO window and are
-        // discoverable through the bus device list.
-        let mut display_ids = Vec::new();
-        for index in 0..display_count {
-            let display = cpu.add_display(DisplayConfig {
-                width: config.display_width,
-                height: config.display_height,
-                vram_addr: 0x2_0000_0000 + index as u64 * 0x1000_0000,
-                refresh_rate: config.refresh_rate,
-            })?;
-            let (present, gpu) = if index == 0 {
-                (0x3_0000_4000, 0x3_0000_5000)
-            } else {
-                (
-                    0x3_0010_0000 + index as u64 * 0x1_0000,
-                    0x3_0010_8000 + index as u64 * 0x1_0000,
-                )
-            };
-            cpu.enable_present(display, present)?;
-            cpu.enable_gpu(display, gpu)?;
-            display_ids.push(display);
-        }
-        let mouse = cpu.add_mouse(0x3_0000_0000)?;
-        let keyboard = cpu.add_keyboard(0x3_0000_1000)?;
-        cpu.add_timer(0x3_0000_2000)?;
-        cpu.add_interrupt_controller(0x3_0000_3000)?;
-        cpu.add_system_controller(0x3_0000_8000)?;
-        let controller = cpu.enable_storage(0x3_0000_a000)?;
-        worker_disks.lock().unwrap().apply(&controller)?;
-        cpu.on_reset(move |_| {
-            if let Err(e) = worker_disks.lock().unwrap().apply(&controller) {
-                *worker_errors.lock().unwrap() = Some(format!("Disk reset failed: {e}"));
-            }
-        });
-
-        cpu.set_speed(speed);
-        cpu.add_device("metrics", 0x3_0000_6000, 16, worker_metrics.clone())?;
-        cpu.add_device(
-            "nvram",
-            0x3_0000_7000,
-            kazupc::NVRAM_SIZE as u64,
-            Arc::new(kazupc::Nvram::open("kccioi.nvram").map_err(|e| e.to_string())?),
-        )?;
-        cpu.install_firmware(
-            0x1_0000_0000,
-            include_bytes!(concat!(env!("OUT_DIR"), "/kccioi.rom")),
-        )?;
-        cpu.on_frame(move |f| {
-            let _ = frame_proxy.send_event(());
-            if let Ok(mut slots) = worker_frames.0.lock() {
-                if let Some(slot) = slots.get_mut(f.display_id as usize) {
-                    *slot = Some(kazupc::Frame {
-                        display_id: f.display_id,
-                        generation: f.generation,
-                        width: f.width,
-                        height: f.height,
-                        pixels: f.pixels.clone(),
-                    });
-                }
-            }
-            worker_frames.1.notify_all();
-        });
-        let infos = display_ids
-            .iter()
-            .map(|id| cpu.get_display(*id).ok_or("Missing display"))
-            .collect::<Result<Vec<_>, _>>()?;
-        tx.send((mouse, keyboard, infos))
+        let mut current = config;
+        let slots = resolve_slots(&current, &cli.disks)?;
+        let mut manager = staged_manager(&slots)?;
+        let (mut cpu, infos, mut controller) = build_machine(&current, &shared, &mut manager)?;
+        *shared.disks.lock().unwrap() = manager;
+        publish(&shared, &current, infos.clone());
+        tx.send((shared.mouse.clone(), shared.keyboard.clone(), infos))
             .map_err(|e| e.to_string())?;
         cpu.start();
         let mut sample = Instant::now();
@@ -1102,11 +1385,23 @@ fn main() -> Result<(), String> {
                         }
                     }
                     MachineCommand::Run(false) => cpu.pause(),
-                    MachineCommand::Speed(n) => cpu.set_speed(n),
+                    MachineCommand::Speed(n) => {
+                        cpu.set_speed(n);
+                        current.speed = n;
+                        shared.speed.store(n, Ordering::Release);
+                    }
                     MachineCommand::Reset => {
-                        cpu.reset();
-
-                        cpu.start();
+                        shared.reset_flag.store(false, Ordering::Release);
+                        reset_with_reload(
+                            &mut cpu,
+                            &mut controller,
+                            &mut current,
+                            &cli,
+                            &shared,
+                            false,
+                            true,
+                        );
+                        shared.reset_flag.store(false, Ordering::Release);
                     }
                 }
             }
@@ -1121,11 +1416,27 @@ fn main() -> Result<(), String> {
                     (cpu.speed() / 100).clamp(1, 10000) as usize
                 });
                 busy += cpu.take_exec_time();
+                // Guest-initiated reset/shutdown: the machine has
+                // already reset inside tick; reload the config now,
+                // before any further guest execution.
+                if shared.reset_flag.swap(false, Ordering::AcqRel) {
+                    let start_after = cpu.state() == kazupc::State::Running;
+                    reset_with_reload(
+                        &mut cpu,
+                        &mut controller,
+                        &mut current,
+                        &cli,
+                        &shared,
+                        true,
+                        start_after,
+                    );
+                    shared.reset_flag.store(false, Ordering::Release);
+                }
             } else {
                 std::thread::sleep(Duration::from_millis(10));
             }
             if sample.elapsed() >= Duration::from_millis(500) {
-                worker_metrics.busy.store(
+                shared.metrics.busy.store(
                     (busy.as_secs_f64() / sample.elapsed().as_secs_f64() * 10000.0).min(10000.0)
                         as u64,
                     Ordering::Relaxed,
@@ -1200,12 +1511,16 @@ fn main() -> Result<(), String> {
         commands: command_tx,
         disks: HostDiskUi::new(disks),
         worker_error,
-        windows: vec![None; displays.len()],
+        windows: vec![None; MAX_DISPLAYS],
         fps: Arc::new(AtomicU64::new(0)),
         present_fps,
         shutdown: shutdown.clone(),
         displays,
+        displays_shared,
+        speed_shared,
+        synced_speed: speed,
         frames,
+        frame_epoch,
         mouse,
         keyboard,
         next: Instant::now(),
