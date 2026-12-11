@@ -2,11 +2,19 @@
 #![no_main]
 mod disk_boot;
 use kccioi_ui::{Ui, release};
+// The stack sits at the top of installed RAM so small-memory
+// machines boot: Metrics (0x300006000) offset 8 reports RAM bytes
+// as a u64. A zero reading falls back to the historical 128 MiB top.
 core::arch::global_asm!(
     ".section .text.start",
     " .global _start",
     "_start:",
+    "li t0, 0x300006000",
+    "ld sp, 8(t0)",
+    "bnez sp, 1f",
     "li sp, 0x08000000",
+    "1:",
+    "andi sp, sp, -16",
     "call boot",
     "jr a0"
 );

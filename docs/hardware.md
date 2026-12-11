@@ -4,7 +4,7 @@ Default desktop addresses (hexadecimal):
 
 | Base | Device |
 |---|---|
-| 0 | RAM (128 MiB desktop; 64 KiB library default) |
+| 0 | RAM (128 MiB desktop default; ram_mb = 1 minimum boots firmware and small guests; 64 KiB library default) |
 | 10000000 | Console |
 | 100000000 | Firmware ROM |
 | 200000000 | VRAM |
@@ -22,7 +22,7 @@ Default desktop addresses (hexadecimal):
 
 KazuPC Bus uses aligned read-only little-endian u32 registers. Header offsets 0,4,8,12,16: magic 0x4B425553, version 1, count, record size 32, reserved (reads 0). Records start at 32; offsets 0,4,8,12,16/20,24/28: ID, class, placeholder identifier, IRQ metadata, base low/high, size low/high. Classes 0 Other, 1 Mouse, 2 Keyboard, 3 Timer, 4 Interrupt, 5 Present, 6 GPU, 7 Metrics, 8 NVRAM, 9 System, 10 SMP. IRQ metadata is not a uniform routing ABI. IDs are not persistent. Discover by class.
 
-Mouse u32 offsets 0/4/8/12/16: x/y/buttons/signed wheel/display ID. Non-debug wheel reads consume delta. Keyboard: 256 HID bits. Input IRQ pending at 0, W1C at 4 (mouse bit 0, keyboard bit 1, storage bit 2, vsync bit 3 + display index). Vsync raises on each display's refresh grid; guests pace animation by waiting for it (MEI) and acknowledging with W1C. Timer u64 elapsed microseconds at 0, compare at 8. Metrics u64 busy basis points at 0, RAM bytes at 8. System u32 command at 0: 1 reset, 2 stop. NVRAM payload 4096 bytes, host file adds CRC32; no legacy migration.
+Mouse u32 offsets 0/4/8/12/16: x/y/buttons/signed wheel/display ID. Non-debug wheel reads consume delta. Keyboard: 256 HID bits. Input IRQ pending at 0, W1C at 4 (mouse bit 0, keyboard bit 1, storage bit 2, vsync bit 3 + display index). Vsync raises on each display's refresh grid; guests pace animation by waiting for it (MEI) and acknowledging with W1C. Timer u64 elapsed microseconds at 0, compare at 8. Metrics u64 busy basis points at 0, RAM bytes at 8 (firmware and bundled guests read this at entry to place their stack at the RAM top). System u32 command at 0: 1 reset, 2 stop. NVRAM payload 4096 bytes, host file adds CRC32; no legacy migration.
 
 
 Mouse MMIO size is 36 bytes. Offset 0x14 is RW mode (0 absolute, 1 relative; other values rejected). Offsets 0x18 and 0x1C are signed saturating relative X/Y accumulators, independently consumed by non-debug reads. Offset 0x20 is RO capture state. Reset selects absolute mode. Mode changes clear deltas and buttons. Relative motion is accepted only while captured; absolute coordinates retain their last value in relative mode.

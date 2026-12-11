@@ -54,7 +54,7 @@ Sector 0 boot record (all integer fields are little-endian u64):
 | 32 | First payload LBA (normally 1) |
 | 40–511 | Reserved, zero |
 
-The firmware validates nonzero image length (at most 32 MiB), 4-byte aligned load address, 2-byte aligned entry within the payload, sector range on the selected disk, and that the rounded transfer fits installed RAM and is entirely below 64 MiB. Payload bytes are copied from consecutive 512-byte sectors directly into RAM (up to 128 sectors per controller command). This is a **raw RV64 binary boot protocol**, not an ELF, GPT or FAT32 loader. The guest's entry address must match the code's linked RAM address; for ordinary guests linked at 0, use the default load/entry values.
+The firmware validates nonzero image length (at most 32 MiB), 4-byte aligned load address, 2-byte aligned entry within the payload, sector range on the selected disk, and that the rounded transfer fits installed RAM below a 256 KiB stack reserve at the RAM top (firmware and guest stacks live there, so small-RAM machines down to the 1 MiB configuration minimum can boot small payloads). Payload bytes are copied from consecutive 512-byte sectors directly into RAM (up to 128 sectors per controller command). This is a **raw RV64 binary boot protocol**, not an ELF, GPT or FAT32 loader. The guest's entry address must match the code's linked RAM address; for ordinary guests linked at 0, use the default load/entry values.
 
 To make and boot a disk image:
 

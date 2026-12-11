@@ -2,7 +2,8 @@
 ///
 /// Magic KZBOOT01, then little-endian u64 image size, load address,
 /// entry address and first payload LBA. All remaining bytes are reserved.
-/// Only validated RAM ranges below 64 MiB are loaded; firmware stack is at 128 MiB.
+/// Payloads load into RAM below a 256 KiB stack reserve at the top of
+/// installed RAM, where both the firmware and guest stacks live.
 pub struct BootEntry {
     pub slot: u32,
     pub bytes: u64,
@@ -49,7 +50,7 @@ fn read_header(slot: u32) -> Option<Header> {
     if kazupc_hal::storage_count() == 0 {
         return None;
     }
-    let ram_size = kazupc_hal::storage_ram_bytes();
+    let ram_size = kazupc_hal::ram_bytes();
     // DMA into a 4-byte aligned stack buffer, safely outside the loader's
     // permitted destination range. Read via volatile loads after completion.
     let mut header = [0u32; 128];
@@ -78,8 +79,7 @@ fn read_header(slot: u32) -> Option<Header> {
         || entry % 2 != 0
         || entry < load
         || entry >= entry_limit
-        || end > ram_size
-        || end > 64 * 1024 * 1024
+        || end > ram_size.saturating_sub(256 * 1024)
         || start == 0
         || last > capacity
     {

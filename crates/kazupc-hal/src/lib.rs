@@ -22,6 +22,14 @@ pub fn metric(i: usize) -> u64 {
         core::ptr::read_volatile((a + 8 * i) as *const u64)
     })
 }
+/// Installed RAM size in bytes (Metrics offset 8). Falls back to
+/// the storage controller's copy when Metrics reports zero.
+pub fn ram_bytes() -> u64 {
+    match metric(1) {
+        0 => storage_ram_bytes(),
+        n => n,
+    }
+}
 pub fn key(k: usize) -> bool {
     find(2).is_some_and(|a| read(a + 4 * (k / 32)) & (1 << (k % 32)) != 0)
 }
