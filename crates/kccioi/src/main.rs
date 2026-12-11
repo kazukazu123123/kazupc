@@ -202,6 +202,22 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
     // insertion while dragging; the order itself only changes
     // on release.
     let mut boot_drag: Option<(usize, usize, i32, i32)> = None;
+    // Animated boot row positions, indexed by slot, in 1/256
+    // pixels. Rows ease exponentially toward their preview row
+    // while dragging (others shift aside) and settle into place
+    // on drop or cancel; the dragged row itself follows the
+    // pointer until released.
+    let mut row_y = [0i32; 8];
+    for (i, slot) in visible_order(order, present)
+        .0
+        .iter()
+        .take(boot_n)
+        .enumerate()
+    {
+        row_y[*slot as usize] = boot_row(i).y << 8;
+    }
+    let mut row_time = kazupc_hal::timer();
+    let mut rows_moving = false;
     let buttons = [
         Button {
             bounds: Rect::new(left, by, bw, 30),
@@ -258,6 +274,43 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
     let mut damage = None;
     let mut old_cursor = Rect::new(0, 0, 0, 0);
     loop {
+        // Ease boot rows toward their preview positions. The
+        // decay factor dt / (dt + tau) is the exponential
+        // approach with a 70 ms time constant, frame-rate
+        // independent; rows snap the last half pixel.
+        let frame_now = kazupc_hal::timer();
+        let dt = frame_now.saturating_sub(row_time).min(50_000);
+        row_time = frame_now;
+        if page == 0 && dialog.is_none() {
+            let (visible, _) = visible_order(order, present);
+            let mut preview = visible;
+            if let Some((from, insert, _, _)) = boot_drag {
+                let slot = preview[from];
+                if from < insert {
+                    preview.copy_within(from + 1..=insert, from);
+                } else if insert < from {
+                    preview.copy_within(insert..from, insert + 1);
+                }
+                preview[insert] = slot;
+            }
+            rows_moving = false;
+            for (i, slot) in preview.iter().take(boot_n).enumerate() {
+                if boot_drag.is_some_and(|(from, _, _, _)| visible[from] == *slot) {
+                    continue;
+                }
+                let target = boot_row(i).y << 8;
+                let diff = target - row_y[*slot as usize];
+                if diff.abs() <= 128 {
+                    row_y[*slot as usize] = target;
+                } else {
+                    let step = (i64::from(diff) * dt as i64 / (dt as i64 + 70_000)) as i32;
+                    row_y[*slot as usize] += if step == 0 { diff.signum() } else { step };
+                    rows_moving = true;
+                }
+            }
+        } else {
+            rows_moving = false;
+        }
         ui.set_clip(damage);
         if dirty && !backdrop_ready {
             ui.rect(0, 0, w, hh, 0xffeeeeea);
@@ -320,7 +373,8 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                 // land: other rows shift to make room at the
                 // insertion row, and the dragged row floats at
                 // the pointer, offset and darkened.
-                let (mut preview, _) = visible_order(order, present);
+                let (visible, _) = visible_order(order, present);
+                let mut preview = visible;
                 if let Some((from, insert, _, _)) = boot_drag {
                     let slot = preview[from];
                     if from < insert {
@@ -339,13 +393,15 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                         boot_list.w - 16,
                     );
                 }
+                if let Some((_, insert, _, _)) = boot_drag {
+                    // Gap where the dragged row will land.
+                    boot_row(insert).fill(ui, 0xffc8c8c8);
+                }
                 for (i, slot) in preview.iter().take(boot_n).enumerate() {
-                    if boot_drag.is_some_and(|(_, insert, _, _)| insert == i) {
-                        // Gap where the dragged row will land.
-                        boot_row(i).fill(ui, 0xffc8c8c8);
+                    if boot_drag.is_some_and(|(from, _, _, _)| visible[from] == *slot) {
                         continue;
                     }
-                    let r = boot_row(i);
+                    let r = Rect::new(boot_list.x, row_y[*slot as usize] >> 8, boot_list.w, 23);
                     let selected = boot_drag.is_none() && i == boot_sel;
                     if selected || (boot_drag.is_none() && hover == Some(i + 10)) {
                         r.fill(
@@ -381,7 +437,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     ui.text_fit(
                         r.x + 36,
                         r.y + 2,
-                        slot_label(visible_order(order, present).0[from]),
+                        slot_label(visible[from]),
                         0xffffffff,
                         r.w - 44,
                     );
@@ -454,6 +510,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
         old_cursor = cursor.bounds();
         let e = if animation.active(kazupc_hal::timer())
             || progress != animation.value(kazupc_hal::timer())
+            || rows_moving
         {
             input.wait_frame()
         } else {
@@ -489,9 +546,15 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
         if was_dragging {
             // Other controls must not fire from the drag
             // release or a stray click while dragging.
-            if let Some((from, _, grab_dy, _)) = boot_drag {
+            if let Some((from, _, grab_dy, drag_y)) = boot_drag {
                 if e.key == 41 {
-                    // Esc cancels the drag instead of leaving Setup.
+                    // Esc cancels the drag instead of leaving Setup;
+                    // the row eases back to its original place.
+                    let slot = visible_order(order, present).0[from];
+                    row_y[slot as usize] = (drag_y - grab_dy)
+                        .clamp(boot_list.y, boot_list.y + (boot_n - 1) as i32 * 23)
+                        << 8;
+                    rows_moving = true;
                     boot_drag = None;
                 } else {
                     let insert =
@@ -512,6 +575,12 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                         visible[insert] = slot;
                         order = rebuild_order(visible, boot_n, order, present);
                         boot_sel = insert;
+                        // Settle from the release position into
+                        // the insertion row.
+                        row_y[slot as usize] = (y - grab_dy)
+                            .clamp(boot_list.y, boot_list.y + (boot_n - 1) as i32 * 23)
+                            << 8;
+                        rows_moving = true;
                         boot_drag = None;
                     }
                 }
@@ -603,12 +672,14 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     visible.swap(boot_sel, boot_sel - 1);
                     order = rebuild_order(visible, boot_n, order, present);
                     boot_sel -= 1;
+                    rows_moving = true;
                 }
                 79 if page == 0 && focus.current() == 6 && boot_sel + 1 < boot_n => {
                     let (mut visible, _) = visible_order(order, present);
                     visible.swap(boot_sel, boot_sel + 1);
                     order = rebuild_order(visible, boot_n, order, present);
                     boot_sel += 1;
+                    rows_moving = true;
                 }
                 // The sidebar is a three-row list for keyboard
                 // purposes: Main, System, then Boot Menu pinned
@@ -667,7 +738,8 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     boot_drag,
                 )
             || hover != next_hover
-            || progress != next_progress;
+            || progress != next_progress
+            || rows_moving;
         damage = None;
         if dirty && dialog.is_none() && old.0 == page {
             let mut region = Rect::new(0, 0, 0, 0);
@@ -687,7 +759,9 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             if old.3 != l {
                 region = region.union(check.bounds);
             }
-            if page == 0 && (old.6 != order || old.7 != boot_sel || old.8 != boot_drag) {
+            if page == 0
+                && (old.6 != order || old.7 != boot_sel || old.8 != boot_drag || rows_moving)
+            {
                 region = region.union(boot_list);
             }
             if old.1 != focus {
