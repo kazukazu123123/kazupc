@@ -147,6 +147,11 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
     let boot_list = Rect::new(left, 214, right - left, 8 * 23);
     let boot_row = |i: usize| Rect::new(boot_list.x, boot_list.y + i as i32 * 23, boot_list.w, 23);
     let mut boot_sel = 0usize;
+    // Boot order drag: (from row, insertion row, grab offset
+    // within the row, current pointer y). The list previews the
+    // insertion while dragging; the order itself only changes
+    // on release.
+    let mut boot_drag: Option<(usize, usize, i32, i32)> = None;
     let buttons = [
         Button {
             bounds: Rect::new(left, by, bw, 30),
@@ -256,15 +261,34 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                 ui.text_fit(
                     left + 110,
                     190,
-                    "Arrows: select  Left/Right: move",
+                    "Arrows: select  Left/Right or drag: move",
                     0xff666666,
                     right - left - 110,
                 );
                 boot_list.fill(ui, 0xffdddddd);
-                for (i, slot) in order.iter().enumerate() {
+                // While dragging, preview the order as it would
+                // land: other rows shift to make room at the
+                // insertion row, and the dragged row floats at
+                // the pointer, offset and darkened.
+                let mut preview = order;
+                if let Some((from, insert, _, _)) = boot_drag {
+                    let slot = preview[from];
+                    if from < insert {
+                        preview.copy_within(from + 1..=insert, from);
+                    } else if insert < from {
+                        preview.copy_within(insert..from, insert + 1);
+                    }
+                    preview[insert] = slot;
+                }
+                for (i, slot) in preview.iter().enumerate() {
+                    if boot_drag.is_some_and(|(_, insert, _, _)| insert == i) {
+                        // Gap where the dragged row will land.
+                        boot_row(i).fill(ui, 0xffc8c8c8);
+                        continue;
+                    }
                     let r = boot_row(i);
-                    let selected = i == boot_sel;
-                    if selected || hover == Some(i + 10) {
+                    let selected = boot_drag.is_none() && i == boot_sel;
+                    if selected || (boot_drag.is_none() && hover == Some(i + 10)) {
                         r.fill(
                             ui,
                             if selected && focus.current() == 6 {
@@ -283,6 +307,24 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     };
                     ui.number(r.x + 8, r.y + 2, i as u64 + 1, color);
                     ui.text_fit(r.x + 36, r.y + 2, slot_label(*slot), color, r.w - 44);
+                }
+                if let Some((from, insert, grab_dy, drag_y)) = boot_drag {
+                    let base = boot_row(insert);
+                    let r = Rect::new(
+                        base.x + 8,
+                        (drag_y - grab_dy).clamp(boot_list.y, boot_list.y + 7 * 23),
+                        base.w - 8,
+                        base.h,
+                    );
+                    r.fill(ui, 0xff454545);
+                    ui.number(r.x + 8, r.y + 2, insert as u64 + 1, 0xffffffff);
+                    ui.text_fit(
+                        r.x + 36,
+                        r.y + 2,
+                        slot_label(order[from]),
+                        0xffffffff,
+                        r.w - 44,
+                    );
                 }
             } else {
                 for (i, label) in [
@@ -380,9 +422,37 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             combo.highlight,
             order,
             boot_sel,
+            boot_drag,
         );
         let (x, y) = (input.x, input.y);
-        if page == 0 && (combo.open || focus.current() == 1 || e.click) && {
+        let was_dragging = boot_drag.is_some();
+        if was_dragging {
+            // Other controls must not fire from the drag
+            // release or a stray click while dragging.
+            if let Some((from, _, grab_dy, _)) = boot_drag {
+                if e.key == 41 {
+                    // Esc cancels the drag instead of leaving Setup.
+                    boot_drag = None;
+                } else {
+                    let insert = ((y - boot_list.y).div_euclid(23)).clamp(0, 7) as usize;
+                    if e.down {
+                        boot_drag = Some((from, insert, grab_dy, y));
+                    } else {
+                        // Release: insert the dragged slot at the
+                        // previewed row, shifting the others.
+                        let slot = order[from];
+                        if from < insert {
+                            order.copy_within(from + 1..=insert, from);
+                        } else if insert < from {
+                            order.copy_within(insert..from, insert + 1);
+                        }
+                        order[insert] = slot;
+                        boot_sel = insert;
+                        boot_drag = None;
+                    }
+                }
+            }
+        } else if page == 0 && (combo.open || focus.current() == 1 || e.click) && {
             let (cx, cy) =
                 if combo.open && e.click && !combo.visible_bounds(progress).contains(x, y) {
                     (-1, -1)
@@ -410,7 +480,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             // with edits intact, and picking a disk boots at
             // once, dropping unsaved edits like a real BIOS.
             cursor.hide(ui);
-            match boot_menu(ui) {
+            match boot_menu(ui, true) {
                 BootMenuResult::Boot(entry) => return entry,
                 BootMenuResult::Exit => {
                     combo.open = false;
@@ -435,10 +505,12 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     if let Some(i) = (0..8).find(|&i| boot_row(i).contains(x, y)) {
                         boot_sel = i;
                         focus.set(6);
+                        boot_drag = Some((i, i, y - boot_row(i).y, y));
                     }
                 }
             }
             match e.key {
+                _ if was_dragging => {}
                 41 => {
                     if (d, l, order) == original {
                         kazupc_hal::reboot();
@@ -452,7 +524,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     } else {
                         &[0, 3, 4, 5]
                     },
-                    false,
+                    e.shift,
                 ),
                 82 if page == 0 && focus.current() == 6 => boot_sel = (boot_sel + 7) % 8,
                 81 if page == 0 && focus.current() == 6 => boot_sel = (boot_sel + 1) % 8,
@@ -500,7 +572,11 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             animation.set(combo.open, now);
         }
         let next_progress = animation.value(now);
-        let next_hover = hit(x, y, page, &combo, &check, next_progress);
+        let next_hover = if boot_drag.is_some() {
+            None
+        } else {
+            hit(x, y, page, &combo, &check, next_progress)
+        };
         dirty = dialog.is_some()
             || old
                 != (
@@ -512,6 +588,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     combo.highlight,
                     order,
                     boot_sel,
+                    boot_drag,
                 )
             || hover != next_hover
             || progress != next_progress;
@@ -534,7 +611,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             if old.3 != l {
                 region = region.union(check.bounds);
             }
-            if page == 0 && (old.6 != order || old.7 != boot_sel) {
+            if page == 0 && (old.6 != order || old.7 != boot_sel || old.8 != boot_drag) {
                 region = region.union(boot_list);
             }
             if old.1 != focus {
@@ -633,8 +710,10 @@ enum BootMenuResult {
 /// Boot menu: pick one slot to boot once, ignoring the saved
 /// boot order. Esc returns Exit; the caller decides whether that
 /// resets the machine (F12, no-bootable screen) or goes back to
-/// the setup utility.
-fn boot_menu(ui: &Ui) -> BootMenuResult {
+/// the setup utility. With `translucent`, the backdrop is a
+/// dimmed view of whatever is already on screen (the setup
+/// utility) instead of opaque black; the panel stays opaque.
+fn boot_menu(ui: &Ui, translucent: bool) -> BootMenuResult {
     use kccioi_ui::{Input, Rect};
     kazupc_hal::deadline(u64::MAX);
     // The menu draws full screen; never inherit a damage clip
@@ -668,9 +747,21 @@ fn boot_menu(ui: &Ui) -> BootMenuResult {
     let mut hover = (0..8).find(|&i| row(i).contains(input.x, input.y));
     let mut failed = false;
     let mut dirty = true;
+    // The translucent dim must be applied exactly once: the GPU
+    // rect command alpha-blends, so repainting it on every dirty
+    // frame would darken the backdrop further each time. Later
+    // redraws only repaint the opaque panel.
+    let mut backdrop_done = false;
     loop {
         if dirty {
-            ui.rect(0, 0, w, hh, 0xff000000);
+            if !backdrop_done {
+                if translucent {
+                    ui.rect(0, 0, w, hh, 0x66000000);
+                } else {
+                    ui.rect(0, 0, w, hh, 0xff000000);
+                }
+                backdrop_done = true;
+            }
             panel.fill(ui, 0xffeeeeea);
             ui.rect(panel.x, panel.y, panel.w, 42, 0xff333333);
             ui.text(panel.x + 16, panel.y + 13, "Boot Menu", 0xffffffff);
@@ -820,7 +911,7 @@ extern "C" fn boot() -> usize {
     splash(&ui, settings.logo);
     let entry = match wait(settings.delay as u64 * 1000000) {
         SplashAction::Setup => Some(setup(&ui, settings)),
-        SplashAction::Menu => match boot_menu(&ui) {
+        SplashAction::Menu => match boot_menu(&ui, false) {
             BootMenuResult::Boot(entry) => Some(entry),
             BootMenuResult::Exit => kazupc_hal::reboot(),
         },
@@ -878,7 +969,7 @@ fn no_boot(ui: &Ui, settings: Settings) -> usize {
                     return entry | (slot as usize) << 56;
                 }
                 if kazupc_hal::key(69) {
-                    let (entry, slot) = match boot_menu(ui) {
+                    let (entry, slot) = match boot_menu(ui, false) {
                         BootMenuResult::Boot(entry) => entry,
                         BootMenuResult::Exit => kazupc_hal::reboot(),
                     };
