@@ -36,88 +36,12 @@ type BootOrder = [u32; 8];
 
 const DEFAULT_BOOT_ORDER: BootOrder = [0, 1, 2, 3, 4, 5, 6, 7];
 
-/// Cap for scrollable content heights in pixels. Scroll
-/// offsets feed the i64 Ui offset and the accordion height
-/// animates in i64 8-bit fixed point, so heights stay below
-/// i64::MAX / 256 with headroom for the fixed chrome added
-/// around them.
-const CONTENT_H_MAX: u64 = i64::MAX as u64 / 256 - 4096;
-
 /// Height of one two-column device-list row.
 const DEVICE_ROW_H_PX: u64 = 20;
 
 /// System-page content height with the device list closed,
 /// measured from the content viewport top (288 - 42).
 const SYSTEM_CONTENT_BASE_H_PX: u64 = 246;
-
-/// Largest total (real plus fake) device count whose list
-/// still fits the layout exactly: every row's height plus
-/// the fixed System-page base stays within CONTENT_H_MAX,
-/// so no height ever saturates and the scrollbar's bottom
-/// is the true bottom, with the last row and the Mounted
-/// disks row below it fully reachable. Capping the fake
-/// count at u64::MAX / 2 instead made the capped content
-/// height far shorter than the real row stack, so even at
-/// maximum scroll the last rows and Mounted disks sat far
-/// below the viewport.
-const TOTAL_DEVICES_MAX: u64 = (CONTENT_H_MAX - SYSTEM_CONTENT_BASE_H_PX) / DEVICE_ROW_H_PX * 2;
-
-/// Saturation point for the debug fake-device count when no
-/// real devices are present; setup subtracts the real
-/// device count so the total never exceeds
-/// TOTAL_DEVICES_MAX.
-const FAKE_COUNT_MAX: u64 = TOTAL_DEVICES_MAX;
-
-/// Full height of the two-column device list, capped so the
-/// layout arithmetic around it can never overflow. Totals
-/// above TOTAL_DEVICES_MAX cannot occur through the fake
-/// growth path; the cap only guards the arithmetic itself.
-const fn device_list_height_px(total_devices: u64) -> u64 {
-    let rows = total_devices / 2 + total_devices % 2;
-    let rows = if rows == 0 { 1 } else { rows };
-    let height = rows.saturating_mul(DEVICE_ROW_H_PX);
-    if height > CONTENT_H_MAX {
-        CONTENT_H_MAX
-    } else {
-        height
-    }
-}
-
-/// Page content height: fixed base plus a growing section,
-/// saturating at the same cap.
-const fn content_height_px(base: u64, extra: u64) -> u64 {
-    let height = base.saturating_add(extra);
-    if height > CONTENT_H_MAX {
-        CONTENT_H_MAX
-    } else {
-        height
-    }
-}
-
-// At the total-device maximum the list height plus the
-// System-page base must fit under the cap without
-// saturating (leaving less than one row of slack), so
-// max_scroll reaches the true bottom instead of a capped
-// height shorter than the row stack.
-const _: () = assert!(
-    device_list_height_px(TOTAL_DEVICES_MAX)
-        == (CONTENT_H_MAX - SYSTEM_CONTENT_BASE_H_PX) / DEVICE_ROW_H_PX * DEVICE_ROW_H_PX
-);
-const _: () = assert!(
-    content_height_px(
-        SYSTEM_CONTENT_BASE_H_PX,
-        device_list_height_px(TOTAL_DEVICES_MAX)
-    ) <= CONTENT_H_MAX
-);
-const _: () = assert!(
-    CONTENT_H_MAX
-        - content_height_px(
-            SYSTEM_CONTENT_BASE_H_PX,
-            device_list_height_px(TOTAL_DEVICES_MAX)
-        )
-        < DEVICE_ROW_H_PX
-);
-const _: () = assert!(CONTENT_H_MAX > 4096);
 
 #[derive(Clone, Copy)]
 struct Settings {
@@ -304,7 +228,6 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
     let content_bottom = (by - 8).max(content_top + 1);
     let content_viewport = Rect::new(nav, content_top, w - nav, content_bottom - content_top);
     let mut scroll = [0u64; 2];
-    let mut prev_max_scroll = [0u64; 2];
     // Keep the track inside the content viewport with a small
     // inset, so the thumb at either end does not visually merge
     // into the fixed header above or the button row below. The
@@ -378,30 +301,15 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
     // height eases exponentially (1/256 pixels, same 35 ms time
     // constant as the boot rows) and the Mounted disks row below
     // shifts with it in content coordinates. The list is always
-    // two columns of 20 px rows; as the total grows (the debug
-    // fake devices below can change it while the list is open)
-    // rows are added downward, and the page scrolls to reach
-    // them while the count keeps growing.
+    // two columns of 20 px rows added downward, and the page
+    // scrolls to reach them when they outgrow the screen.
     let device_count = kazupc_hal::device_count();
     let device_row = Rect::new(left, 208, right - left, 32);
     let device_list_top = 242;
     let mut devices_open = false;
-    // Animated accordion height in 1/256 pixels. This is i64
-    // because the fake-device count (and therefore the list
-    // height) is astronomical; all arithmetic saturates.
+    // Animated accordion height in 1/256 pixels.
     let mut devices_h = 0i64;
     let mut devices_moving = false;
-    // Debug easter egg: expanding the list with Shift held adds
-    // fake devices that grow by a factor of 1.2 every 500 ms
-    // for as long as the list stays open. Growth stops at the
-    // largest total the page layout can represent exactly
-    // (TOTAL_DEVICES_MAX minus the real devices), so the
-    // scrollbar bottom stays the true bottom; drawing is
-    // clipped to the visible rows regardless. Collapsing the
-    // list removes them; a normal expand never creates any.
-    let fake_count_max = FAKE_COUNT_MAX.saturating_sub(device_count as u64);
-    let mut fake_count = 0u64;
-    let mut fake_next = 0u64;
     let buttons = [
         Button {
             bounds: Rect::new(left, by, bw, 30),
@@ -439,8 +347,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             if max_scroll > 0 && scrollbar_bounds.contains(x, y) {
                 return Some(18);
             }
-            // Content y of the pointer, saturating far below every
-            // control when the scroll offset is astronomical.
+            // Content y of the pointer.
             let cy = scroll
                 .checked_add(y.max(0) as u64)
                 .and_then(|v| i32::try_from(v).ok())
@@ -537,52 +444,30 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
         } else {
             rows_moving = false;
         }
-        if page == 1
-            && dialog.is_none()
-            && devices_open
-            && fake_count > 0
-            && fake_count < fake_count_max
-            && frame_now >= fake_next
-        {
-            // ceil(count * 1.2), at least +1, saturating.
-            fake_count = fake_count
-                .saturating_add(fake_count.div_ceil(5))
-                .min(fake_count_max);
-            fake_next = frame_now.saturating_add(500_000);
-            dirty = true;
-            damage = None;
-        }
-        let total_devices = (device_count as u64).saturating_add(fake_count);
-        // Fixed two columns; rows grow downward without a
-        // height cap in content coordinates, pushing the
-        // Mounted disks row down; the page scroll reaches it.
-        // Height arithmetic saturates so an astronomical
-        // total cannot overflow it.
+        // Fixed two columns; rows grow downward in content
+        // coordinates, pushing the Mounted disks row down; the
+        // page scroll reaches it.
         let device_cols = 2usize;
-        let device_rows = total_devices.max(1).div_ceil(device_cols as u64);
+        let device_rows = device_count.max(1).div_ceil(device_cols);
         // Full height of the open list, before animation. The
         // layout below reserves this much room even while the
         // accordion is still expanding toward it, so the
         // Mounted disks row never sits inside the list area
         // with a half-revealed row clipped against it.
         let device_full_h_px = if devices_open {
-            device_list_height_px(total_devices)
+            (device_rows as u64).saturating_mul(DEVICE_ROW_H_PX)
         } else {
             0
         };
         if page == 1 && dialog.is_none() {
             let target = device_full_h_px.saturating_mul(256).min(i64::MAX as u64) as i64;
-            let diff = i128::from(target) - i128::from(devices_h);
+            let diff = target - devices_h;
             if diff.abs() <= 128 {
                 devices_h = target;
                 devices_moving = false;
             } else {
-                let step = diff * i128::from(dt) / (i128::from(dt) + 35_000);
-                devices_h += if step == 0 {
-                    diff.signum() as i64
-                } else {
-                    step as i64
-                };
+                let step = diff.saturating_mul(dt as i64) / (dt as i64 + 35_000);
+                devices_h += if step == 0 { diff.signum() } else { step };
                 devices_moving = true;
             }
         } else {
@@ -594,35 +479,22 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
         // still-shrinking animated height while closing (when
         // the full height is already zero). Rows themselves
         // are drawn only inside the animated accordion area.
-        let device_layout_h_px = devices_h_px.max(device_full_h_px).min(CONTENT_H_MAX);
+        let device_layout_h_px = devices_h_px.max(device_full_h_px);
         // Content height of each page in pixels, measured from
         // the viewport top. The System page grows with the
-        // reserved accordion height. Both saturate at
-        // CONTENT_H_MAX instead of wrapping.
+        // reserved accordion height.
         let content_h = [
-            content_height_px(
-                (boot_list.y + boot_list.h + 16 - content_top).max(0) as u64,
-                0,
-            ),
-            content_height_px(SYSTEM_CONTENT_BASE_H_PX, device_layout_h_px),
+            (boot_list.y + boot_list.h + 16 - content_top).max(0) as u64,
+            SYSTEM_CONTENT_BASE_H_PX.saturating_add(device_layout_h_px),
         ];
         let viewport_h = (content_bottom - content_top).max(1) as u64;
         let max_scroll = [
             content_h[0].saturating_sub(viewport_h),
             content_h[1].saturating_sub(viewport_h),
         ];
-        // Stick to the bottom while the content grows (fake
-        // devices growing) if the user had scrolled there.
         for p in 0..2 {
-            if scroll[p] > 0
-                && scroll[p] >= prev_max_scroll[p]
-                && max_scroll[p] > prev_max_scroll[p]
-            {
-                scroll[p] = max_scroll[p];
-            }
             scroll[p] = scroll[p].min(max_scroll[p]);
         }
-        prev_max_scroll = max_scroll;
         scrollbar.total = content_h[page].min(usize::MAX as u64) as usize;
         scrollbar.visible = viewport_h.min(usize::MAX as u64) as usize;
         scrollbar.offset = scroll[page].min(usize::MAX as u64) as usize;
@@ -788,8 +660,8 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     // Rows above the accordion are in content
                     // coordinates (drawn with the scroll offset);
                     // the Mounted disks row sits below the
-                    // possibly astronomical accordion, so its
-                    // screen position is computed directly.
+                    // accordion, so its screen position is
+                    // computed directly.
                     let y = if i > 3 {
                         ui.set_offset_y(0);
                         let screen_y = 252i128 + device_layout_h_px as i128 - scroll[1] as i128;
@@ -829,7 +701,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                         ),
                         2 => ui.number(vx, y, kazupc_hal::metric(1) / 1048576, value_color),
                         3 => {
-                            ui.number(vx, y, total_devices, value_color);
+                            ui.number(vx, y, device_count as u64, value_color);
                             ui.text(
                                 right - 16,
                                 y,
@@ -843,8 +715,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     if i == 3 && (devices_open || devices_h_px > 0) {
                         // Device list, drawn in screen
                         // coordinates: only the rows intersecting
-                        // the viewport are drawn, however large
-                        // the total grows.
+                        // the viewport are drawn.
                         ui.set_offset_y(0);
                         let list_top = device_list_top as i128 - scroll[1] as i128;
                         let list_bottom = list_top + devices_h_px as i128;
@@ -898,7 +769,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                             }));
                             list_rect.fill(ui, 0xffdddddd);
                             let col_w = (right - left) / device_cols as i32;
-                            if total_devices == 0 {
+                            if device_count == 0 {
                                 ui.text_fit_clipped(
                                     left + 8,
                                     list_top.clamp(-100, i128::from(hh) + 100) as i32,
@@ -913,14 +784,15 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                             let first_row = if scroll[1].saturating_add(content_top as u64)
                                 > device_list_top as u64
                             {
-                                (scroll[1].saturating_add(content_top as u64)
+                                ((scroll[1].saturating_add(content_top as u64)
                                     - device_list_top as u64)
-                                    / 20
+                                    / 20) as usize
                             } else {
                                 0
                             };
-                            let visible_rows = (content_bottom - content_top) / 20 + 2;
-                            for row in first_row..first_row.saturating_add(visible_rows as u64) {
+                            let visible_rows =
+                                ((content_bottom - content_top) / 20 + 2).max(0) as usize;
+                            for row in first_row..first_row.saturating_add(visible_rows) {
                                 if row >= device_rows {
                                     break;
                                 }
@@ -940,36 +812,22 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                                 // VRAM or the scanned-out frame by
                                 // an earlier partial redraw.
                                 Rect::new(left, entry_y, right - left, 20).fill(ui, 0xffdddddd);
-                                for col in 0..device_cols as u64 {
-                                    let index =
-                                        row.saturating_mul(device_cols as u64).saturating_add(col);
-                                    if index >= total_devices {
+                                for col in 0..device_cols {
+                                    let index = row.saturating_mul(device_cols).saturating_add(col);
+                                    if index >= device_count {
                                         break;
                                     }
-                                    let (name, base, name_color) = if index < device_count as u64 {
-                                        let Some(device) = kazupc_hal::device(index as usize)
-                                        else {
-                                            continue;
-                                        };
-                                        (device_class_name(device.class), device.base, 0xff242424)
-                                    } else {
-                                        // Fake bases wrap in a small
-                                        // window so the hex text stays
-                                        // short however many fakes
-                                        // there are.
-                                        let fake_index = index.saturating_sub(device_count as u64);
-                                        (
-                                            "Fake Device",
-                                            0xf000 + (fake_index % 16) * 0x1000,
-                                            0xff9b2020,
-                                        )
+                                    let Some(device) = kazupc_hal::device(index) else {
+                                        continue;
                                     };
+                                    let (name, base) =
+                                        (device_class_name(device.class), device.base);
                                     // Two columns inside the content
                                     // width; name and address get
                                     // disjoint shares of the column
                                     // so they cannot overlap.
                                     let x = left + col as i32 * col_w;
-                                    let this_col_w = if col as usize + 1 == device_cols {
+                                    let this_col_w = if col + 1 == device_cols {
                                         right - x
                                     } else {
                                         col_w
@@ -980,7 +838,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                                         x + 6,
                                         entry_y,
                                         name,
-                                        name_color,
+                                        0xff242424,
                                         name_w,
                                         view_top as i32,
                                         view_bottom as i32,
@@ -1057,14 +915,6 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             || devices_moving
         {
             input.wait_frame()
-        } else if page == 1
-            && dialog.is_none()
-            && devices_open
-            && fake_count > 0
-            && fake_count < fake_count_max
-        {
-            // Wake when the next fake-device growth is due.
-            input.wait_until(fake_next)
         } else {
             input.wait()
         };
@@ -1093,7 +943,6 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             boot_sel,
             boot_drag,
             devices_open,
-            fake_count,
             scroll,
         );
         let (x, y) = (input.x, input.y);
@@ -1195,11 +1044,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                 || (focus.current() == 7 && (e.key == 40 || e.key == 44)))
         {
             devices_open = !devices_open;
-            if devices_open && e.shift {
-                fake_count = 1;
-                fake_next = kazupc_hal::timer().saturating_add(500_000);
-            } else if !devices_open {
-                fake_count = 0;
+            if !devices_open {
                 scroll[1] = 0;
             }
             focus.set(7);
@@ -1321,15 +1166,10 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     e.key == 82,
                 ),
                 79 if page == 1 && focus.current() == 7 => {
-                    if !devices_open && e.shift {
-                        fake_count = 1;
-                        fake_next = kazupc_hal::timer().saturating_add(500_000);
-                    }
                     devices_open = true;
                 }
                 80 if page == 1 && focus.current() == 7 => {
                     devices_open = false;
-                    fake_count = 0;
                     scroll[1] = 0;
                 }
                 40 if focus.current() == 0 => focus.set(if page == 0 { 1 } else { 7 }),
@@ -1390,7 +1230,6 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     boot_sel,
                     boot_drag,
                     devices_open,
-                    fake_count,
                     scroll,
                 )
             || hover != next_hover
@@ -1401,8 +1240,8 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
         // Damage regions are in content coordinates; when the
         // page can scroll, redraw fully instead of translating
         // every region. The device list also forces a full
-        // redraw while it is open, animating, or growing fake
-        // devices: a damage-clipped redraw plus a rectangle
+        // redraw while it is open or animating: a
+        // damage-clipped redraw plus a rectangle
         // present can otherwise leave rows from an earlier
         // frame (page background, dimmed backdrop) in the
         // scanned-out frame next to freshly drawn rows, which
@@ -1412,7 +1251,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             && old.0 == page
             && max_scroll[page] == 0
             && scroll[page] == 0
-            && !(page == 1 && (devices_open || old.9 || fake_count > 0 || devices_moving))
+            && !(page == 1 && (devices_open || old.9 || devices_moving))
         {
             let mut region = Rect::new(0, 0, 0, 0);
             if page == 0
@@ -1425,7 +1264,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
                     .union(combo.visible_bounds(progress))
                     .union(combo.visible_bounds(next_progress));
             }
-            if page == 1 && (old.9 != devices_open || old.10 != fake_count || devices_moving) {
+            if page == 1 && (old.9 != devices_open || devices_moving) {
                 region = region.union(Rect::new(left, 200, right - left, hh - 200));
             }
             if old.2 != d || old.4 != combo.open {
