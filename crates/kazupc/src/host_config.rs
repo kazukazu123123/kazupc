@@ -8,7 +8,7 @@ use std::path::Path;
 
 pub const CONFIG_FILE: &str = "kazupc-machine.toml";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostConfig {
     pub cores: u32,
     /// Boot-core step limit per second; 0 is unlimited.
@@ -33,7 +33,7 @@ impl Default for HostConfig {
             display_height: 480,
             refresh_rate: 60,
             disks: [
-                "internal.kvd".into(),
+                "disk0.kvd".into(),
                 String::new(),
                 String::new(),
                 String::new(),
@@ -69,9 +69,9 @@ refresh_rate = 60
 [disks]
 # Disk image paths for slots 0-7; empty means not attached.
 # Relative paths are relative to the working directory. A
-# configured path that does not exist is created as a 64 MiB
-# KVD image on startup.
-disk0 = \"internal.kvd\"
+# configured path that does not exist leaves the slot empty
+# with a warning; create images with the kvd create command.
+disk0 = \"disk0.kvd\"
 disk1 = \"\"
 disk2 = \"\"
 disk3 = \"\"
@@ -87,7 +87,14 @@ pub fn load() -> Result<HostConfig, String> {
         std::fs::write(path, DEFAULT_FILE).map_err(|e| format!("{CONFIG_FILE}: {e}"))?;
         return Ok(HostConfig::default());
     }
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{CONFIG_FILE}: {e}"))?;
+    reload()
+}
+
+/// Re-read the config file for a reset. Unlike [`load`], a missing
+/// file is an error and nothing is created: the caller keeps the
+/// running configuration instead of silently reverting to defaults.
+pub fn reload() -> Result<HostConfig, String> {
+    let text = std::fs::read_to_string(CONFIG_FILE).map_err(|e| format!("{CONFIG_FILE}: {e}"))?;
     parse(&text)
 }
 
@@ -222,7 +229,7 @@ mod tests {
     #[test]
     fn disks_default_and_parse() {
         let config = parse("[machine]\nram_mb = 1\n").unwrap();
-        assert_eq!(config.disks[0], "internal.kvd");
+        assert_eq!(config.disks[0], "disk0.kvd");
         assert!(config.disks[1..].iter().all(String::is_empty));
 
         let config = parse(

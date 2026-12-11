@@ -39,12 +39,12 @@ refresh_rate = 60
 # Disk image paths for slots 0-7. An empty string means the slot
 # is not attached. Relative paths are relative to the directory
 # kazupc is launched from. A configured path that does not exist
-# yet is created as a 64 MiB KVD image on startup, so the default
-# disk0 gives a fresh machine a bootable-slot candidate on first
-# run. All slots are plain writable disks; there is no fixed
-# internal disk. The --disk command line option attaches images
-# to the lowest-numbered empty slots.
-disk0 = "internal.kvd"
+# leaves the slot empty and prints a warning; nothing is created
+# automatically. Create images with the kvd create command. All
+# slots are plain writable disks; there is no fixed internal
+# disk. The --disk command line option attaches images to the
+# lowest-numbered empty slots.
+disk0 = "disk0.kvd"
 disk1 = ""
 disk2 = ""
 disk3 = ""
