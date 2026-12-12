@@ -8,16 +8,35 @@ use std::path::Path;
 
 pub const CONFIG_FILE: &str = "kazupc-machine.toml";
 
+/// One `[[display]]` entry: a connected display and its initial
+/// mode. Entries are positional: the first is display 0 (menu and
+/// status bar), and removing an entry shifts later entries down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplaySettings {
+    pub width: u32,
+    pub height: u32,
+    /// Refresh rate in Hz; also the vsync IRQ rate.
+    pub refresh: u32,
+}
+
+impl Default for DisplaySettings {
+    fn default() -> Self {
+        Self {
+            width: 640,
+            height: 480,
+            refresh: 60,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostConfig {
     pub cores: u32,
     /// Boot-core step limit per second; 0 is unlimited.
     pub speed: u64,
     pub ram_mb: u64,
-    pub display_count: usize,
-    pub display_width: u32,
-    pub display_height: u32,
-    pub refresh_rate: u32,
+    /// Connected displays, 1-4, one host window each.
+    pub displays: Vec<DisplaySettings>,
     /// Disk image paths for slots 0-7; empty means not attached.
     pub disks: [String; 8],
 }
@@ -28,10 +47,7 @@ impl Default for HostConfig {
             cores: 1,
             speed: 0,
             ram_mb: 128,
-            display_count: 1,
-            display_width: 640,
-            display_height: 480,
-            refresh_rate: 60,
+            displays: vec![DisplaySettings::default()],
             disks: [
                 "disk0.kvd".into(),
                 String::new(),
@@ -46,6 +62,17 @@ impl Default for HostConfig {
     }
 }
 
+impl HostConfig {
+    /// Resize the display list to `count` (the `--displays`
+    /// override): extra entries are dropped, missing ones clone
+    /// the last entry (or the default when the list is empty,
+    /// which the parser never produces).
+    pub fn set_display_count(&mut self, count: usize) {
+        let fill = self.displays.last().copied().unwrap_or_default();
+        self.displays.resize(count, fill);
+    }
+}
+
 const DEFAULT_FILE: &str = "\
 # KazuPC machine configuration.
 # Command line options override these values.
@@ -56,15 +83,17 @@ cores = 1
 speed = 0
 ram_mb = 128
 
-[display]
-# Number of displays (1-4), one window each
-count = 1
+# One [[display]] entry per connected display (1-4), one window
+# each. The GUI watches this file: adding an entry connects a
+# display live, removing one disconnects it, and changing
+# width/height/refresh applies without a reset.
+[[display]]
 # Initial resolution; the guest can change it at runtime through
 # the present mode registers
 width = 640
 height = 480
 # Refresh rate in Hz; also the vsync IRQ rate
-refresh_rate = 60
+refresh = 60
 
 [disks]
 # Disk image paths for slots 0-7; empty means not attached.
@@ -94,7 +123,13 @@ pub fn load() -> Result<HostConfig, String> {
 /// file is an error and nothing is created: the caller keeps the
 /// running configuration instead of silently reverting to defaults.
 pub fn reload() -> Result<HostConfig, String> {
-    let text = std::fs::read_to_string(CONFIG_FILE).map_err(|e| format!("{CONFIG_FILE}: {e}"))?;
+    load_from(Path::new(CONFIG_FILE))
+}
+
+/// Read and parse a config file at an explicit path. A missing
+/// file is an error and nothing is created.
+pub fn load_from(path: &Path) -> Result<HostConfig, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     parse(&text)
 }
 
@@ -206,8 +241,13 @@ fn finish(lines: Vec<String>) -> String {
     out
 }
 
-fn parse(text: &str) -> Result<HostConfig, String> {
+/// Parse config text (the file watcher parses the exact bytes
+/// it saw settle, instead of re-reading a possibly newer file).
+pub fn parse(text: &str) -> Result<HostConfig, String> {
     let mut config = HostConfig::default();
+    // Displays come only from [[display]] entries; a file without
+    // any keeps the single default display.
+    let mut displays: Vec<DisplaySettings> = Vec::new();
     let mut section = String::new();
     for (number, raw) in text.lines().enumerate() {
         let line = strip_comment(raw).trim();
@@ -215,6 +255,25 @@ fn parse(text: &str) -> Result<HostConfig, String> {
             continue;
         }
         let err = |msg: &str| format!("{CONFIG_FILE}:{}: {msg}", number + 1);
+        if let Some(name) = line.strip_prefix("[[").and_then(|s| s.strip_suffix("]]")) {
+            if name.trim() != "display" {
+                return Err(err(&format!("unknown array section [[{}]]", name.trim())));
+            }
+            if displays.len() >= 4 {
+                // Extra entries are ignored, not a config
+                // error: one surplus display must not take the
+                // whole machine config down with it.
+                eprintln!(
+                    "warning: {CONFIG_FILE}:{}: ignoring [[display]] entry over the 4-display limit",
+                    number + 1
+                );
+                section = "display-ignored".to_string();
+                continue;
+            }
+            displays.push(DisplaySettings::default());
+            section = "display".to_string();
+            continue;
+        }
         if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
             section = name.trim().to_string();
             continue;
@@ -252,35 +311,33 @@ fn parse(text: &str) -> Result<HostConfig, String> {
                     .filter(|n| (1..=4096).contains(n))
                     .ok_or_else(|| err("ram_mb must be 1..=4096"))?
             }
-            ("display", "count") => {
-                config.display_count = usize::try_from(int(&config)?)
-                    .ok()
-                    .filter(|n| (1..=4).contains(n))
-                    .ok_or_else(|| err("display count must be 1..=4"))?
-            }
-            ("display", "width") => {
-                config.display_width = u32::try_from(int(&config)?)
+            ("display", "width") if !displays.is_empty() => {
+                displays.last_mut().unwrap().width = u32::try_from(int(&config)?)
                     .ok()
                     .filter(|n| (64..=3840).contains(n))
                     .ok_or_else(|| err("width must be 64..=3840"))?
             }
-            ("display", "height") => {
-                config.display_height = u32::try_from(int(&config)?)
+            ("display", "height") if !displays.is_empty() => {
+                displays.last_mut().unwrap().height = u32::try_from(int(&config)?)
                     .ok()
                     .filter(|n| (64..=2160).contains(n))
                     .ok_or_else(|| err("height must be 64..=2160"))?
             }
-            ("display", "refresh_rate") => {
-                config.refresh_rate = u32::try_from(int(&config)?)
+            ("display", "refresh") if !displays.is_empty() => {
+                displays.last_mut().unwrap().refresh = u32::try_from(int(&config)?)
                     .ok()
                     .filter(|n| (1..=1000).contains(n))
-                    .ok_or_else(|| err("refresh_rate must be 1..=1000"))?
+                    .ok_or_else(|| err("refresh must be 1..=1000"))?
             }
             ("disks", key) if disk_slot(key).is_some() => {
                 config.disks[disk_slot(key).unwrap()] = string(&config)?;
             }
+            ("display-ignored", _) => {}
             _ => return Err(err(&format!("unknown key {section}.{key}"))),
         }
+    }
+    if !displays.is_empty() {
+        config.displays = displays;
     }
     Ok(config)
 }
@@ -353,6 +410,51 @@ mod tests {
     }
 
     #[test]
+    fn display_entries_parse_positionally() {
+        // The generated default file parses to the defaults.
+        assert_eq!(parse(DEFAULT_FILE).unwrap(), HostConfig::default());
+        // No [[display]] entry: one default display.
+        let config = parse("[machine]\ncores = 2\n").unwrap();
+        assert_eq!(config.displays, vec![DisplaySettings::default()]);
+
+        let config = parse(
+            "[[display]]\nwidth = 1280\nheight = 720\nrefresh = 60\n\n[[display]]\nwidth = 640\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.displays,
+            vec![
+                DisplaySettings {
+                    width: 1280,
+                    height: 720,
+                    refresh: 60
+                },
+                // Omitted fields keep their defaults.
+                DisplaySettings::default(),
+            ]
+        );
+
+        // The old [display] section is not accepted.
+        assert!(parse("[display]\ncount = 1\n").is_err());
+        assert!(parse("[display]\nwidth = 800\n").is_err());
+        assert!(parse("[[display]]\nrefresh_rate = 60\n").is_err());
+        assert!(parse("[[display]]\nwidth = 10\n").is_err());
+        assert!(parse("[[display]]\nrefresh = 0\n").is_err());
+        // Entries past the 4-display limit are ignored with a
+        // warning, not a config error.
+        let five = "[[display]]\nwidth = 800\n".repeat(5);
+        assert_eq!(parse(&five).unwrap().displays.len(), 4);
+
+        // --displays override resizing.
+        let mut config = parse("[[display]]\nwidth = 1280\n").unwrap();
+        config.set_display_count(3);
+        assert_eq!(config.displays.len(), 3);
+        assert!(config.displays.iter().all(|d| d.width == 1280));
+        config.set_display_count(1);
+        assert_eq!(config.displays.len(), 1);
+    }
+
+    #[test]
     fn write_disk_edits_only_the_target_line() {
         let text = "# keep me\n[machine]\ncores = 2 # two\n\n[disks]\ndisk0 = \"old.kvd\" # boot\ndisk1 = \"\"\n";
         let out = set_value_line(text, "disks", "disk0", "\"C:\\\\disks\\\\new.kvd\"");
@@ -388,16 +490,16 @@ mod tests {
 
         // Missing key is added inside the existing section.
         let out = set_value_line(
-            "[machine]\ncores = 2\n\n[display]\ncount = 1\n",
+            "[machine]\ncores = 2\n\n[[display]]\nwidth = 800\n",
             "machine",
             "speed",
             "5000000",
         );
         assert_eq!(parse(&out).unwrap().speed, 5_000_000);
-        assert_eq!(parse(&out).unwrap().display_count, 1);
+        assert_eq!(parse(&out).unwrap().displays[0].width, 800);
 
         // Missing section is appended.
-        let out = set_value_line("[display]\ncount = 1\n", "machine", "speed", "0");
+        let out = set_value_line("[[display]]\nwidth = 800\n", "machine", "speed", "0");
         assert_eq!(parse(&out).unwrap().speed, 0);
 
         // A duplicated key edits the last occurrence, the one the

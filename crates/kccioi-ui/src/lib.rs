@@ -9,8 +9,14 @@ pub use geometry::Rect;
 pub use cursor::Cursor;
 
 pub struct Ui {
-    pub display: kazupc_hal::Display,
-    gpu: usize,
+    // Cached display geometry. A live [[display]] config edit can
+    // change the mode under the running firmware (the host pauses
+    // the machine while applying it and clears scanout), so this
+    // is refreshed by polling the GPU registers; see
+    // `refresh_display`. Interior mutability keeps every screen's
+    // `&Ui` signature while letting the cache move.
+    display: core::cell::Cell<kazupc_hal::Display>,
+    gpu: core::cell::Cell<usize>,
     clip: core::cell::Cell<Option<Rect>>,
     /// Vertical translation applied to drawing coordinates, in
     /// screen pixels. Setup uses a large negative offset to
@@ -23,11 +29,44 @@ pub struct Ui {
 impl Ui {
     pub fn new() -> Self {
         Self {
-            display: kazupc_hal::Display::get(),
-            gpu: kazupc_hal::gpu(),
+            display: core::cell::Cell::new(kazupc_hal::Display::get()),
+            gpu: core::cell::Cell::new(kazupc_hal::gpu()),
             clip: core::cell::Cell::new(None),
             offset_y: core::cell::Cell::new(0),
         }
+    }
+
+    pub fn width(&self) -> i32 {
+        self.display.get().width
+    }
+
+    pub fn height(&self) -> i32 {
+        self.display.get().height
+    }
+
+    /// Re-read the display geometry from the GPU registers.
+    /// Returns true when it changed since the last read: a live
+    /// config edit resized (or reconnected) display 0 and cleared
+    /// scanout to black, so the caller must rebuild its layout
+    /// for the new size and redraw the whole screen; drawing
+    /// with the stale geometry writes at the old stride/layout
+    /// and the presented frame comes out garbled. Screens poll
+    /// this on every frame/event (Input also reports it as
+    /// `Event::display_changed`, woken by the vsync IRQ), which
+    /// is the mode-change notification: there is no hotplug IRQ.
+    pub fn refresh_display(&self) -> bool {
+        let gpu = kazupc_hal::gpu();
+        if gpu == 0 {
+            return false;
+        }
+        let display = kazupc_hal::Display::get();
+        if display.width <= 0 || display.height <= 0 {
+            return false;
+        }
+        let changed = display != self.display.get() || gpu != self.gpu.get();
+        self.display.set(display);
+        self.gpu.set(gpu);
+        changed
     }
 
     pub fn set_clip(&self, clip: Option<Rect>) {
@@ -39,28 +78,28 @@ impl Ui {
     }
 
     pub fn rect(&self, x: i32, y: i32, w: i32, hh: i32, c: u32) {
-        let clip =
-            self.clip
-                .get()
-                .unwrap_or(Rect::new(0, 0, self.display.width, self.display.height));
+        let clip = self
+            .clip
+            .get()
+            .unwrap_or(Rect::new(0, 0, self.width(), self.height()));
         let y = i64::from(y).saturating_add(self.offset_y.get());
         let x0 = i64::from(x).max(0).max(i64::from(clip.x));
         let y0 = y.max(0).max(i64::from(clip.y));
         let x1 = (i64::from(x) + i64::from(w))
-            .min(i64::from(self.display.width))
+            .min(i64::from(self.width()))
             .min(i64::from(clip.x) + i64::from(clip.w));
         let y1 = (y + i64::from(hh))
-            .min(i64::from(self.display.height))
+            .min(i64::from(self.height()))
             .min(i64::from(clip.y) + i64::from(clip.h));
         if x1 <= x0 || y1 <= y0 {
             return;
         }
-        kazupc_hal::write(self.gpu, x0 as u32);
-        kazupc_hal::write(self.gpu + 4, y0 as u32);
-        kazupc_hal::write(self.gpu + 8, (x1 - x0) as u32);
-        kazupc_hal::write(self.gpu + 12, (y1 - y0) as u32);
-        kazupc_hal::write(self.gpu + 16, c);
-        kazupc_hal::write(self.gpu + 20, 1);
+        kazupc_hal::write(self.gpu.get(), x0 as u32);
+        kazupc_hal::write(self.gpu.get() + 4, y0 as u32);
+        kazupc_hal::write(self.gpu.get() + 8, (x1 - x0) as u32);
+        kazupc_hal::write(self.gpu.get() + 12, (y1 - y0) as u32);
+        kazupc_hal::write(self.gpu.get() + 16, c);
+        kazupc_hal::write(self.gpu.get() + 20, 1);
     }
 
     pub fn rounded(&self, x: i32, y: i32, w: i32, hh: i32, c: u32) {
@@ -144,10 +183,10 @@ impl Ui {
         } else {
             (18, 20, &include_bytes!("font14.bin")[..])
         };
-        let clip =
-            self.clip
-                .get()
-                .unwrap_or(Rect::new(0, 0, self.display.width, self.display.height));
+        let clip = self
+            .clip
+            .get()
+            .unwrap_or(Rect::new(0, 0, self.width(), self.height()));
         let offset_y = self.offset_y.get();
         let y = i64::from(y).saturating_add(offset_y);
         let top = i64::from(top).saturating_add(offset_y);
@@ -190,14 +229,14 @@ impl Ui {
     }
 
     fn mask(&self, x: i32, y: i32, w: u32, h: u32, c: u32, src: u64) {
-        kazupc_hal::write(self.gpu, x as u32);
-        kazupc_hal::write(self.gpu + 4, y as u32);
-        kazupc_hal::write(self.gpu + 8, w);
-        kazupc_hal::write(self.gpu + 12, h);
-        kazupc_hal::write(self.gpu + 16, c);
-        kazupc_hal::write(self.gpu + 52, src as u32);
-        kazupc_hal::write(self.gpu + 56, (src >> 32) as u32);
-        kazupc_hal::write(self.gpu + 20, 3);
+        kazupc_hal::write(self.gpu.get(), x as u32);
+        kazupc_hal::write(self.gpu.get() + 4, y as u32);
+        kazupc_hal::write(self.gpu.get() + 8, w);
+        kazupc_hal::write(self.gpu.get() + 12, h);
+        kazupc_hal::write(self.gpu.get() + 16, c);
+        kazupc_hal::write(self.gpu.get() + 52, src as u32);
+        kazupc_hal::write(self.gpu.get() + 56, (src >> 32) as u32);
+        kazupc_hal::write(self.gpu.get() + 20, 3);
     }
 
     pub fn number(&self, x: i32, y: i32, mut n: u64, c: u32) {
@@ -220,23 +259,32 @@ impl Ui {
     }
 
     pub fn alert(&self, title: &str, a: &str, b: &str) {
-        let x = (self.display.width - 560) / 2;
-        let y = (self.display.height - 190) / 2;
         let mut input = Input::new();
         let mut cursor = Cursor::new();
-        {
-            self.rect(0, 0, self.display.width, self.display.height, 0xff0b1120);
-            self.rect(x, y, 560, 190, 0xffeeeeee);
-            self.text(x + 20, y + 20, title, 0xff9b2020);
-            self.text(x + 20, y + 60, a, 0xff202020);
-            self.text(x + 20, y + 84, b, 0xff404040);
-        }
-        let button = widgets::Button {
-            bounds: Rect::new(x + 400, y + 130, 140, 40),
-            label: "OK",
-        };
         let mut previous_hover = None;
+        let mut redraw = true;
         loop {
+            // A live mode change clears scanout and moves the
+            // centered panel; rebuild the layout and repaint
+            // everything instead of drawing at the old geometry.
+            if self.refresh_display() {
+                redraw = true;
+                previous_hover = None;
+            }
+            let x = (self.width() - 560) / 2;
+            let y = (self.height() - 190) / 2;
+            let button = widgets::Button {
+                bounds: Rect::new(x + 400, y + 130, 140, 40),
+                label: "OK",
+            };
+            if redraw {
+                self.rect(0, 0, self.width(), self.height(), 0xff0b1120);
+                self.rect(x, y, 560, 190, 0xffeeeeee);
+                self.text(x + 20, y + 20, title, 0xff9b2020);
+                self.text(x + 20, y + 60, a, 0xff202020);
+                self.text(x + 20, y + 84, b, 0xff404040);
+                redraw = false;
+            }
             let hover = button.bounds.contains(input.x, input.y);
             if previous_hover != Some(hover) {
                 button.draw(self, hover, true);
@@ -246,6 +294,11 @@ impl Ui {
             kazupc_hal::present();
             let e = input.wait();
             cursor.hide(self);
+            if e.display_changed {
+                redraw = true;
+                previous_hover = None;
+                continue;
+            }
             if button.activated(&e, input.x, input.y, true) {
                 return;
             }
@@ -282,6 +335,13 @@ pub struct Event {
     pub down: bool,
     pub shift: bool,
     pub ctrl: bool,
+    /// Display 0's mode changed under the firmware (a live
+    /// [[display]] config edit). There is no hotplug IRQ, so
+    /// Input polls the GPU geometry on every wakeup (the vsync
+    /// IRQ guarantees regular wakeups) and reports the change
+    /// here; the screen must rebuild its layout at the new size
+    /// and redraw fully, because the host cleared scanout.
+    pub display_changed: bool,
 }
 
 pub struct Input {
@@ -296,6 +356,8 @@ pub struct Input {
     /// initial `REPEAT_DELAY`. Keys already held when the Input
     /// was created (snapshot) never repeat until released and
     /// pressed again.
+    /// Last seen display 0 geometry, for `display_changed`.
+    display: kazupc_hal::Display,
     repeat_key: usize,
     /// Timer value (microseconds) of the next repeat emission.
     repeat_at: u64,
@@ -341,6 +403,7 @@ impl Input {
             // re-detected as a fresh edge. New presses still
             // edge-trigger at the moment they are pressed.
             held: held_mask(),
+            display: kazupc_hal::Display::get(),
             repeat_key: 0,
             repeat_at: 0,
         }
@@ -372,6 +435,12 @@ impl Input {
                 deadline
             };
             kazupc_hal::deadline(wake);
+            let display = kazupc_hal::Display::get();
+            let display_changed =
+                display.width > 0 && display.height > 0 && display != self.display;
+            if display_changed {
+                self.display = display;
+            }
             let frame = vsync && kazupc_hal::pending() & 8 != 0;
             kazupc_hal::ack();
             // The firmware UI lives on display 0: pointer input over
@@ -426,7 +495,8 @@ impl Input {
                     }
                 }
             }
-            if frame
+            if display_changed
+                || frame
                 || moved
                 || changed
                 || wheel != 0
@@ -441,6 +511,7 @@ impl Input {
                     down,
                     shift: kazupc_hal::key(225) || kazupc_hal::key(229),
                     ctrl: kazupc_hal::key(224) || kazupc_hal::key(228),
+                    display_changed,
                 };
             }
             kazupc_hal::idle()

@@ -856,9 +856,15 @@ impl KazuPC {
         self.write_memory(RAM_BASE, &data)
     }
 
+    /// Add a display. Allowed while stopped or paused (hotplug:
+    /// pause first so no hart is executing against the address
+    /// space while mappings change; hart 0 only runs inside
+    /// `tick`, so the caller thread is the only hart-0 executor).
+    /// The guest sees the new present/GPU devices on its next bus
+    /// enumeration; there is no hotplug interrupt.
     pub fn add_display(&mut self, config: DisplayConfig) -> Result<DisplayId, String> {
-        if self.state != State::Stopped {
-            return Err("Stop CPU before adding display".into());
+        if self.state == State::Running {
+            return Err("Pause CPU before adding display".into());
         }
         let id = (0..=u32::MAX)
             .find(|id| !self.displays.contains_key(id))
@@ -929,8 +935,8 @@ impl KazuPC {
 
     /// Enable a display present device; returns its assigned base.
     pub fn enable_present(&mut self, id: DisplayId) -> Result<u64, String> {
-        if self.state != State::Stopped {
-            return Err("Stop CPU first".into());
+        if self.state == State::Running {
+            return Err("Pause CPU first".into());
         }
         let d = self.displays.get_mut(&id).ok_or("Unknown display")?;
         if d.present.is_some() {
@@ -955,14 +961,22 @@ impl KazuPC {
         };
         self.bus
             .add(mapping, crate::DeviceClass::Present, address, 1580, 0);
-        d.present = Some((mapping, p, 0));
+        // u64::MAX = nothing captured yet, so the first poll
+        // delivers the initial black frame even before the
+        // guest presents (a hotplugged display's window is not
+        // left showing stale pixels).
+        d.present = Some((mapping, p, u64::MAX));
         d.present_base = Some(address);
         Ok(address)
     }
 
+    /// Remove a display; same pause requirement as
+    /// [`Self::add_display`]. A guest still using the removed
+    /// BARs faults on its next access, like unplugging a monitor
+    /// a driver has not released.
     pub fn remove_display(&mut self, id: DisplayId) -> Result<(), String> {
-        if self.state != State::Stopped {
-            return Err("Stop CPU before removing display".into());
+        if self.state == State::Running {
+            return Err("Pause CPU before removing display".into());
         }
         let d = self.displays.get(&id).ok_or("Unknown display")?;
         self.space
@@ -996,6 +1010,48 @@ impl KazuPC {
         let info = self.displays.remove(&id).unwrap().current_info();
         for f in &mut self.display_removed {
             f(&info);
+        }
+        Ok(())
+    }
+
+    /// Apply a new configured mode/refresh to a live display
+    /// (config edit hotplug). A size change takes effect
+    /// immediately and clears scanout; a refresh-only change
+    /// just moves the vsync grid. Same pause requirement as
+    /// [`Self::add_display`].
+    pub fn set_display_config(
+        &mut self,
+        id: DisplayId,
+        config: DisplayConfig,
+    ) -> Result<(), String> {
+        if self.state == State::Running {
+            return Err("Pause CPU before changing display".into());
+        }
+        if config.width == 0
+            || config.width > crate::devices::display::MAX_WIDTH
+            || config.height == 0
+            || config.height > crate::devices::display::MAX_HEIGHT
+            || config.refresh_rate == 0
+            || config.refresh_rate > 1000
+        {
+            return Err("Invalid display configuration".into());
+        }
+        let d = self.displays.get_mut(&id).ok_or("Unknown display")?;
+        // Compare against the mode actually scanned out, not
+        // the previously configured one: the guest may have
+        // selected a different mode since, and an edit landing
+        // on that mode must not clear its frame, while an edit
+        // back to the old configured size is a real resize.
+        let resized = *d.mode.lock().unwrap() != (config.width, config.height);
+        d.info.width = config.width;
+        d.info.height = config.height;
+        d.info.refresh_rate = config.refresh_rate;
+        d.next_vsync = None;
+        match &d.present {
+            Some((_, present, _)) if resized => present.host_set_mode(config.width, config.height),
+            Some((_, present, _)) => present.host_set_initial(config.width, config.height),
+            None if resized => *d.mode.lock().unwrap() = (config.width, config.height),
+            None => {}
         }
         Ok(())
     }
@@ -1147,8 +1203,11 @@ impl KazuPC {
         size: u64,
         device: Arc<dyn MemOps>,
     ) -> Result<(MappingId, u64), String> {
-        if self.state != State::Stopped {
-            return Err("Stop CPU before mapping devices".into());
+        // Paused is fine (display hotplug maps a GPU while the
+        // machine is paused); running is not, secondary harts
+        // could execute against the changing topology.
+        if self.state == State::Running {
+            return Err("Pause CPU before mapping devices".into());
         }
         let (class, irq) = match name {
             "mouse" => (crate::DeviceClass::Mouse, 1),

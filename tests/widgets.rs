@@ -8,6 +8,7 @@ fn event(key: usize, click: bool, wheel: i32) -> Event {
         down: click,
         shift: false,
         ctrl: false,
+        display_changed: false,
     }
 }
 

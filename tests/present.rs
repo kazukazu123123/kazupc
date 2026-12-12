@@ -305,3 +305,145 @@ fn reset_frame_generation_does_not_go_backwards() {
     assert!(generation > before);
     assert_eq!(generation, cpu.capture_frame(id).unwrap().generation);
 }
+
+#[test]
+fn display_hotplug_while_paused() {
+    // Live [[display]] config edits pause the machine, then
+    // connect/disconnect/resize displays without a reset.
+    let mut cpu = kazupc::KazuPC::default();
+    let first = cpu
+        .add_display(kazupc::DisplayConfig {
+            width: 64,
+            height: 64,
+            refresh_rate: 60,
+        })
+        .unwrap();
+    cpu.enable_present(first).unwrap();
+    cpu.enable_gpu(first).unwrap();
+    cpu.start();
+    // Running: hotplug is refused, the caller must pause first.
+    assert!(
+        cpu.add_display(kazupc::DisplayConfig {
+            width: 64,
+            height: 64,
+            refresh_rate: 60,
+        })
+        .is_err()
+    );
+    cpu.pause();
+
+    // Connect a second display; its initial black frame is
+    // delivered by the first poll, before any guest present.
+    let second = cpu
+        .add_display(kazupc::DisplayConfig {
+            width: 128,
+            height: 96,
+            refresh_rate: 30,
+        })
+        .unwrap();
+    cpu.enable_present(second).unwrap();
+    cpu.enable_gpu(second).unwrap();
+    assert_eq!(cpu.display_count(), 2);
+    let frame = cpu.capture_frame(second).unwrap();
+    assert_eq!((frame.width, frame.height), (128, 96));
+    assert!(frame.pixels.iter().all(|&b| b == 0));
+
+    // Resize + refresh change apply immediately and become the
+    // configured mode a reset restores.
+    cpu.set_display_config(
+        second,
+        kazupc::DisplayConfig {
+            width: 80,
+            height: 64,
+            refresh_rate: 120,
+        },
+    )
+    .unwrap();
+    let info = cpu.get_display(second).unwrap();
+    assert_eq!((info.width, info.height, info.refresh_rate), (80, 64, 120));
+    let frame = cpu.capture_frame(second).unwrap();
+    assert_eq!((frame.width, frame.height), (80, 64));
+
+    // Disconnect; the ID is reused by the next connect.
+    cpu.remove_display(second).unwrap();
+    assert_eq!(cpu.display_count(), 1);
+    assert!(!cpu.has_display(second));
+    let again = cpu
+        .add_display(kazupc::DisplayConfig {
+            width: 64,
+            height: 64,
+            refresh_rate: 60,
+        })
+        .unwrap();
+    assert_eq!(again, second);
+    cpu.resume();
+    assert_eq!(cpu.state(), kazupc::State::Running);
+}
+
+#[test]
+fn host_config_edit_compares_against_guest_mode() {
+    // The guest selected 256x192 over the configured 128x96.
+    // A config edit landing on the guest's mode must not clear
+    // its frame; an edit back to the old configured size is a
+    // real resize even though the config value did not change.
+    let mut cpu = kazupc::KazuPC::default();
+    let id = cpu
+        .add_display(kazupc::DisplayConfig {
+            width: 128,
+            height: 96,
+            refresh_rate: 1000,
+        })
+        .unwrap();
+    let present = cpu.enable_present(id).unwrap();
+    let vram = cpu.get_display(id).unwrap().vram_addr;
+    cpu.enable_gpu(id).unwrap();
+    cpu.write_memory(present + 1568, &256u32.to_le_bytes())
+        .unwrap();
+    cpu.write_memory(present + 1572, &192u32.to_le_bytes())
+        .unwrap();
+    cpu.write_memory(present + 1576, &1u32.to_le_bytes())
+        .unwrap();
+    cpu.write_memory(vram, &[7, 7, 7, 0]).unwrap();
+    cpu.write_memory(present, &1u32.to_le_bytes()).unwrap();
+    flip(&mut cpu);
+    assert_eq!(&cpu.capture_frame(id).unwrap().pixels[..4], &[7, 7, 7, 0]);
+
+    cpu.pause();
+    cpu.set_display_config(
+        id,
+        kazupc::DisplayConfig {
+            width: 256,
+            height: 192,
+            refresh_rate: 60,
+        },
+    )
+    .unwrap();
+    // Same size as scanned out: frame preserved, and the new
+    // size becomes the configured mode a reset restores.
+    assert_eq!(&cpu.capture_frame(id).unwrap().pixels[..4], &[7, 7, 7, 0]);
+    cpu.reset();
+    let frame = cpu.capture_frame(id).unwrap();
+    assert_eq!((frame.width, frame.height), (256, 192));
+
+    // Guest back at the configured mode; editing the config to
+    // the size it had before the guest mode set still resizes.
+    cpu.write_memory(present + 1568, &128u32.to_le_bytes())
+        .unwrap();
+    cpu.write_memory(present + 1572, &96u32.to_le_bytes())
+        .unwrap();
+    cpu.write_memory(present + 1576, &1u32.to_le_bytes())
+        .unwrap();
+    assert_eq!(cpu.get_display(id).unwrap().width, 128);
+    cpu.pause();
+    cpu.set_display_config(
+        id,
+        kazupc::DisplayConfig {
+            width: 256,
+            height: 192,
+            refresh_rate: 60,
+        },
+    )
+    .unwrap();
+    let frame = cpu.capture_frame(id).unwrap();
+    assert_eq!((frame.width, frame.height), (256, 192));
+}
