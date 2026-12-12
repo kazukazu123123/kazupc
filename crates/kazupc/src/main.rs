@@ -2435,6 +2435,7 @@ fn main() -> Result<(), String> {
         }
     }
     let speed_from_cli = cli.speed.is_some();
+    let initial_file_speed = file_config.speed;
     let config = effective_config(file_config, &cli);
     let speed = config.speed;
     let disks = Arc::new(Mutex::new(DiskManager::new()));
@@ -2489,8 +2490,9 @@ fn main() -> Result<(), String> {
         tx.send((shared.mouse.clone(), shared.keyboard.clone(), infos))
             .map_err(|e| e.to_string())?;
         cpu.start();
-        // Config file watcher: [[display]] edits apply live
-        // (connect/disconnect/mode/refresh, no reset). Other
+        // Config file watcher: [[display]] edits and [machine]
+        // speed edits apply live (connect/disconnect/mode/
+        // refresh and the per-hart limit, no reset). Other
         // sections keep their reset-reload semantics. Polling
         // the content avoids a filesystem-watch dependency;
         // a change must settle for one interval before it is
@@ -2498,6 +2500,12 @@ fn main() -> Result<(), String> {
         // the new configuration (and a parse error is reported
         // once per distinct content, not per poll).
         let mut watch_seen: Option<String> = std::fs::read_to_string(host_config::CONFIG_FILE).ok();
+        // Last [machine] speed seen in the file, so an unrelated
+        // edit does not revert a menu-set speed (with a CLI
+        // override the menu value is session-only until reset,
+        // and only an actual file speed edit re-applies the
+        // override live).
+        let mut watch_file_speed = initial_file_speed;
         let mut watch_pending: Option<(String, Instant)> = None;
         let mut watch_check = Instant::now();
         let mut sample = Instant::now();
@@ -2570,27 +2578,40 @@ fn main() -> Result<(), String> {
                         if settled {
                             watch_seen = Some(content.clone());
                             watch_pending = None;
-                            match host_config::parse(&content)
-                                .map(|file| effective_config(file, &cli))
-                            {
-                                Ok(next) if next.displays != current.displays => {
-                                    match apply_display_diff(
-                                        &mut cpu,
-                                        &current.displays,
-                                        &next.displays,
-                                    ) {
-                                        Ok(infos) => {
-                                            current.displays = next.displays;
-                                            publish_live_displays(&shared, infos);
+                            match host_config::parse(&content) {
+                                Ok(file) => {
+                                    let file_speed = file.speed;
+                                    let next = effective_config(file, &cli);
+                                    if file_speed != watch_file_speed {
+                                        watch_file_speed = file_speed;
+                                        // effective_config already
+                                        // applied any --speed/--max
+                                        // override, so a file edit
+                                        // never beats the CLI.
+                                        if next.speed != current.speed {
+                                            cpu.set_speed(next.speed);
+                                            current.speed = next.speed;
+                                            shared.speed.store(next.speed, Ordering::Release);
                                         }
-                                        Err(e) => {
-                                            *shared.errors.lock().unwrap() = Some(format!(
-                                                "Display config apply failed, keeping current displays: {e}"
-                                            ));
+                                    }
+                                    if next.displays != current.displays {
+                                        match apply_display_diff(
+                                            &mut cpu,
+                                            &current.displays,
+                                            &next.displays,
+                                        ) {
+                                            Ok(infos) => {
+                                                current.displays = next.displays;
+                                                publish_live_displays(&shared, infos);
+                                            }
+                                            Err(e) => {
+                                                *shared.errors.lock().unwrap() = Some(format!(
+                                                    "Display config apply failed, keeping current displays: {e}"
+                                                ));
+                                            }
                                         }
                                     }
                                 }
-                                Ok(_) => {}
                                 Err(e) => {
                                     *shared.errors.lock().unwrap() = Some(format!(
                                         "Config reload failed, keeping current config: {e}"

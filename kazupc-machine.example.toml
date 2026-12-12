@@ -15,7 +15,9 @@ cores = 1
 # fastest the host can run. A nonzero value paces execution, for
 # example speed = 10000000 limits every hart to about 10 MIPS each.
 # The Machine > CPU Speed per Hart menu writes this value back immediately
-# (unless --speed/--max overrides it for the session).
+# (unless --speed/--max overrides it for the session). Editing it
+# here while kazupc runs applies the new limit live, without a
+# reset (a --speed/--max override still wins over the file).
 speed = 0
 # Guest RAM size in MiB, 1-4096, mapped at address 0.
 ram_mb = 128

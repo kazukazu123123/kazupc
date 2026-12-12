@@ -79,7 +79,9 @@ const DEFAULT_FILE: &str = "\
 
 [machine]
 cores = 1
-# Boot-core step limit per second; 0 is unlimited
+# Per-hart step limit per second; 0 is unlimited. Editing this
+# while kazupc runs applies live, without a reset (unless a
+# --speed/--max command line override wins over the file).
 speed = 0
 ram_mb = 128
 
