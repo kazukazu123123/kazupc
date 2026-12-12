@@ -1295,6 +1295,15 @@ impl App {
             let mut drawn: Vec<Option<u64>> = vec![None; windows.len()];
             let mut drawn_status: Option<StatusData> = None;
             let mut drawn_size: Vec<Option<(u32, u32)>> = vec![None; windows.len()];
+            // Whether the last successful draw happened while the
+            // window was visible. Extra display windows are
+            // preallocated hidden and shown by the event loop when
+            // a display connects; a frame drawn (or attempted)
+            // before that can leave the newly shown window white
+            // on Windows, and its generation is static (the guest
+            // may never present to that display), so becoming
+            // visible must force a redraw of the retained frame.
+            let mut drawn_visible: Vec<bool> = vec![false; windows.len()];
             // Last resize request per display: (frame dims it was
             // for, requested size, inner size when requested, when
             // requested). The native menu bar can eat part of a
@@ -1322,6 +1331,7 @@ impl App {
                     drawn = vec![None; windows.len()];
                     drawn_status = None;
                     drawn_size = vec![None; windows.len()];
+                    drawn_visible = vec![false; windows.len()];
                     resize_request = vec![None; windows.len()];
                 }
                 let status = status_text.lock().unwrap().clone();
@@ -1339,6 +1349,9 @@ impl App {
                         let inner = windows[index].inner_size();
                         f.as_ref()
                             .filter(|f| {
+                                if windows[index].is_visible() != Some(true) {
+                                    return false;
+                                }
                                 let status = if index == 0 {
                                     status_bar_height(&windows[index])
                                 } else {
@@ -1354,13 +1367,25 @@ impl App {
                                     // static frame.
                                     || inner.width != f.width
                                     || inner.height != f.height + status
+                                    || !drawn_visible[index]
                             })
                             .map(|f| (f.generation, f.width, f.height, f.pixels.clone()))
                     })
                     .collect();
                 drop(guard);
                 for (index, frame) in snapshot.iter().enumerate() {
-                    if frame.is_none() && drawn[index].is_some() {
+                    if windows[index].is_visible() != Some(true) {
+                        // Do not draw into a hidden preallocated
+                        // window and then trust that draw once the
+                        // event loop shows it: the shown window can
+                        // come up white, and a static initial frame
+                        // would never be redrawn. The 100ms pass
+                        // (or the wake on visibility change) draws
+                        // it once it is actually visible.
+                        drawn_visible[index] = false;
+                        continue;
+                    }
+                    if frame.is_none() && drawn[index].is_some() && drawn_visible[index] {
                         // Unchanged frame already on screen; drawing
                         // the None case would fill it black.
                         continue;
@@ -1451,17 +1476,15 @@ impl App {
                             }
                         }
                     }
-                    if draw_one(
+                    let drawn_ok = draw_one(
                         &windows[index],
                         &mut surfaces[index],
                         frame.as_ref(),
                         index,
                         (index == 0).then_some(&status),
                     )
-                    .is_ok()
-                        && index == 0
-                        && is_new_generation
-                    {
+                    .is_ok();
+                    if drawn_ok && index == 0 && is_new_generation {
                         fps_count += 1;
                         if fps_since.elapsed() >= Duration::from_secs(1) {
                             fps.store(fps_count, Ordering::Relaxed);
@@ -1469,12 +1492,21 @@ impl App {
                             fps_since = Instant::now();
                         }
                     }
-                    if let Some(frame) = frame {
-                        drawn[index] = Some(frame.0);
-                        drawn_size[index] = Some((inner_before.width, inner_before.height));
-                    }
-                    if index == 0 {
-                        drawn_status = Some(status.clone());
+                    // Only a successful present counts as drawn.
+                    // Marking a failed one (a surface that was not
+                    // ready yet when several displays connected at
+                    // once) left that window white forever, since
+                    // a static frame produces no new generation to
+                    // retry on; the next pass retries instead.
+                    drawn_visible[index] = drawn_ok;
+                    if drawn_ok {
+                        if let Some(frame) = frame {
+                            drawn[index] = Some(frame.0);
+                            drawn_size[index] = Some((inner_before.width, inner_before.height));
+                        }
+                        if index == 0 {
+                            drawn_status = Some(status.clone());
+                        }
                     }
                 }
             }
@@ -1907,6 +1939,9 @@ impl ApplicationHandler for App {
                     }
                 }
             }
+            // Wake the render thread so a newly shown display
+            // window is painted now, not on its next 100ms pass.
+            self.frames.1.notify_all();
         }
         let shared_speed = self.speed_shared.load(Ordering::Acquire);
         if shared_speed != self.synced_speed {
