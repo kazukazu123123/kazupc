@@ -4,14 +4,6 @@ pub const BUS_BASE: usize = 0x300009000;
 
 pub const BUS_SIZE: usize = 0x20000;
 
-pub const MMIO_WINDOW_BASE: usize = 0x300000000;
-
-pub const MMIO_WINDOW_SIZE: usize = 0x20000000;
-
-pub const VRAM_WINDOW_BASE: usize = 0x200000000;
-
-pub const VRAM_WINDOW_SIZE: usize = 0x40000000;
-
 pub const BUS_MAGIC: u32 = 0x4b425553;
 
 pub const BUS_VERSION: u32 = 0x2;
@@ -168,7 +160,7 @@ pub const GPU_SOURCE_LO: u32 = 0x34;
 
 pub const GPU_SOURCE_HI: u32 = 0x38;
 
-pub const METRICS_BUSY: u32 = 0x0;
+pub const METRICS_USAGE: u32 = 0x0;
 
 pub const METRICS_RAM_BYTES: u32 = 0x8;
 
@@ -402,7 +394,7 @@ pub const METRICS_UUID: [u8; 16] = [
 
 pub const METRICS_NAME: &str = "KazuPC Metrics";
 
-pub const METRICS_DESCRIPTION: &str = "Host CPU load and installed RAM size";
+pub const METRICS_DESCRIPTION: &str = "Virtual CPU usage and installed RAM size";
 
 pub const NVRAM_UUID: [u8; 16] = [
     0x7d, 0x0a, 0xe8, 0x25, 0xd8, 0x48, 0x50, 0x4e, 0x8c, 0xa7, 0x9e, 0x90, 0x97, 0x6e, 0x34, 0x0a,

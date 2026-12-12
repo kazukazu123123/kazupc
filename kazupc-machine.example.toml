@@ -21,9 +21,10 @@ speed = 0
 ram_mb = 128
 
 [display]
-# Number of displays, 1-4, one host window each. Display 0 keeps
-# the legacy VRAM/present/GPU addresses the firmware uses; extra
-# displays are discoverable through the bus device list.
+# Number of displays, 1-4, one host window each. Every display,
+# including display 0, gets auto-assigned VRAM/present/GPU BARs
+# discoverable through the bus device list; no display address
+# is fixed.
 count = 1
 # Initial display width in pixels, 64-3840. Applies to every
 # display. This is only the starting resolution: the guest can
