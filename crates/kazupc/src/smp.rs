@@ -127,10 +127,8 @@ impl Secondary {
                         LimiterDecision::Run(batch) => batch,
                         LimiterDecision::Wait(wait) => {
                             let slice = wait.min(Duration::from_millis(1));
-                            let begin = Instant::now();
                             let (guard, _) = wake.wait_timeout(s, slice).unwrap();
                             s = guard;
-                            runner.note_throttle(begin.elapsed());
                             drop(s);
                             continue;
                         }
@@ -143,9 +141,9 @@ impl Secondary {
                     core.set_interrupt(128, pending & 128 != 0);
                     let begin = Instant::now();
                     let result = core.run(batch);
-                    let busy_time = begin.elapsed();
+                    let exec_time = begin.elapsed();
                     let waiting = core.is_waiting() && result.exit.is_none();
-                    runner.finish(result.steps, busy_time, waiting);
+                    runner.finish(result.steps, exec_time, waiting);
                     let mut s = lock.lock().unwrap();
                     s.busy = false;
                     if s.stopping {

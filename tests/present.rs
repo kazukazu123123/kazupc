@@ -9,6 +9,28 @@ fn flip(cpu: &mut kazupc::KazuPC) {
 }
 
 #[test]
+fn tick_zero_services_vsync_without_executing() {
+    // Guest RAM is all zeros (an illegal instruction); tick(0)
+    // must not execute it, or the machine stops and the queued
+    // flip below is never scanned out.
+    let mut cpu = kazupc::KazuPC::default();
+    let id = cpu
+        .add_display(kazupc::DisplayConfig {
+            width: 2,
+            height: 2,
+            refresh_rate: 1000,
+        })
+        .unwrap();
+    let present = cpu.enable_present(id).unwrap();
+    let vram = cpu.get_display(id).unwrap().vram_addr;
+    cpu.write_memory(vram, &[1; 16]).unwrap();
+    cpu.write_memory(present, &1u32.to_le_bytes()).unwrap();
+    flip(&mut cpu);
+    assert_eq!(cpu.state(), kazupc::State::Running);
+    assert_eq!(cpu.capture_frame(id).unwrap().pixels, vec![1; 16]);
+}
+
+#[test]
 fn present_is_atomic() {
     let mut cpu = kazupc::KazuPC::default();
     let id = cpu
@@ -235,4 +257,51 @@ fn reset_restores_configured_mode() {
         .unwrap();
     assert_eq!(read32(&cpu, present + 1568), 128);
     assert_eq!(read32(&cpu, present + 1572), 96);
+}
+
+#[test]
+fn reset_frame_generation_does_not_go_backwards() {
+    let mut cpu = kazupc::KazuPC::default();
+    let id = cpu
+        .add_display(kazupc::DisplayConfig {
+            width: 128,
+            height: 96,
+            refresh_rate: 1000,
+        })
+        .unwrap();
+    let present = cpu.enable_present(id).unwrap();
+    let frames = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let sink = frames.clone();
+    cpu.on_frame(move |frame| {
+        sink.borrow_mut()
+            .push((frame.generation, frame.width, frame.height));
+    });
+
+    // Guest changes resolution and presents, then changes back
+    // and presents again, so the flip counter is well past the
+    // display's static generation.
+    for (width, height) in [(256u32, 192u32), (128, 96)] {
+        cpu.write_memory(present + 1568, &width.to_le_bytes())
+            .unwrap();
+        cpu.write_memory(present + 1572, &height.to_le_bytes())
+            .unwrap();
+        cpu.write_memory(present + 1576, &1u32.to_le_bytes())
+            .unwrap();
+        cpu.write_memory(present, &1u32.to_le_bytes()).unwrap();
+        flip(&mut cpu);
+        cpu.poll_displays().unwrap();
+    }
+    let before = cpu.capture_frame(id).unwrap().generation;
+    assert!(before > cpu.get_display(id).unwrap().generation);
+
+    cpu.reset();
+
+    // The reset frame is at the configured mode with a generation
+    // past everything the guest presented, matching capture_frame;
+    // a generation that went backwards let hosts skip it as
+    // already drawn and keep the old scaling.
+    let (generation, width, height) = *frames.borrow().last().unwrap();
+    assert_eq!((width, height), (128, 96));
+    assert!(generation > before);
+    assert_eq!(generation, cpu.capture_frame(id).unwrap().generation);
 }

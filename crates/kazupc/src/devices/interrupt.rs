@@ -32,6 +32,22 @@ impl InterruptSignal {
             .wait_timeout_while(p, duration, |p| *p == 0)
             .unwrap();
     }
+
+    /// Sleep for a speed-limit wait slice. Unlike `wait`, an
+    /// already-pending bit does not return immediately: the
+    /// hart is throttled regardless of that interrupt (the
+    /// limiter already let a debt batch through for it), and
+    /// returning at once made the worker spin unclassified at
+    /// low limits whenever a vsync bit sat unacknowledged.
+    /// A newly raised bit still wakes the wait early.
+    pub(crate) fn wait_throttle(&self, duration: std::time::Duration) {
+        let p = self.pending.lock().unwrap();
+        let seen = *p;
+        let _guard = self
+            .wake
+            .wait_timeout_while(p, duration, |p| *p == seen)
+            .unwrap();
+    }
 }
 
 impl MemOps for InterruptSignal {

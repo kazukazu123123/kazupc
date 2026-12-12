@@ -184,26 +184,6 @@ fn collect(spec: &Spec) -> Result<Vec<(String, u64, Kind)>, String> {
     let bus = &spec.bus;
     out.push(("BUS_BASE".into(), bus.int("base")?, Kind::Addr));
     out.push(("BUS_SIZE".into(), bus.int("size")?, Kind::Addr));
-    out.push((
-        "MMIO_WINDOW_BASE".into(),
-        bus.int("window_base")?,
-        Kind::Addr,
-    ));
-    out.push((
-        "MMIO_WINDOW_SIZE".into(),
-        bus.int("window_size")?,
-        Kind::Addr,
-    ));
-    out.push((
-        "VRAM_WINDOW_BASE".into(),
-        bus.int("vram_window_base")?,
-        Kind::Addr,
-    ));
-    out.push((
-        "VRAM_WINDOW_SIZE".into(),
-        bus.int("vram_window_size")?,
-        Kind::Addr,
-    ));
     out.push(("BUS_MAGIC".into(), bus.int("magic")?, Kind::U32));
     out.push(("BUS_VERSION".into(), bus.int("version")?, Kind::U32));
     out.push(("BUS_RECORD_SIZE".into(), bus.int("record_size")?, Kind::U32));

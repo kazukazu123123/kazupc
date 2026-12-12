@@ -5,15 +5,14 @@
 #   cargo xtask gen-hal
 
 # The bus configuration window is fixed (it is the discovery
-# mechanism, like PCI ECAM); device BARs are auto-assigned by
-# the host from the MMIO window, VRAM from its own window.
+# mechanism, like PCI ECAM). It is the only fixed device
+# address: every device BAR, including display 0's present,
+# GPU and VRAM, is auto-assigned by the host and discovered
+# through the bus, so the allocator windows are host-internal
+# and deliberately not published here.
 [bus]
 base = 0x300009000
 size = 0x20000
-window_base = 0x300000000
-window_size = 0x20000000
-vram_window_base = 0x200000000
-vram_window_size = 0x40000000
 magic = 0x4b425553
 version = 2
 record_size = 144
@@ -92,7 +91,7 @@ size = 60
 [[device]]
 id = "metrics"
 name = "KazuPC Metrics"
-description = "Host CPU load and installed RAM size"
+description = "Virtual CPU busy percent and installed RAM size"
 uuid = "42f28ec9-6b15-52b9-baab-9f0248add3d8"
 class = 7
 size = 16

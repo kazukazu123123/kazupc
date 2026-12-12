@@ -11,10 +11,6 @@
 
 #define KAZUPC_BUS_BASE 0x300009000ULL
 #define KAZUPC_BUS_SIZE 0x20000ULL
-#define KAZUPC_MMIO_WINDOW_BASE 0x300000000ULL
-#define KAZUPC_MMIO_WINDOW_SIZE 0x20000000ULL
-#define KAZUPC_VRAM_WINDOW_BASE 0x200000000ULL
-#define KAZUPC_VRAM_WINDOW_SIZE 0x40000000ULL
 #define KAZUPC_BUS_MAGIC 0x4b425553u
 #define KAZUPC_BUS_VERSION 0x2u
 #define KAZUPC_BUS_RECORD_SIZE 0x90u
@@ -203,7 +199,7 @@ static const uint8_t KAZUPC_GPU_UUID[16] = {0x88, 0xe6, 0xcf, 0x3b, 0xd8, 0x7b, 
 #define KAZUPC_GPU_DESCRIPTION "2D drawing commands and display information"
 static const uint8_t KAZUPC_METRICS_UUID[16] = {0x42, 0xf2, 0x8e, 0xc9, 0x6b, 0x15, 0x52, 0xb9, 0xba, 0xab, 0x9f, 0x02, 0x48, 0xad, 0xd3, 0xd8};
 #define KAZUPC_METRICS_NAME "KazuPC Metrics"
-#define KAZUPC_METRICS_DESCRIPTION "Host CPU load and installed RAM size"
+#define KAZUPC_METRICS_DESCRIPTION "Virtual CPU busy percent and installed RAM size"
 static const uint8_t KAZUPC_NVRAM_UUID[16] = {0x7d, 0x0a, 0xe8, 0x25, 0xd8, 0x48, 0x50, 0x4e, 0x8c, 0xa7, 0x9e, 0x90, 0x97, 0x6e, 0x34, 0x0a};
 #define KAZUPC_NVRAM_NAME "KazuPC NVRAM"
 #define KAZUPC_NVRAM_DESCRIPTION "Persistent firmware settings storage"

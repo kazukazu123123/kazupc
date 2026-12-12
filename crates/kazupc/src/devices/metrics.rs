@@ -3,6 +3,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Default)]
 pub struct Metrics {
+    /// Average busy percent in basis points (10000 = 100%):
+    /// runnable share, executing plus speed-limit wait,
+    /// excluding WFI.
     pub busy: AtomicU64,
     pub ram: AtomicU64,
 }
