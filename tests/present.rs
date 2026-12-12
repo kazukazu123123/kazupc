@@ -447,3 +447,43 @@ fn host_config_edit_compares_against_guest_mode() {
     let frame = cpu.capture_frame(id).unwrap();
     assert_eq!((frame.width, frame.height), (256, 192));
 }
+
+#[test]
+fn multiple_displays_created_at_once_deliver_initial_black_frames() {
+    // Regression coverage for the host side of a white extra
+    // display: every display connected in one batch must deliver
+    // its initial black frame on the first poll, including
+    // display 2, so no window depends on a guest present to it.
+    let mut cpu = kazupc::KazuPC::default();
+    let frames = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let sink = frames.clone();
+    cpu.on_frame(move |frame| {
+        sink.borrow_mut().push((
+            frame.display_id,
+            frame.generation,
+            frame.width,
+            frame.height,
+            frame.pixels.iter().all(|&b| b == 0),
+        ));
+    });
+    for (width, height) in [(64, 64), (128, 96), (80, 64)] {
+        let id = cpu
+            .add_display(kazupc::DisplayConfig {
+                width,
+                height,
+                refresh_rate: 60,
+            })
+            .unwrap();
+        cpu.enable_present(id).unwrap();
+        cpu.enable_gpu(id).unwrap();
+    }
+    cpu.poll_displays().unwrap();
+    assert_eq!(
+        *frames.borrow(),
+        vec![
+            (0, 0, 64, 64, true),
+            (1, 0, 128, 96, true),
+            (2, 0, 80, 64, true),
+        ]
+    );
+}
