@@ -70,7 +70,7 @@ use std::time::Duration as StdDuration;
 #[test]
 fn speed_limiter_is_deterministic_and_caps_burst() {
     let mut limiter = SpeedLimiter::new();
-    // 10 MIPS: 10 ms burst capacity is 100k, batch capped at 10k.
+    // 10 MIPS: 25 ms burst capacity is 250k, batch capped at 10k.
     // No tokens at t=0, so the first decision waits for 256.
     assert!(matches!(
         limiter.acquire(0, 10_000_000, 10_000, false),
@@ -82,15 +82,19 @@ fn speed_limiter_is_deterministic_and_caps_burst() {
         LimiterDecision::Run(10_000)
     );
     limiter.settle(10_000);
-    // Idle for a whole second: still only the 10 ms burst.
+    // Idle for a whole second: still only the 25 ms burst.
     assert_eq!(
         limiter.acquire(1_001_000_000, 10_000_000, 10_000, false),
         LimiterDecision::Run(10_000)
     );
     limiter.settle(10_000);
-    // The 10 ms burst at 10 MIPS is 100k instructions, so nine
+    // The 25 ms burst at 10 MIPS is 250k instructions, so 24
     // more 10k batches run immediately before the bucket is empty.
-    for _ in 0..9 {
+    // The capacity exceeds the default Windows sleep granularity
+    // (about 15.6 ms); a smaller bucket discards tokens earned
+    // during a throttle-wait overshoot and the hart then runs
+    // permanently below its limit.
+    for _ in 0..24 {
         assert_eq!(
             limiter.acquire(1_001_000_000, 10_000_000, 10_000, false),
             LimiterDecision::Run(10_000)

@@ -8,8 +8,14 @@ use std::time::{Duration, Instant};
 /// Deterministic per-hart token-bucket speed limiter.
 ///
 /// The limit is instructions per second for one hart; zero means
-/// unlimited. Tokens accumulate for at most 10 ms, so waiting in
+/// unlimited. Tokens accumulate for at most 25 ms, so waiting in
 /// WFI, pause, park, or reset cannot build up an unbounded burst.
+/// The capacity must exceed the host sleep granularity (about
+/// 15.6 ms on Windows by default): with a smaller bucket, a
+/// throttle wait that overshoots the capacity discards the
+/// tokens earned during the overshoot and the hart runs
+/// permanently below its limit (5 MIPS measured 3.27 MIPS
+/// with a 10 ms bucket).
 /// Time is supplied by the caller in nanoseconds, which makes the
 /// algorithm testable without sleeping. Interrupt batches may go
 /// into token debt so a pending interrupt is not delayed until a
@@ -31,8 +37,10 @@ pub enum LimiterDecision {
 }
 
 const MICRO: i128 = 1_000_000;
-/// Burst capacity is 10 ms of the configured rate.
-const BURST_MS: u64 = 10;
+/// Burst capacity is 25 ms of the configured rate; see the
+/// type-level comment for why it must exceed host sleep
+/// granularity.
+const BURST_MS: u64 = 25;
 /// Largest slice handed to the CPU core in one batch.
 pub(crate) const MAX_BATCH: usize = 10_000;
 /// Preferred minimum batch; smaller batches are allowed when the
@@ -62,7 +70,7 @@ impl SpeedLimiter {
     }
 
     fn capacity_micro(limit: u64) -> i128 {
-        // limit instr/s * 10 ms, in micro-instructions, at least
+        // limit instr/s * BURST_MS, in micro-instructions, at least
         // one instruction so very low rates still make progress.
         ((limit as i128) * (BURST_MS as i128) * 1_000).max(MICRO)
     }
@@ -213,7 +221,7 @@ impl MachineMetrics {
 }
 
 /// Shortest interval a rate snapshot is computed over. The
-/// limiter's 10 ms burst can land inside a much shorter window
+/// limiter's 25 ms burst can land inside a much shorter window
 /// when two consumers sample back to back (for example the
 /// headless frontend's 500 ms usage sample and its 1 s status
 /// sample colliding), which reported tens of MIPS on a hart
