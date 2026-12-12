@@ -141,6 +141,7 @@ pub fn reboot() -> ! {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Display {
     pub width: i32,
     pub height: i32,

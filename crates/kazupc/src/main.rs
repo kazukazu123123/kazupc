@@ -1988,7 +1988,9 @@ fn effective_config(
         config.speed = speed;
     }
     if let Some(count) = cli.display_count {
-        config.display_count = count;
+        // --displays pins the count: live [[display]] edits then
+        // only change the modes of the first `count` entries.
+        config.set_display_count(count);
     }
     config
 }
@@ -2069,11 +2071,11 @@ fn build_machine(
     // by the host allocator; firmware and guests discover them
     // through the bus device list.
     let mut display_ids = Vec::new();
-    for _ in 0..config.display_count {
+    for entry in &config.displays {
         let display = cpu.add_display(DisplayConfig {
-            width: config.display_width,
-            height: config.display_height,
-            refresh_rate: config.refresh_rate,
+            width: entry.width,
+            height: entry.height,
+            refresh_rate: entry.refresh,
         })?;
         cpu.enable_present(display)?;
         cpu.enable_gpu(display)?;
@@ -2168,12 +2170,73 @@ fn publish(
 }
 
 fn structural_change(a: &host_config::HostConfig, b: &host_config::HostConfig) -> bool {
-    a.cores != b.cores
-        || a.ram_mb != b.ram_mb
-        || a.display_count != b.display_count
-        || a.display_width != b.display_width
-        || a.display_height != b.display_height
-        || a.refresh_rate != b.refresh_rate
+    // Display differences normally never reach a reset: the
+    // config watcher applies them live. If one does (the file
+    // changed in the same instant), rebuilding is the fallback.
+    a.cores != b.cores || a.ram_mb != b.ram_mb || a.displays != b.displays
+}
+
+/// Apply a `[[display]]` list change to the running machine
+/// without a reset: entries are positional, so common entries
+/// get their new mode/refresh, extra entries connect (new
+/// present/GPU devices on the bus), and missing entries
+/// disconnect. The machine is paused for the duration so no
+/// hart executes against changing mappings, then resumed if it
+/// was running. Display IDs stay positional (0..n-1): adds take
+/// the lowest free ID and removals take the highest.
+fn apply_display_diff(
+    cpu: &mut KazuPC,
+    current: &[host_config::DisplaySettings],
+    next: &[host_config::DisplaySettings],
+) -> Result<Vec<kazupc::DisplayInfo>, String> {
+    let was_running = cpu.state() == State::Running;
+    if was_running {
+        cpu.pause();
+    }
+    let result = (|| {
+        for (index, entry) in next.iter().enumerate() {
+            let config = DisplayConfig {
+                width: entry.width,
+                height: entry.height,
+                refresh_rate: entry.refresh,
+            };
+            if index < current.len() {
+                if current[index] != *entry {
+                    cpu.set_display_config(index as u32, config)?;
+                }
+            } else {
+                let id = cpu.add_display(config)?;
+                cpu.enable_present(id)?;
+                cpu.enable_gpu(id)?;
+            }
+        }
+        for index in (next.len()..current.len()).rev() {
+            cpu.remove_display(index as u32)?;
+        }
+        Ok(cpu.list_displays())
+    })();
+    if was_running {
+        cpu.resume();
+    }
+    result
+}
+
+/// Publish a live display change: the UI follows the shared list
+/// (window visibility and size), frame slots of disconnected
+/// displays are dropped, and the epoch bump makes the render
+/// thread redraw retained frames at the new window sizes.
+fn publish_live_displays(shared: &SharedDevices, infos: Vec<kazupc::DisplayInfo>) {
+    let count = infos.len();
+    *shared.displays.lock().unwrap() = infos;
+    {
+        let mut slots = shared.frames.0.lock().unwrap();
+        for slot in slots.iter_mut().skip(count) {
+            *slot = None;
+        }
+    }
+    shared.frame_epoch.fetch_add(1, Ordering::AcqRel);
+    shared.frames.1.notify_all();
+    let _ = shared.frame_proxy.send_event(());
 }
 
 /// Reset with a config reload. `already_reset` is true for
@@ -2391,6 +2454,17 @@ fn main() -> Result<(), String> {
         tx.send((shared.mouse.clone(), shared.keyboard.clone(), infos))
             .map_err(|e| e.to_string())?;
         cpu.start();
+        // Config file watcher: [[display]] edits apply live
+        // (connect/disconnect/mode/refresh, no reset). Other
+        // sections keep their reset-reload semantics. Polling
+        // the content avoids a filesystem-watch dependency;
+        // a change must settle for one interval before it is
+        // applied, so a half-written file is never parsed as
+        // the new configuration (and a parse error is reported
+        // once per distinct content, not per poll).
+        let mut watch_seen: Option<String> = std::fs::read_to_string(host_config::CONFIG_FILE).ok();
+        let mut watch_pending: Option<(String, Instant)> = None;
+        let mut watch_check = Instant::now();
         let mut sample = Instant::now();
         let mut last_generation = 0u64;
         while !worker_shutdown.load(Ordering::Acquire) {
@@ -2447,6 +2521,58 @@ fn main() -> Result<(), String> {
                 }
             } else {
                 std::thread::sleep(Duration::from_millis(10));
+            }
+            if watch_check.elapsed() >= Duration::from_millis(250) {
+                watch_check = Instant::now();
+                match std::fs::read_to_string(host_config::CONFIG_FILE) {
+                    Ok(content) if watch_seen.as_deref() == Some(&content) => {
+                        watch_pending = None;
+                    }
+                    Ok(content) => {
+                        let settled = watch_pending.as_ref().is_some_and(|(pending, since)| {
+                            *pending == content && since.elapsed() >= Duration::from_millis(250)
+                        });
+                        if settled {
+                            watch_seen = Some(content.clone());
+                            watch_pending = None;
+                            match host_config::parse(&content)
+                                .map(|file| effective_config(file, &cli))
+                            {
+                                Ok(next) if next.displays != current.displays => {
+                                    match apply_display_diff(
+                                        &mut cpu,
+                                        &current.displays,
+                                        &next.displays,
+                                    ) {
+                                        Ok(infos) => {
+                                            current.displays = next.displays;
+                                            publish_live_displays(&shared, infos);
+                                        }
+                                        Err(e) => {
+                                            *shared.errors.lock().unwrap() = Some(format!(
+                                                "Display config apply failed, keeping current displays: {e}"
+                                            ));
+                                        }
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(e) => {
+                                    *shared.errors.lock().unwrap() = Some(format!(
+                                        "Config reload failed, keeping current config: {e}"
+                                    ));
+                                }
+                            }
+                        } else if watch_pending
+                            .as_ref()
+                            .is_none_or(|(pending, _)| *pending != content)
+                        {
+                            watch_pending = Some((content, Instant::now()));
+                        }
+                    }
+                    // Deleted file: keep the running config; a
+                    // reset reload reports the missing file.
+                    Err(_) => watch_pending = None,
+                }
             }
             if sample.elapsed() >= Duration::from_millis(500) {
                 let metrics = cpu.machine_metrics();

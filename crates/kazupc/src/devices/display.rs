@@ -100,7 +100,8 @@ pub(crate) struct Present {
     mode: DisplayMode,
     /// Configured mode restored on reset, like a real display
     /// returning to its firmware/default mode after a reboot.
-    initial: (u32, u32),
+    /// Behind a mutex so a live config edit can move it.
+    initial: std::sync::Mutex<(u32, u32)>,
     /// Pending mode from the mode width/height registers; applied
     /// (and validated) when the guest writes 1 to the apply register.
     pending: std::sync::Mutex<(u32, u32)>,
@@ -130,7 +131,7 @@ impl Present {
             space: Arc::downgrade(space),
             address,
             mode,
-            initial,
+            initial: std::sync::Mutex::new(initial),
             pending: std::sync::Mutex::new(initial),
             rect: std::sync::Mutex::new([0; 4]),
             cursor: std::sync::Mutex::new([0; 387]),
@@ -176,16 +177,41 @@ impl Present {
     /// buffer, no queued flip, cursor hidden. Returns the new
     /// flip counter.
     pub fn reset(&self) -> u64 {
-        *self.mode.lock().unwrap() = self.initial;
-        *self.pending.lock().unwrap() = self.initial;
+        let initial = *self.initial.lock().unwrap();
+        *self.mode.lock().unwrap() = initial;
+        *self.pending.lock().unwrap() = initial;
         self.cursor.lock().unwrap().fill(0);
         self.shown_cursor.lock().unwrap().fill(0);
         *self.cursor_dirty.lock().unwrap() = false;
         *self.pending_flip.lock().unwrap() = None;
         let mut f = self.front.lock().unwrap();
-        f.1 = vec![0; mode_len(self.initial)];
+        f.1 = vec![0; mode_len(initial)];
         f.0 = f.0.wrapping_add(1);
         f.0
+    }
+
+    /// Host-driven mode change (a live config edit): the new
+    /// mode becomes the configured mode, takes effect
+    /// immediately like a guest mode apply, and clears scanout
+    /// to black so the host window resizes onto a fresh frame.
+    /// Update only the configured mode a reset restores,
+    /// without touching scanout: a config edit that lands on
+    /// the mode the guest already selected must not clear the
+    /// frame the guest is showing.
+    pub fn host_set_initial(&self, width: u32, height: u32) {
+        *self.initial.lock().unwrap() = (width, height);
+        *self.pending.lock().unwrap() = (width, height);
+    }
+
+    pub fn host_set_mode(&self, width: u32, height: u32) {
+        *self.initial.lock().unwrap() = (width, height);
+        *self.pending.lock().unwrap() = (width, height);
+        *self.mode.lock().unwrap() = (width, height);
+        *self.pending_flip.lock().unwrap() = None;
+        *self.cursor_dirty.lock().unwrap() = false;
+        let mut f = self.front.lock().unwrap();
+        f.1 = vec![0; mode_len((width, height))];
+        f.0 = f.0.wrapping_add(1);
     }
 
     pub fn pixels(&self) -> Vec<u8> {

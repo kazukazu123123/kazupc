@@ -20,23 +20,37 @@ speed = 0
 # Guest RAM size in MiB, 1-4096, mapped at address 0.
 ram_mb = 128
 
-[display]
-# Number of displays, 1-4, one host window each. Every display,
-# including display 0, gets auto-assigned VRAM/present/GPU BARs
-# discoverable through the bus device list; no display address
-# is fixed.
-count = 1
-# Initial display width in pixels, 64-3840. Applies to every
-# display. This is only the starting resolution: the guest can
-# change it at runtime (64x64 to 3840x2160) through the present
-# mode registers, and the host window follows.
+# One [[display]] entry per connected display (up to 4; extra
+# entries are ignored with a warning), one host
+# window each; entries are positional, so the first is display 0
+# (menu and status bar). Every display, including display 0,
+# gets auto-assigned VRAM/present/GPU BARs discoverable through
+# the bus device list; no display address is fixed. The GUI
+# watches this file while running: adding an entry connects a
+# display live, removing one disconnects it, and changing
+# width/height/refresh applies immediately, all without a
+# reset. (With --displays N the count is pinned and live edits
+# only change the modes of the first N entries.) There is no
+# hotplug interrupt; guests see connect/disconnect on their
+# next bus enumeration.
+[[display]]
+# Initial display width in pixels, 64-3840. This is only the
+# starting resolution: the guest can change it at runtime
+# (64x64 to 3840x2160) through the present mode registers, and
+# the host window follows.
 width = 640
 # Initial display height in pixels, 64-2160.
 height = 480
 # Refresh rate in Hz, 1-1000. This is also the vsync IRQ rate:
 # each display raises its vsync interrupt bit (bit 3 + display
 # index) on this grid, so guests can pace drawing to it.
-refresh_rate = 60
+refresh = 60
+
+# A second display would be another entry, for example:
+# [[display]]
+# width = 1280
+# height = 720
+# refresh = 60
 
 [disks]
 # Disk image paths for slots 0-7. An empty string means the slot

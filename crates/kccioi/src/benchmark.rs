@@ -406,8 +406,11 @@ impl Workers {
 }
 
 fn draw(ui: &Ui, samples: &[Option<Sample>], running: Option<Workload>, threads: usize) -> i32 {
-    let w = ui.display.width;
-    let h = ui.display.height;
+    // A mode change during a measurement cleared scanout;
+    // the next draw uses the new geometry.
+    ui.refresh_display();
+    let w = ui.width();
+    let h = ui.height();
     let compact = h < 222;
     let (row_top, row_step) = if compact { (38, 25) } else { (84, 32) };
     ui.rect(0, 0, w, h, theme::BACKGROUND);
@@ -466,11 +469,28 @@ fn draw(ui: &Ui, samples: &[Option<Sample>], running: Option<Workload>, threads:
 /// chosen count, or None when cancelled. The count defaults to
 /// every available hart.
 fn choose_threads(ui: &Ui, max_threads: usize) -> Option<usize> {
+    // Thread count and focus survive a live mode change; the
+    // popup layout is rebuilt at the new size.
+    let mut state = (max_threads, 0usize);
+    loop {
+        if let Some(choice) = choose_threads_once(ui, max_threads, &mut state) {
+            return choice;
+        }
+    }
+}
+
+/// One popup layout lifetime; None means the display mode
+/// changed and the caller must rebuild at the new size.
+fn choose_threads_once(
+    ui: &Ui,
+    max_threads: usize,
+    state: &mut (usize, usize),
+) -> Option<Option<usize>> {
     draw(ui, &[None; Workload::ALL.len()], None, max_threads);
     effects::backdrop(ui);
 
-    let w = ui.display.width;
-    let h = ui.display.height;
+    let w = ui.width();
+    let h = ui.height();
     let panel_w = 320.min(w - 32);
     let panel_h = 168.min(h - 16);
     let panel = Rect::new((w - panel_w) / 2, (h - panel_h) / 2, panel_w, panel_h);
@@ -500,9 +520,9 @@ fn choose_threads(ui: &Ui, max_threads: usize) -> Option<usize> {
         label: "Start",
     };
 
-    let mut threads = max_threads;
+    let mut threads = state.0.clamp(1, max_threads);
     // Focus: 0 = thread selector, 1 = Cancel, 2 = Start.
-    let mut focus = 0usize;
+    let mut focus = state.1.min(2);
     let mut input = Input::new();
     let mut cursor = Cursor::new();
     let mut dirty = true;
@@ -572,6 +592,11 @@ fn choose_threads(ui: &Ui, max_threads: usize) -> Option<usize> {
             .any(|b| b.contains(input.x, input.y));
         cursor.show(ui, input.x, input.y, hand);
         let event = input.wait();
+        if event.display_changed {
+            *state = (threads, focus);
+            cursor.hide(ui);
+            return None;
+        }
         let step = if event.shift { 8 } else { 1 };
         let adjust = |threads: usize, delta: i32| {
             (threads as i32 + delta).clamp(1, max_threads as i32) as usize
@@ -581,13 +606,13 @@ fn choose_threads(ui: &Ui, max_threads: usize) -> Option<usize> {
             || cancel.activated(&event, input.x, input.y, focus == 1)
         {
             cursor.hide(ui);
-            return None;
+            return Some(None);
         }
         if start.activated(&event, input.x, input.y, focus == 2)
             || (focus == 0 && matches!(event.key, ENTER | SPACE))
         {
             cursor.hide(ui);
-            return Some(threads);
+            return Some(Some(threads));
         }
         let before = (threads, focus);
         if event.click && minus.bounds.contains(input.x, input.y) {
@@ -662,7 +687,7 @@ pub fn show(ui: &Ui) {
             footer_y - 4,
             "Esc: Cancel",
             theme::TEXT,
-            ui.display.width - 40,
+            ui.width() - 40,
         );
         kazupc_hal::present();
         let sample = match &workers {
@@ -684,8 +709,8 @@ pub fn show(ui: &Ui) {
         return;
     }
 
-    let footer_y = draw(ui, &samples, None, threads);
-    let back = Button {
+    let mut footer_y = draw(ui, &samples, None, threads);
+    let mut back = Button {
         bounds: Rect::new(20, footer_y, 112, 30),
         label: "Back",
     };
@@ -701,6 +726,12 @@ pub fn show(ui: &Ui) {
             last_hover = Some(hovered);
         }
         let event = input.wait();
+        if event.display_changed {
+            footer_y = draw(ui, &samples, None, threads);
+            back.bounds = Rect::new(20, footer_y, 112, 30);
+            last_hover = None;
+            continue;
+        }
         if event.key == ESCAPE || back.activated(&event, input.x, input.y, true) {
             cursor.hide(ui);
             return;

@@ -224,11 +224,50 @@ fn hex_text<'a>(value: u64, buffer: &'a mut [u8; 18]) -> &'a str {
     core::str::from_utf8(&buffer[..end]).unwrap_or("")
 }
 
+/// Setup state that survives a live display-mode change: the
+/// layout is rebuilt from scratch at the new size (see
+/// `setup_once`), but unsaved edits, page, focus and scroll
+/// carry over. Transient state (open combo/dialog, an in-flight
+/// drag) does not.
+struct SetupState {
+    current: Settings,
+    original: Settings,
+    page: usize,
+    focus: usize,
+    scroll: [u64; 2],
+    devices_open: bool,
+    boot_sel: usize,
+}
+
 /// Setup utility. Every exit reboots, except choosing a disk in
 /// the boot menu, which returns its entry for immediate handoff.
 /// Esc in that menu returns here with page and settings intact.
+/// A live [[display]] mode change restarts the layout at the
+/// new size with the state above preserved, instead of drawing
+/// the old layout into the cleared, resized scanout.
 fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
-    let (mut d, mut l, mut order) = (settings.delay, settings.logo, settings.order);
+    let mut state = SetupState {
+        current: settings,
+        original: settings,
+        page: 0,
+        focus: 0,
+        scroll: [0; 2],
+        devices_open: false,
+        boot_sel: 0,
+    };
+    loop {
+        if let Some(entry) = setup_once(ui, &mut state) {
+            return entry;
+        }
+    }
+}
+
+/// One Setup layout lifetime. Returns the boot entry, or None
+/// when the display mode changed and the caller must rebuild
+/// the layout at the new size.
+fn setup_once(ui: &Ui, state: &mut SetupState) -> Option<(usize, u32)> {
+    ui.refresh_display();
+    let (mut d, mut l, mut order) = (state.current.delay, state.current.logo, state.current.order);
     use kccioi_ui::{
         Focus, Input, Rect,
         widgets::{Button, CheckBox, ComboBox, ConfirmDialog, DialogResult, ScrollBar, Sidebar},
@@ -236,8 +275,8 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
     kazupc_hal::deadline(u64::MAX);
     let mut input = Input::new();
     let mut cursor = kccioi_ui::Cursor::new();
-    let w = ui.display.width;
-    let hh = ui.display.height;
+    let w = ui.width();
+    let hh = ui.height();
     let nav = w * 26 / 100;
 
     let left = nav + 24;
@@ -253,7 +292,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
     let content_top = 42;
     let content_bottom = (by - 8).max(content_top + 1);
     let content_viewport = Rect::new(nav, content_top, w - nav, content_bottom - content_top);
-    let mut scroll = [0u64; 2];
+    let mut scroll = state.scroll;
     // Keep the track inside the content viewport with a small
     // inset, so the thumb at either end does not visually merge
     // into the fixed header above or the button row below. The
@@ -272,12 +311,12 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
         offset: 0,
         drag: None,
     };
-    let mut page = 0usize;
+    let mut page = state.page;
     // Focus: 0 sidebar, 1/2 settings, 3 save, 4 discard,
     // 5 boot menu, 6 boot order, 7 detected devices, 8 test bench.
     const BENCH_FOCUS: usize = 8;
     const BENCH_HOVER: usize = 19;
-    let mut focus = Focus::new(0);
+    let mut focus = Focus::new(state.focus);
     let sidebar = Sidebar {
         bounds: Rect::new(0, 42, nav, hh - 70),
         labels: &["Main", "System"],
@@ -300,7 +339,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
     let boot_n = present.count_ones() as usize;
     let boot_list = Rect::new(left, 214, right - left, boot_n.max(1) as i32 * 23);
     let boot_row = |i: usize| Rect::new(boot_list.x, boot_list.y + i as i32 * 23, boot_list.w, 23);
-    let mut boot_sel = 0usize;
+    let mut boot_sel = state.boot_sel.min(boot_n.saturating_sub(1));
     // Boot order drag: (from row, insertion row, grab offset
     // within the row, current pointer y). The list previews the
     // insertion while dragging; the order itself only changes
@@ -334,9 +373,15 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
     let device_count = kazupc_hal::device_count();
     let device_row = Rect::new(left, 208, right - left, 32);
     let device_list_top = 242;
-    let mut devices_open = false;
+    let mut devices_open = state.devices_open;
     // Animated accordion height in 1/256 pixels.
-    let mut devices_h = 0i64;
+    // Restored open (after a mode change) starts expanded
+    // instead of replaying the accordion animation.
+    let mut devices_h = if devices_open {
+        (device_count.max(1) as i64).saturating_mul(DEVICE_ROW_H_PX as i64 * 256)
+    } else {
+        0
+    };
     let mut devices_moving = false;
     let buttons = [
         Button {
@@ -447,7 +492,11 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
         )
     };
     let mut hover = hit(input.x, input.y, page, &combo, &check, 0, scroll[page], 0);
-    let original = (d, l, order);
+    let original = (
+        state.original.delay,
+        state.original.logo,
+        state.original.order,
+    );
     let mut dialog: Option<ConfirmDialog> = None;
     let mut backdrop_ready = false;
     let mut dirty = true;
@@ -456,6 +505,22 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
     let mut damage = None;
     let mut old_cursor = Rect::new(0, 0, 0, 0);
     loop {
+        // Mode changed while a submenu/benchmark owned the
+        // screen (or between frames): this layout is stale.
+        if ui.refresh_display() {
+            state.current = Settings {
+                delay: d,
+                logo: l,
+                order,
+            };
+            state.page = page;
+            state.focus = focus.current();
+            state.scroll = scroll;
+            state.devices_open = devices_open;
+            state.boot_sel = boot_sel;
+            cursor.hide(ui);
+            return None;
+        }
         // Ease boot rows toward their preview positions. The
         // decay factor dt / (dt + tau) is the exponential
         // approach with a 140 ms time constant, frame-rate
@@ -1009,6 +1074,20 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
         } else {
             input.wait()
         };
+        if e.display_changed {
+            state.current = Settings {
+                delay: d,
+                logo: l,
+                order,
+            };
+            state.page = page;
+            state.focus = focus.current();
+            state.scroll = scroll;
+            state.devices_open = devices_open;
+            state.boot_sel = boot_sel;
+            cursor.hide(ui);
+            return None;
+        }
         // Hardware cursor is a separate plane: redraw underneath it without hiding.
         if let Some(ref mut modal) = dialog {
             match modal.update(&e, input.x, input.y) {
@@ -1176,7 +1255,7 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
             // once, dropping unsaved edits like a real BIOS.
             cursor.hide(ui);
             match boot_menu(ui, true) {
-                BootMenuResult::Boot(entry) => return entry,
+                BootMenuResult::Boot(entry) => return Some(entry),
                 BootMenuResult::Exit => {
                     combo.open = false;
                     animation.reset();
@@ -1420,9 +1499,10 @@ fn setup(ui: &Ui, settings: Settings) -> (usize, u32) {
 }
 
 fn splash(ui: &Ui, l: bool) {
-    let x = ui.display.width / 2;
-    let y = ui.display.height / 2 - 58;
-    ui.rect(0, 0, ui.display.width, ui.display.height, 0xff000000);
+    ui.refresh_display();
+    let x = ui.width() / 2;
+    let y = ui.height() / 2 - 58;
+    ui.rect(0, 0, ui.width(), ui.height(), 0xff000000);
     if l {
         ui.heading(
             x - Ui::text_width("KazuPC", true) / 2,
@@ -1433,7 +1513,7 @@ fn splash(ui: &Ui, l: bool) {
     }
     ui.text(
         20,
-        ui.display.height - 30,
+        ui.height() - 30,
         "F2: Setup  F12: Boot Menu",
         0xffaaaaaa,
     );
@@ -1446,11 +1526,17 @@ enum SplashAction {
     Menu,
 }
 
-fn wait(duration: u64) -> SplashAction {
+fn wait(ui: &Ui, duration: u64, logo: bool) -> SplashAction {
     let end = kazupc_hal::timer() + duration;
     kazupc_hal::deadline(end);
     let action = loop {
         kazupc_hal::ack();
+        // Live mode change cleared scanout; repaint the splash
+        // at the new size instead of leaving a black/garbled
+        // screen for the rest of the boot delay.
+        if ui.refresh_display() {
+            splash(ui, logo);
+        }
         if kazupc_hal::find(9).is_some() && kazupc_hal::find(4).is_some() {
             if kazupc_hal::key(59) {
                 break SplashAction::Setup;
@@ -1483,7 +1569,25 @@ enum BootMenuResult {
 /// outside the panel does the same. The F12 and
 /// no-bootable-device menus pass false and get neither.
 fn boot_menu(ui: &Ui, from_setup: bool) -> BootMenuResult {
+    // Selection and the failure note survive a live mode
+    // change; the panel layout is rebuilt at the new size.
+    let mut state = (None, false);
+    loop {
+        if let Some(result) = boot_menu_once(ui, from_setup, &mut state) {
+            return result;
+        }
+    }
+}
+
+/// One Boot Menu layout lifetime; None means the display mode
+/// changed and the caller must rebuild at the new size.
+fn boot_menu_once(
+    ui: &Ui,
+    from_setup: bool,
+    state: &mut (Option<usize>, bool),
+) -> Option<BootMenuResult> {
     use kccioi_ui::{Input, Rect};
+    ui.refresh_display();
     kazupc_hal::deadline(u64::MAX);
     // The menu draws full screen; never inherit a damage clip
     // from the setup utility.
@@ -1492,8 +1596,8 @@ fn boot_menu(ui: &Ui, from_setup: bool) -> BootMenuResult {
     // the menu from Setup is not re-detected as a boot press.
     let mut input = Input::new();
     let mut cursor = kccioi_ui::Cursor::new();
-    let w = ui.display.width;
-    let hh = ui.display.height;
+    let w = ui.width();
+    let hh = ui.height();
     let panel_w = (w - 48).min(560);
     let probe_all = || {
         let mut entries: [Option<disk_boot::BootEntry>; 8] =
@@ -1538,13 +1642,18 @@ fn boot_menu(ui: &Ui, from_setup: bool) -> BootMenuResult {
     // X button in the header bar's top-right corner; only
     // shown (and only clickable) when opened from Setup.
     let close_button = |panel: Rect| Rect::new(panel.x + panel.w - 36, panel.y + 6, 30, 30);
-    let mut selected = slots[..n]
-        .iter()
-        .position(|&slot| entries[slot].is_some())
-        .unwrap_or(0);
+    let mut selected = state
+        .0
+        .unwrap_or_else(|| {
+            slots[..n]
+                .iter()
+                .position(|&slot| entries[slot].is_some())
+                .unwrap_or(0)
+        })
+        .min(n.saturating_sub(1));
     let mut hover = (0..n).find(|&i| row(panel(n), i).contains(input.x, input.y));
     let mut close_hover = from_setup && close_button(panel(n)).contains(input.x, input.y);
-    let mut failed = false;
+    let mut failed = state.1;
     let mut dirty = true;
     // The translucent dim must be applied exactly once: the GPU
     // rect command alpha-blends, so repainting it on every dirty
@@ -1662,6 +1771,11 @@ fn boot_menu(ui: &Ui, from_setup: bool) -> BootMenuResult {
             close_hover || hover.is_some_and(|i| entries[slots[i]].is_some()),
         );
         let e = input.wait_frame();
+        if e.display_changed {
+            *state = (Some(selected), failed);
+            cursor.hide(ui);
+            return None;
+        }
         let next_hover = (0..n).find(|&i| row(panel(n), i).contains(input.x, input.y));
         if next_hover != hover {
             hover = next_hover;
@@ -1676,7 +1790,7 @@ fn boot_menu(ui: &Ui, from_setup: bool) -> BootMenuResult {
         match e.key {
             41 => {
                 cursor.hide(ui);
-                return BootMenuResult::Exit;
+                return Some(BootMenuResult::Exit);
             }
             82 if n > 0 => {
                 selected = (selected + n - 1) % n;
@@ -1694,7 +1808,7 @@ fn boot_menu(ui: &Ui, from_setup: bool) -> BootMenuResult {
             // the panel. Same as Esc: back to Setup with edits
             // intact. The F12 menu has no backdrop to dismiss.
             cursor.hide(ui);
-            return BootMenuResult::Exit;
+            return Some(BootMenuResult::Exit);
         }
         if e.click {
             if let Some(i) = hover {
@@ -1707,7 +1821,7 @@ fn boot_menu(ui: &Ui, from_setup: bool) -> BootMenuResult {
             if let Some(entry) = &entries[slots[selected]] {
                 let slot = entry.slot;
                 if let Some(booted) = disk_boot::boot_slot(slot) {
-                    return BootMenuResult::Boot(booted);
+                    return Some(BootMenuResult::Boot(booted));
                 }
                 // The disk changed or failed to load; refresh the
                 // list and let the user pick again.
@@ -1742,7 +1856,7 @@ extern "C" fn boot() -> usize {
         save(settings.delay, settings.logo, settings.order)
     }
     splash(&ui, settings.logo);
-    let entry = match wait(settings.delay as u64 * 1000000) {
+    let entry = match wait(&ui, settings.delay as u64 * 1000000, settings.logo) {
         SplashAction::Setup => Some(setup(&ui, settings)),
         SplashAction::Menu => match boot_menu(&ui, false) {
             BootMenuResult::Boot(entry) => Some(entry),
@@ -1772,9 +1886,10 @@ extern "C" fn boot() -> usize {
 /// (normal order, Setup, F12 and Setup Boot Menus, and the
 /// no-bootable screen), since they all funnel through here.
 fn clear_screen(ui: &Ui) {
+    ui.refresh_display();
     kazupc_hal::suppress_held_input();
     kazupc_hal::ack();
-    ui.rect(0, 0, ui.display.width, ui.display.height, 0xff000000);
+    ui.rect(0, 0, ui.width(), ui.height(), 0xff000000);
     if let Some(a) = kazupc_hal::find(5) {
         kazupc_hal::write(a + 28, 0);
     }
@@ -1790,7 +1905,8 @@ fn clear_screen(ui: &Ui) {
 
 fn no_boot(ui: &Ui, settings: Settings) -> usize {
     loop {
-        ui.rect(0, 0, ui.display.width, ui.display.height, 0xff000000);
+        ui.refresh_display();
+        ui.rect(0, 0, ui.width(), ui.height(), 0xff000000);
         ui.text(24, 24, "No bootable device", 0xffffffff);
         ui.text(
             24,
@@ -1805,6 +1921,9 @@ fn no_boot(ui: &Ui, settings: Settings) -> usize {
         kazupc_hal::interrupts(true);
         loop {
             kazupc_hal::ack();
+            if ui.refresh_display() {
+                break;
+            }
             if kazupc_hal::find(9).is_some() && kazupc_hal::find(4).is_some() {
                 if kazupc_hal::key(59) {
                     let (entry, slot) = setup(ui, settings);
