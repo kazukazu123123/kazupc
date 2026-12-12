@@ -1,4 +1,4 @@
-use kazupc::{DisplayConfig, KazuPC, KazuPCConfig, Metrics, State};
+use kazupc::{CoreState, DisplayConfig, KazuPC, KazuPCConfig, Metrics, State};
 use std::{
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
@@ -36,12 +36,19 @@ fn run_until(pc: &mut KazuPC, description: &str, done: impl Fn(&KazuPC) -> bool)
 
 #[test]
 fn setup_test_bench_runs_each_workload_and_returns_to_setup() {
-    exercise_test_bench(480, (8, 378), [84, 116, 148], 192);
+    exercise_test_bench(480, (8, 378), [84, 116, 148], 192, 1);
 }
 
 #[test]
 fn short_setup_keeps_system_and_benchmark_back_clickable() {
-    exercise_test_bench(188, (520, 6), [38, 63, 88], 125);
+    exercise_test_bench(188, (520, 6), [38, 63, 88], 125, 1);
+}
+
+#[test]
+fn test_bench_thread_popup_runs_on_secondary_harts() {
+    // The popup defaults to every hart; Enter starts the run and
+    // the secondary harts are parked again afterwards.
+    exercise_test_bench(480, (8, 378), [84, 116, 148], 192, 4);
 }
 
 fn exercise_test_bench(
@@ -49,10 +56,12 @@ fn exercise_test_bench(
     (button_x, button_y): (i32, i32),
     result_rows: [i32; 3],
     back_y: i32,
+    cores: u32,
 ) {
     let ram_size = 2 * 1024 * 1024;
     let mut pc = KazuPC::new(KazuPCConfig {
         ram_size,
+        cores,
         ..Default::default()
     })
     .unwrap();
@@ -102,15 +111,38 @@ fn exercise_test_bench(
         });
     }
 
+    // Clicking Test bench opens the thread-count popup; its Start
+    // button sits in the centered 320x168 panel. The focused
+    // thread field border is part of the check: on the short
+    // display the Start position alone already reads as panel
+    // color in Setup, which
+    // would let the test press Enter before the popup exists (the
+    // popup snapshots held keys, so that Enter would be lost).
+    let panel_x = (WIDTH - 320) / 2;
+    let panel_y = (height as i32 - 168) / 2;
+    let start_x = (WIDTH - 320) / 2 + 24 + (320 - 36) / 2;
+    let start_y = panel_y + 168 - 42;
     let steps_before = pc.total_steps();
     mouse.position(button_x + 12, button_y + 13, 0);
     mouse.button(0, true);
+    run_until(&mut pc, "thread-count popup", |pc| {
+        pixel(pc, vram, start_x + 1, start_y + 1) == panel
+            && pixel(pc, vram, panel_x + 222, panel_y + 44) == [0x45; 3]
+    });
+    mouse.button(0, false);
+    keyboard.key(40, true); // Enter starts with the default thread count.
+    run_until(&mut pc, "benchmark running", |pc| {
+        pixel(pc, vram, WIDTH / 3, result_rows[0] + 1) == panel
+    });
+    keyboard.key(40, false);
     run_until(&mut pc, "benchmark results", |pc| {
         // Back is only rendered once all three measurements finish.
         pixel(pc, vram, 21, back_y + 1) == [0x45; 3]
     });
     assert!(pc.total_steps() - steps_before >= 3 * 4096 * 4);
-    mouse.button(0, false);
+    for hart in 1..cores {
+        assert_eq!(pc.core_state(hart), Some(CoreState::Parked));
+    }
 
     for y in result_rows {
         let text_x = WIDTH / 3;
@@ -148,8 +180,9 @@ fn exercise_test_bench(
         |pc| pixel(pc, vram, button_x + 1, button_y + 1) == [0x66; 3],
     );
     mouse.button(0, true);
-    run_until(&mut pc, "benchmark after reopening", |pc| {
-        pixel(pc, vram, WIDTH / 3, result_rows[0] + 1) == panel
+    run_until(&mut pc, "thread-count popup after reopening", |pc| {
+        pixel(pc, vram, start_x + 1, start_y + 1) == panel
+            && pixel(pc, vram, panel_x + 222, panel_y + 44) == [0x45; 3]
     });
     keyboard.key(41, true); // Esc cancels through the cached keyboard BAR.
     mouse.button(0, false);

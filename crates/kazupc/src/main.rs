@@ -64,18 +64,71 @@ struct StatusData {
 }
 
 /// Geometry of the per-hart bars frame at the right end of the
-/// status bar, in physical pixels: (x, width). Shared by the
-/// painter and the click test so the clickable area is exactly
-/// the framed graph. Bars shrink (never below 2px) so up to 64
-/// harts fit a narrow window.
-fn hart_bars_frame(window_width: u32, scale: u32, hart_count: usize) -> (u32, u32) {
+/// status bar, in physical pixels: (x, frame width, bar width,
+/// gap). Shared by the painter and the click test so the
+/// clickable area is exactly the framed graph. Bars and gaps
+/// shrink as the hart count grows (64 harts use 1px bars with
+/// 1px gaps at scale 1), and shrink further on a narrow window,
+/// so the frame never runs off the right edge or over the CPU
+/// text on a 640px-wide guest.
+fn hart_bars_frame(window_width: u32, scale: u32, hart_count: usize) -> (u32, u32, u32, u32) {
+    let scale = scale.max(1);
     let count = hart_count.max(1) as u32;
-    let bar_w = if count <= 16 { 4 } else { 2 } * scale;
-    let gap = scale;
-    let inner = count * bar_w + (count - 1) * gap;
-    let width = inner + 4 * scale;
+    let mut bar_w = if count <= 16 {
+        4
+    } else if count <= 32 {
+        2
+    } else {
+        1
+    } * scale;
+    let mut gap = scale;
+    let frame_width = |bar_w: u32, gap: u32| count * bar_w + (count - 1) * gap + 4 * scale;
+    // Keep the frame inside the window with its right margin;
+    // drop the gap first, then the bar width, before clipping.
+    let available = window_width.saturating_sub(6 * scale);
+    if frame_width(bar_w, gap) > available {
+        gap = 0;
+    }
+    while frame_width(bar_w, gap) > available && bar_w > 1 {
+        bar_w -= 1;
+    }
+    let width = frame_width(bar_w, gap).min(available);
     let x = window_width.saturating_sub(width + 6 * scale);
-    (x, width)
+    (x, width, bar_w, gap)
+}
+
+/// Logical size of the Resources window. Hart bars wrap into
+/// rows of at most 32, and the window grows by one row block
+/// per extra row, so 64 harts get two full rows instead of
+/// being squeezed (and clipped) into one.
+const RESOURCES_WIDTH: u32 = 400;
+const RESOURCES_BASE_HEIGHT: u32 = 270;
+const RESOURCES_ROW_EXTRA: u32 = 92;
+const RESOURCES_MAX_PER_ROW: usize = 32;
+
+fn resources_rows(hart_count: usize) -> usize {
+    hart_count.max(1).div_ceil(RESOURCES_MAX_PER_ROW)
+}
+
+fn resources_height(hart_count: usize) -> u32 {
+    RESOURCES_BASE_HEIGHT + (resources_rows(hart_count) as u32 - 1) * RESOURCES_ROW_EXTRA
+}
+
+/// Integer paint scale for the Resources window: the DPI scale
+/// rounded to a whole step, but never so large that the
+/// logical layout overflows the physical window. At 150% DPI
+/// the window is 600x405 physical for a 400x270 layout, so
+/// scale 2 (the rounded DPI) would clip the hart bars; scale
+/// 1 fits with margin and stays sharp.
+fn resources_scale(
+    window_width: u32,
+    window_height: u32,
+    dpi_scale: usize,
+    hart_count: usize,
+) -> usize {
+    let fit_w = (window_width / RESOURCES_WIDTH).max(1) as usize;
+    let fit_h = (window_height / resources_height(hart_count)).max(1) as usize;
+    dpi_scale.max(1).min(fit_w).min(fit_h)
 }
 
 /// MIPS with a fixed single decimal place, so the status bar
@@ -607,7 +660,8 @@ fn draw_status_bar(buffer: &mut [u32], width: u32, top: u32, bar_height: u32, da
     }
     let glyph_top = top as i64 + (bar_height as i64 - (STATUS_FONT_H * scale) as i64) / 2;
     let icon_top = top as i64 + (bar_height as i64 - 12 * s) / 2;
-    let (bars_x, bars_w) = hart_bars_frame(width as u32, scale as u32, data.hart_bars.len());
+    let (bars_x, bars_w, bar_w, bar_gap) =
+        hart_bars_frame(width as u32, scale as u32, data.hart_bars.len());
     let bars_x = bars_x as i64;
     // Part separators; the mouse part ends where the bars begin.
     // The CPU part grows past its usual width when a speed
@@ -693,8 +747,8 @@ fn draw_status_bar(buffer: &mut [u32], width: u32, top: u32, bar_height: u32, da
         frame_h,
         0x888888,
     );
-    let count = data.hart_bars.len().max(1) as i64;
-    let bar_w = if count <= 16 { 4 } else { 2 } * s;
+    let bar_w = i64::from(bar_w);
+    let bar_gap = i64::from(bar_gap);
     let inner_h = frame_h - 2 * s;
     for (i, usage) in data.hart_bars.iter().enumerate() {
         let h = (inner_h * i64::from(*usage) / 100).max(s);
@@ -702,7 +756,7 @@ fn draw_status_bar(buffer: &mut [u32], width: u32, top: u32, bar_height: u32, da
         fill_rect(
             buffer,
             width,
-            bars_x + 2 * s + i as i64 * (bar_w + s),
+            bars_x + 2 * s + i as i64 * (bar_w + bar_gap),
             frame_y + s + inner_h - h,
             bar_w,
             h,
@@ -770,57 +824,72 @@ fn draw_resources(
         width as i64,
     );
     y += 22 * s;
-    // Framed bars box spanning the window width.
+    // Framed bars boxes spanning the window width, wrapping
+    // into rows of at most RESOURCES_MAX_PER_ROW harts so 64
+    // harts stay readable instead of clipping. The window
+    // height grows per row (see resources_height).
     let frame_x = 10 * s;
-    let frame_w = width as i64 - 20 * s;
+    let frame_w = (width as i64 - 20 * s).max(1);
     let frame_h = 64 * s;
-    fill_rect(buffer, width, frame_x, y, frame_w, frame_h, 0x222222);
-    fill_rect(buffer, width, frame_x, y, frame_w, s, 0x666666);
-    fill_rect(
-        buffer,
-        width,
-        frame_x,
-        y + frame_h - s,
-        frame_w,
-        s,
-        0x666666,
-    );
-    fill_rect(buffer, width, frame_x, y, s, frame_h, 0x666666);
-    fill_rect(
-        buffer,
-        width,
-        frame_x + frame_w - s,
-        y,
-        s,
-        frame_h,
-        0x666666,
-    );
-    let count = hart_bars.len().max(1) as i64;
-    let slot = ((frame_w - 12 * s) / count).max(3 * s);
-    let bar_w = (slot - 3 * s).clamp(2 * s, 18 * s);
-    let inner_h = frame_h - 12 * s;
-    for (i, usage) in hart_bars.iter().enumerate() {
-        let h = (inner_h * i64::from(*usage) / 100).max(2 * s);
-        let color = if *usage == 0 { 0x666666 } else { 0x66ccff };
-        let x = frame_x + 6 * s + i as i64 * slot + (slot - bar_w) / 2;
-        fill_rect(buffer, width, x, y + 6 * s + inner_h - h, bar_w, h, color);
-        // Hart index label centered under its bar; skip labels
-        // that would collide when there are many harts.
-        let label = i.to_string();
-        let label_w = text_width(&label) * s;
-        if slot >= label_w + 2 * s || i % 8 == 0 {
-            draw_text(
-                buffer,
-                width,
-                frame_x + 6 * s + i as i64 * slot + (slot - label_w) / 2,
-                y + frame_h + 2 * s,
-                scale,
-                &label,
-                muted,
-                0,
-                width as i64,
-            );
+    let rows = resources_rows(hart_bars.len());
+    let per_row = hart_bars.len().max(1).div_ceil(rows);
+    for row in 0..rows {
+        let row_bars = &hart_bars[row * per_row..((row + 1) * per_row).min(hart_bars.len())];
+        fill_rect(buffer, width, frame_x, y, frame_w, frame_h, 0x222222);
+        fill_rect(buffer, width, frame_x, y, frame_w, s, 0x666666);
+        fill_rect(
+            buffer,
+            width,
+            frame_x,
+            y + frame_h - s,
+            frame_w,
+            s,
+            0x666666,
+        );
+        fill_rect(buffer, width, frame_x, y, s, frame_h, 0x666666);
+        fill_rect(
+            buffer,
+            width,
+            frame_x + frame_w - s,
+            y,
+            s,
+            frame_h,
+            0x666666,
+        );
+        // Slot width is a plain division with no minimum, so
+        // the last bar always ends inside the frame.
+        let slot = ((frame_w - 12 * s) / per_row.max(1) as i64).max(1);
+        let bar_w = (slot - (3 * s).min(slot / 3)).clamp(1, 18 * s).min(slot);
+        let inner_h = frame_h - 12 * s;
+        for (j, usage) in row_bars.iter().enumerate() {
+            let i = row * per_row + j;
+            let h = (inner_h * i64::from(*usage) / 100).max(2 * s);
+            let color = if *usage == 0 { 0x666666 } else { 0x66ccff };
+            let x = frame_x + 6 * s + j as i64 * slot + (slot - bar_w) / 2;
+            fill_rect(buffer, width, x, y + 6 * s + inner_h - h, bar_w, h, color);
+            // Hart index label centered under its bar; skip
+            // labels that would collide when there are many
+            // harts, and clamp the sparse ones inside the
+            // window so edge labels do not clip.
+            let label = i.to_string();
+            let label_w = text_width(&label) * s;
+            if slot >= label_w + 2 * s || i % 8 == 0 {
+                let label_x = (frame_x + 6 * s + j as i64 * slot + (slot - label_w) / 2)
+                    .clamp(0, (width as i64 - label_w).max(0));
+                draw_text(
+                    buffer,
+                    width,
+                    label_x,
+                    y + frame_h + 2 * s,
+                    scale,
+                    &label,
+                    muted,
+                    0,
+                    width as i64,
+                );
+            }
         }
+        y += frame_h + 28 * s;
     }
     let _ = height;
 }
@@ -1445,6 +1514,7 @@ impl App {
             return;
         }
         self.uncapture();
+        let hart_count = self.status_text.lock().unwrap().hart_bars.len();
         let result = (|| -> Result<_, String> {
             let window = Arc::new(
                 el.create_window(
@@ -1455,7 +1525,10 @@ impl App {
                             winit::window::WindowButtons::CLOSE
                                 | winit::window::WindowButtons::MINIMIZE,
                         )
-                        .with_inner_size(winit::dpi::LogicalSize::new(400, 270)),
+                        .with_inner_size(winit::dpi::LogicalSize::new(
+                            RESOURCES_WIDTH,
+                            resources_height(hart_count),
+                        )),
                 )
                 .map_err(|e| e.to_string())?,
             );
@@ -1482,13 +1555,31 @@ impl App {
                             ram_mb.load(Ordering::Relaxed),
                             fps.load(Ordering::Relaxed),
                         );
+                        // Grow or shrink with the hart count (a
+                        // reset can change it while open) so the
+                        // wrapped bar rows always fit.
+                        let want_height = resources_height(data.hart_bars.len());
+                        let logical = painter_window
+                            .inner_size()
+                            .to_logical::<f64>(painter_window.scale_factor());
+                        if (logical.height - f64::from(want_height)).abs() > 1.0 {
+                            let _ = painter_window.request_inner_size(
+                                winit::dpi::LogicalSize::new(RESOURCES_WIDTH, want_height),
+                            );
+                        }
                         let size = painter_window.inner_size();
                         if let (Some(x), Some(y)) =
                             (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
                         {
                             if surface.resize(x, y).is_ok() {
-                                let scale =
+                                let dpi_scale =
                                     (painter_window.scale_factor().round().max(1.0)) as usize;
+                                let scale = resources_scale(
+                                    size.width,
+                                    size.height,
+                                    dpi_scale,
+                                    data.hart_bars.len(),
+                                );
                                 if let Ok(mut buffer) = surface.buffer_mut() {
                                     draw_resources(
                                         &mut buffer,
@@ -1685,7 +1776,7 @@ impl ApplicationHandler for App {
                     if self.over_status_bar {
                         let scale = (bar / STATUS_BAR_HEIGHT).max(1);
                         let hart_count = self.status_text.lock().unwrap().hart_bars.len();
-                        let (bars_x, bars_w) = hart_bars_frame(s.width, scale, hart_count);
+                        let (bars_x, bars_w, _, _) = hart_bars_frame(s.width, scale, hart_count);
                         self.over_hart_bars = position.x >= f64::from(bars_x)
                             && position.x < f64::from(bars_x + bars_w);
                     }
