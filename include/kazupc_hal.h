@@ -89,7 +89,7 @@
 #define KAZUPC_GPU_VRAM_HI 0x30u
 #define KAZUPC_GPU_SOURCE_LO 0x34u
 #define KAZUPC_GPU_SOURCE_HI 0x38u
-#define KAZUPC_METRICS_USAGE 0x0u
+#define KAZUPC_METRICS_BUSY 0x0u
 #define KAZUPC_METRICS_RAM_BYTES 0x8u
 #define KAZUPC_RTC_UNIX_LO 0x0u
 #define KAZUPC_RTC_UNIX_HI 0x4u
@@ -199,7 +199,7 @@ static const uint8_t KAZUPC_GPU_UUID[16] = {0x88, 0xe6, 0xcf, 0x3b, 0xd8, 0x7b, 
 #define KAZUPC_GPU_DESCRIPTION "2D drawing commands and display information"
 static const uint8_t KAZUPC_METRICS_UUID[16] = {0x42, 0xf2, 0x8e, 0xc9, 0x6b, 0x15, 0x52, 0xb9, 0xba, 0xab, 0x9f, 0x02, 0x48, 0xad, 0xd3, 0xd8};
 #define KAZUPC_METRICS_NAME "KazuPC Metrics"
-#define KAZUPC_METRICS_DESCRIPTION "Virtual CPU usage and installed RAM size"
+#define KAZUPC_METRICS_DESCRIPTION "Virtual CPU busy percent and installed RAM size"
 static const uint8_t KAZUPC_NVRAM_UUID[16] = {0x7d, 0x0a, 0xe8, 0x25, 0xd8, 0x48, 0x50, 0x4e, 0x8c, 0xa7, 0x9e, 0x90, 0x97, 0x6e, 0x34, 0x0a};
 #define KAZUPC_NVRAM_NAME "KazuPC NVRAM"
 #define KAZUPC_NVRAM_DESCRIPTION "Persistent firmware settings storage"

@@ -25,25 +25,64 @@ use winit::{
     window::{CursorGrabMode, Window, WindowId},
 };
 
-const STATUS_BAR_HEIGHT: u32 = if cfg!(windows) { 22 } else { 0 };
-// The Win32 menu bar eats into the requested inner height, so the
-// window must be taller by this much for the guest frame to map
-// dot-by-dot instead of being scaled down by the menu height.
-const MENU_BAR_HEIGHT: u32 = if cfg!(windows) { 20 } else { 0 };
+/// Logical height of the custom-drawn status bar on display 0.
+/// The bar is painted by the render thread into the rows below
+/// the guest frame (see draw_status_bar), so the window inner
+/// size is exactly guest height plus this bar: no native status
+/// bar child window and no menu-height guessing. The native
+/// menu bar may still eat into a requested inner height on
+/// Windows; the render thread measures the settled size and
+/// feeds the error back into the next request instead of
+/// assuming a menu height.
+const STATUS_BAR_HEIGHT: u32 = 22;
+
+/// Physical-pixel height of the status bar on `window`. The bar
+/// scales with display DPI in whole steps only, so the bitmap
+/// font always renders at its native size (or an exact integer
+/// multiple) instead of a fractional resample. The guest frame
+/// is sized in physical pixels; using the unscaled constant on
+/// a scaled display shrank (or grew) the guest area and
+/// stretched the frame vertically.
+fn status_bar_height(window: &Window) -> u32 {
+    STATUS_BAR_HEIGHT * (window.scale_factor().round().max(1.0) as u32)
+}
 // Windows and frame slots are preallocated for the maximum display
 // count so a config reload on reset can add or remove displays
 // without recreating the render thread.
 const MAX_DISPLAYS: usize = 4;
 
-#[cfg(windows)]
+/// Everything the custom-drawn status bar (and the Resources
+/// window) shows, published by the event loop and painted by
+/// the render thread. Hart bar percents are rounded to whole
+/// percents so equality is a useful change check.
+#[derive(Clone, Default, PartialEq)]
+struct StatusData {
+    running: bool,
+    cpu_text: String,
+    mouse_text: String,
+    hart_bars: Vec<u8>,
+}
+
+/// Geometry of the per-hart bars frame at the right end of the
+/// status bar, in physical pixels: (x, width). Shared by the
+/// painter and the click test so the clickable area is exactly
+/// the framed graph. Bars shrink (never below 2px) so up to 64
+/// harts fit a narrow window.
+fn hart_bars_frame(window_width: u32, scale: u32, hart_count: usize) -> (u32, u32) {
+    let count = hart_count.max(1) as u32;
+    let bar_w = if count <= 16 { 4 } else { 2 } * scale;
+    let gap = scale;
+    let inner = count * bar_w + (count - 1) * gap;
+    let width = inner + 4 * scale;
+    let x = window_width.saturating_sub(width + 6 * scale);
+    (x, width)
+}
+
+/// MIPS with a fixed single decimal place, so the status bar
+/// and Resources text never changes shape (2.0, not 2.00 or 2)
+/// as the value moves.
 fn fmt_mips(v: f64) -> String {
-    if v >= 100.0 {
-        format!("{v:.0}")
-    } else if v >= 10.0 {
-        format!("{v:.1}")
-    } else {
-        format!("{v:.2}")
-    }
+    format!("{v:.1}")
 }
 
 /// Render a CPU snapshot as fixed-width text for the CPU State window.
@@ -84,20 +123,22 @@ fn format_cpu_state(
         snapshot.mtval,
     );
     out += &format!(
-        "total   {:.2} MIPS  busy {:.1}%  running {} waiting {} stopped {}\n",
+        "total   {:.2} MIPS  usage(avg) {:.1}%  busy(max) {:.1}%  running {} waiting {} stopped {}\n",
         metrics.total_mips(),
-        metrics.average_busy_percent,
+        metrics.average_usage_percent,
+        metrics.max_busy_percent,
         metrics.running_harts,
         metrics.waiting_harts,
         metrics.stopped_harts,
     );
-    out += "hart state    MIPS    busy%   wfi%  throttle%  limit MIPS  instructions\n";
+    out += "hart state    MIPS   usage%   busy%   wfi%  throttle%  limit MIPS  instructions\n";
     for hart in &metrics.harts {
         out += &format!(
-            "{:<4} {:<8?} {:>7.2} {:>6.1} {:>6.1} {:>9.1} {:>11} {:>13}\n",
+            "{:<4} {:<8?} {:>7.2} {:>7.1} {:>6.1} {:>6.1} {:>9.1} {:>11} {:>13}\n",
             hart.hart_id,
             hart.state,
             hart.mips(),
+            hart.usage_percent,
             hart.busy_percent,
             hart.wfi_percent,
             hart.throttle_percent,
@@ -189,11 +230,21 @@ struct App {
     crash_report: Arc<Mutex<Option<(usize, String)>>>,
     #[cfg(windows)]
     crash_shown: Option<usize>,
-    #[cfg(windows)]
-    status_bar: Option<isize>,
-    #[cfg(windows)]
-    status_text: [String; 3],
-    // Read by the Windows status bar.
+    // Status bar text shared with the render thread, which
+    // paints it below the guest frame on display 0.
+    status_text: Arc<Mutex<StatusData>>,
+    // Compact custom-drawn Resources window (winit + softbuffer,
+    // not a WebView), opened by clicking the status bar hart
+    // bars. Single instance: clicking again focuses it.
+    // The surface lives on a painter thread (see open_resources)
+    // so the window keeps updating while the Windows modal
+    // move/resize/menu loop blocks the event loop; this side
+    // only keeps the window handle and the painter stop flag.
+    resources: Option<(Arc<Window>, Arc<AtomicBool>)>,
+    // Guest RAM capacity published by the worker (config reloads
+    // on reset can change it), shown by the Resources window.
+    ram_mb: Arc<AtomicU64>,
+    // Read by the status bar.
     #[allow(dead_code)]
     actual_ips: Arc<AtomicU64>,
     running_item: Option<CheckMenuItem>,
@@ -227,6 +278,12 @@ struct App {
     next: Instant,
     focused: bool,
     grabbed: bool,
+    // Cursor is over display 0's status bar: presses there do
+    // not reach the guest (releases always do, so a drag ending
+    // on the bar cannot leave a button stuck).
+    over_status_bar: bool,
+    // Cursor is over the hart bars graph in the status bar.
+    over_hart_bars: bool,
     last_relative: bool,
     modifiers: winit::keyboard::ModifiersState,
     suppress_g: bool,
@@ -323,11 +380,457 @@ fn key(k: KeyCode) -> Option<u8> {
     })
 }
 
+/// IBM Plex Sans JP bitmap font shared with the firmware UI:
+/// per glyph a 1/64-pixel advance, an x offset, then an 18x20
+/// alpha mask. See crates/kccioi-ui for the generator format.
+const STATUS_FONT: &[u8] = include_bytes!("../../kccioi-ui/src/font14.bin");
+const STATUS_FONT_W: usize = 18;
+const STATUS_FONT_H: usize = 20;
+
+/// Fill a rectangle in a softbuffer pixel buffer, clipped.
+fn fill_rect(buffer: &mut [u32], width: usize, x: i64, y: i64, w: i64, h: i64, color: u32) {
+    if width == 0 {
+        return;
+    }
+    let height = (buffer.len() / width) as i64;
+    for yy in y.max(0)..(y + h).min(height) {
+        for xx in x.max(0)..(x + w).min(width as i64) {
+            buffer[yy as usize * width + xx as usize] = color;
+        }
+    }
+}
+
+/// Draw bitmap-font text at integer `scale`, clipped to
+/// x in [clip_x0, clip_x1). Glyphs render at native size (or an
+/// exact integer multiple) with alpha blending, no resampling.
+#[allow(clippy::too_many_arguments)]
+fn draw_text(
+    buffer: &mut [u32],
+    width: usize,
+    x: i64,
+    y: i64,
+    scale: usize,
+    text: &str,
+    color: u32,
+    clip_x0: i64,
+    clip_x1: i64,
+) {
+    if width == 0 {
+        return;
+    }
+    let height = (buffer.len() / width) as i64;
+    // Pen position in 1/64 logical pixels, rounded to whole
+    // pixels per glyph like the firmware UI.
+    let mut pen: i64 = 0;
+    for byte in text.bytes() {
+        let index = if (32..=126).contains(&byte) {
+            byte - 32
+        } else {
+            31
+        } as usize;
+        let start = index * (3 + STATUS_FONT_W * STATUS_FONT_H);
+        let advance = i64::from(u16::from_le_bytes([
+            STATUS_FONT[start],
+            STATUS_FONT[start + 1],
+        ]));
+        let offset = i64::from(STATUS_FONT[start + 2] as i8);
+        let mask = &STATUS_FONT[start + 3..start + 3 + STATUS_FONT_W * STATUS_FONT_H];
+        let gx = x + ((pen + 32).div_euclid(64) + offset) * scale as i64;
+        for sy in 0..STATUS_FONT_H {
+            let dy0 = y + (sy * scale) as i64;
+            for sx in 0..STATUS_FONT_W {
+                let alpha = u32::from(mask[sy * STATUS_FONT_W + sx]);
+                if alpha == 0 {
+                    continue;
+                }
+                let dx0 = gx + (sx * scale) as i64;
+                for dy in dy0.max(0)..(dy0 + scale as i64).min(height) {
+                    for dx in dx0.max(clip_x0)..(dx0 + scale as i64).min(clip_x1) {
+                        if dx < 0 || dx >= width as i64 {
+                            continue;
+                        }
+                        let cell = &mut buffer[dy as usize * width + dx as usize];
+                        let bg = *cell;
+                        let blend = |shift: u32| {
+                            let fg = (color >> shift) & 0xff;
+                            let bgc = (bg >> shift) & 0xff;
+                            (fg * alpha + bgc * (255 - alpha) + 127) / 255
+                        };
+                        *cell = blend(0) | (blend(8) << 8) | (blend(16) << 16);
+                    }
+                }
+            }
+        }
+        pen += advance;
+        if x + pen.div_euclid(64) * scale as i64 >= clip_x1 {
+            break;
+        }
+    }
+}
+
+/// Width of bitmap-font text in logical pixels.
+fn text_width(text: &str) -> i64 {
+    let mut pen: i64 = 0;
+    for byte in text.bytes() {
+        let index = if (32..=126).contains(&byte) {
+            byte - 32
+        } else {
+            31
+        } as usize;
+        let start = index * (3 + STATUS_FONT_W * STATUS_FONT_H);
+        pen += i64::from(u16::from_le_bytes([
+            STATUS_FONT[start],
+            STATUS_FONT[start + 1],
+        ]));
+    }
+    (pen + 32).div_euclid(64)
+}
+
+/// Play triangle (running) or pause bars, drawn as shapes in a
+/// 12x12 logical box at (x, y).
+fn draw_run_icon(buffer: &mut [u32], width: usize, x: i64, y: i64, scale: i64, running: bool) {
+    let color = 0x207040;
+    if running {
+        for row in 0..12 {
+            let half = if row < 6 { row } else { 11 - row };
+            fill_rect(
+                buffer,
+                width,
+                x + 2 * scale,
+                y + row * scale,
+                (2 + half * 2) * scale,
+                scale,
+                color,
+            );
+        }
+    } else {
+        fill_rect(
+            buffer,
+            width,
+            x + 2 * scale,
+            y,
+            3 * scale,
+            12 * scale,
+            0x806020,
+        );
+        fill_rect(
+            buffer,
+            width,
+            x + 7 * scale,
+            y,
+            3 * scale,
+            12 * scale,
+            0x806020,
+        );
+    }
+}
+
+/// Gear shape in a 12x12 logical box: toothed ring with a hole.
+fn draw_gear_icon(buffer: &mut [u32], width: usize, x: i64, y: i64, scale: i64) {
+    let color = 0x404040;
+    for row in 0..12 {
+        for col in 0..12 {
+            let dx: i64 = col - 5;
+            let dy: i64 = row - 5;
+            let dist2 = dx * dx + dy * dy;
+            // Ring plus four teeth (top/bottom/left/right).
+            let tooth = (dx.abs() <= 1 && dy.abs() >= 5) || (dy.abs() <= 1 && dx.abs() >= 5);
+            if (6..=20).contains(&dist2) || tooth {
+                fill_rect(
+                    buffer,
+                    width,
+                    x + col * scale,
+                    y + row * scale,
+                    scale,
+                    scale,
+                    color,
+                );
+            }
+        }
+    }
+}
+
+/// Mouse shape in a 12x12 logical box: rounded body outline
+/// with a wheel line.
+fn draw_mouse_icon(buffer: &mut [u32], width: usize, x: i64, y: i64, scale: i64) {
+    let color = 0x404040;
+    for row in 0..12 {
+        for col in 3..9 {
+            let edge = row == 0 || row == 11 || col == 3 || col == 8;
+            let corner = (row == 0 || row == 11) && (col == 3 || col == 8);
+            if edge && !corner {
+                fill_rect(
+                    buffer,
+                    width,
+                    x + col * scale,
+                    y + row * scale,
+                    scale,
+                    scale,
+                    color,
+                );
+            }
+        }
+    }
+    fill_rect(
+        buffer,
+        width,
+        x + 5 * scale,
+        y + scale,
+        scale,
+        3 * scale,
+        color,
+    );
+}
+
+/// Paint the custom status bar into `buffer` rows
+/// `top..top + bar_height`: light background, top border, icon
+/// plus text parts (running state, CPU MIPS/busy/fps, mouse
+/// mode), and the per-hart usage bars in a framed box with a
+/// distinct dark background at the right end. Clicking the
+/// bars opens the Resources window. `bar_height` is a whole
+/// multiple of the logical bar height (see status_bar_height),
+/// so glyphs and icons render at that integer scale with no
+/// resampling.
+fn draw_status_bar(buffer: &mut [u32], width: u32, top: u32, bar_height: u32, data: &StatusData) {
+    let width = width as usize;
+    let top = top as usize;
+    let bar_height = bar_height as usize;
+    if width == 0 || bar_height == 0 || top >= buffer.len() / width.max(1) {
+        return;
+    }
+    let rows = bar_height.min(buffer.len() / width - top);
+    let scale = (bar_height / STATUS_BAR_HEIGHT as usize).max(1);
+    let s = scale as i64;
+    for row in 0..rows {
+        let color = if row == 0 { 0xa0a0a0 } else { 0xf0f0f0 };
+        buffer[(top + row) * width..(top + row + 1) * width].fill(color);
+    }
+    let glyph_top = top as i64 + (bar_height as i64 - (STATUS_FONT_H * scale) as i64) / 2;
+    let icon_top = top as i64 + (bar_height as i64 - 12 * s) / 2;
+    let (bars_x, bars_w) = hart_bars_frame(width as u32, scale as u32, data.hart_bars.len());
+    let bars_x = bars_x as i64;
+    // Part separators; the mouse part ends where the bars begin.
+    // The CPU part grows past its usual width when a speed
+    // limit adds the "/ limit" figure, so size it to the text.
+    let cpu_end = (110 + 22 + text_width(&data.cpu_text) + 6).max(430) * s;
+    let bounds = [0i64, 110 * s, cpu_end, bars_x - 6 * s];
+    for bound in &bounds[1..3] {
+        if *bound > 0 && (*bound as usize) < width {
+            for row in 1..rows {
+                buffer[(top + row) * width + *bound as usize - 1] = 0xc8c8c8;
+            }
+        }
+    }
+    let state_text = if data.running { "Running" } else { "Paused" };
+    draw_run_icon(buffer, width, 6 * s, icon_top, s, data.running);
+    draw_text(
+        buffer,
+        width,
+        22 * s,
+        glyph_top,
+        scale,
+        state_text,
+        0x202020,
+        0,
+        bounds[1],
+    );
+    draw_gear_icon(buffer, width, bounds[1] + 6 * s, icon_top, s);
+    draw_text(
+        buffer,
+        width,
+        bounds[1] + 22 * s,
+        glyph_top,
+        scale,
+        &data.cpu_text,
+        0x202020,
+        bounds[1],
+        bounds[2],
+    );
+    if bounds[3] > bounds[2] + 22 * s {
+        draw_mouse_icon(buffer, width, bounds[2] + 6 * s, icon_top, s);
+        draw_text(
+            buffer,
+            width,
+            bounds[2] + 22 * s,
+            glyph_top,
+            scale,
+            &data.mouse_text,
+            0x202020,
+            bounds[2],
+            bounds[3],
+        );
+    }
+    // Per-hart bars: clear frame, distinct dark background,
+    // blue bars (dim minimum stub when idle).
+    let frame_y = top as i64 + 2 * s;
+    let frame_h = bar_height as i64 - 4 * s;
+    fill_rect(
+        buffer,
+        width,
+        bars_x,
+        frame_y,
+        bars_w as i64,
+        frame_h,
+        0x333333,
+    );
+    fill_rect(buffer, width, bars_x, frame_y, bars_w as i64, s, 0x888888);
+    fill_rect(
+        buffer,
+        width,
+        bars_x,
+        frame_y + frame_h - s,
+        bars_w as i64,
+        s,
+        0x888888,
+    );
+    fill_rect(buffer, width, bars_x, frame_y, s, frame_h, 0x888888);
+    fill_rect(
+        buffer,
+        width,
+        bars_x + bars_w as i64 - s,
+        frame_y,
+        s,
+        frame_h,
+        0x888888,
+    );
+    let count = data.hart_bars.len().max(1) as i64;
+    let bar_w = if count <= 16 { 4 } else { 2 } * s;
+    let inner_h = frame_h - 2 * s;
+    for (i, usage) in data.hart_bars.iter().enumerate() {
+        let h = (inner_h * i64::from(*usage) / 100).max(s);
+        let color = if *usage == 0 { 0x666666 } else { 0x66ccff };
+        fill_rect(
+            buffer,
+            width,
+            bars_x + 2 * s + i as i64 * (bar_w + s),
+            frame_y + s + inner_h - h,
+            bar_w,
+            h,
+            color,
+        );
+    }
+}
+
+/// Paint the compact Resources window: CPU, RAM, video and
+/// audio summary lines plus per-hart bars with labels in a
+/// framed box. Dark theme, bitmap font at integer scale.
+fn draw_resources(
+    buffer: &mut [u32],
+    width: u32,
+    height: u32,
+    scale: usize,
+    lines: &[String],
+    hart_bars: &[u8],
+) {
+    let width = width as usize;
+    let height = height as usize;
+    if width == 0 || height == 0 {
+        return;
+    }
+    buffer.fill(0x181818);
+    let s = scale as i64;
+    let text = 0xeeeeee;
+    let muted = 0xaaaaaa;
+    draw_text(
+        buffer,
+        width,
+        10 * s,
+        6 * s,
+        scale,
+        "Resources",
+        text,
+        0,
+        width as i64,
+    );
+    let mut y = 32 * s;
+    for line in lines {
+        draw_text(
+            buffer,
+            width,
+            10 * s,
+            y,
+            scale,
+            line,
+            text,
+            0,
+            width as i64 - 6 * s,
+        );
+        y += 22 * s;
+    }
+    y += 4 * s;
+    draw_text(
+        buffer,
+        width,
+        10 * s,
+        y,
+        scale,
+        "Hart",
+        muted,
+        0,
+        width as i64,
+    );
+    y += 22 * s;
+    // Framed bars box spanning the window width.
+    let frame_x = 10 * s;
+    let frame_w = width as i64 - 20 * s;
+    let frame_h = 64 * s;
+    fill_rect(buffer, width, frame_x, y, frame_w, frame_h, 0x222222);
+    fill_rect(buffer, width, frame_x, y, frame_w, s, 0x666666);
+    fill_rect(
+        buffer,
+        width,
+        frame_x,
+        y + frame_h - s,
+        frame_w,
+        s,
+        0x666666,
+    );
+    fill_rect(buffer, width, frame_x, y, s, frame_h, 0x666666);
+    fill_rect(
+        buffer,
+        width,
+        frame_x + frame_w - s,
+        y,
+        s,
+        frame_h,
+        0x666666,
+    );
+    let count = hart_bars.len().max(1) as i64;
+    let slot = ((frame_w - 12 * s) / count).max(3 * s);
+    let bar_w = (slot - 3 * s).clamp(2 * s, 18 * s);
+    let inner_h = frame_h - 12 * s;
+    for (i, usage) in hart_bars.iter().enumerate() {
+        let h = (inner_h * i64::from(*usage) / 100).max(2 * s);
+        let color = if *usage == 0 { 0x666666 } else { 0x66ccff };
+        let x = frame_x + 6 * s + i as i64 * slot + (slot - bar_w) / 2;
+        fill_rect(buffer, width, x, y + 6 * s + inner_h - h, bar_w, h, color);
+        // Hart index label centered under its bar; skip labels
+        // that would collide when there are many harts.
+        let label = i.to_string();
+        let label_w = text_width(&label) * s;
+        if slot >= label_w + 2 * s || i % 8 == 0 {
+            draw_text(
+                buffer,
+                width,
+                frame_x + 6 * s + i as i64 * slot + (slot - label_w) / 2,
+                y + frame_h + 2 * s,
+                scale,
+                &label,
+                muted,
+                0,
+                width as i64,
+            );
+        }
+    }
+    let _ = height;
+}
+
 fn draw_one(
     window: &Window,
     surface: &mut softbuffer::Surface<Arc<Window>, Arc<Window>>,
     frame: Option<&(u64, u32, u32, Vec<u8>)>,
     index: usize,
+    status: Option<&StatusData>,
 ) -> Result<(), String> {
     let size = window.inner_size();
     let (Some(x), Some(y)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
@@ -339,20 +842,36 @@ fn draw_one(
     // not whatever the window buffer happened to contain.
     let Some((_, frame_width, frame_height, pixels)) = frame else {
         b.fill(0);
+        if let Some(parts) = status {
+            let bar = status_bar_height(window);
+            draw_status_bar(
+                &mut b,
+                size.width,
+                size.height.saturating_sub(bar),
+                bar,
+                parts,
+            );
+        }
         return b.present().map_err(|e| e.to_string());
     };
-    let display_height = size
-        .height
-        .saturating_sub(if index == 0 { STATUS_BAR_HEIGHT } else { 0 });
+    let display_height = size.height.saturating_sub(if index == 0 {
+        status_bar_height(window)
+    } else {
+        0
+    });
     if display_height == 0 {
         return Ok(());
     }
-    // Rows below the guest frame belong to the status bar child
-    // window; paint them black so any part it does not cover is
-    // not leftover white buffer.
-    let guest_rows = display_height as usize * size.width as usize;
-    if guest_rows < b.len() {
-        b[guest_rows..].fill(0);
+    // Rows below the guest frame are the custom-drawn status
+    // bar on display 0.
+    if let Some(parts) = status {
+        draw_status_bar(
+            &mut b,
+            size.width,
+            display_height,
+            size.height - display_height,
+            parts,
+        );
     }
     if size.width == *frame_width && display_height == *frame_height {
         // Native size: straight copy, no per-pixel scaling math.
@@ -396,6 +915,123 @@ fn locked_webview(html: &str) -> wry::WebViewBuilder<'_> {
              addEventListener('drop',e=>e.preventDefault());\
              addEventListener('dragover',e=>e.preventDefault());",
         )
+}
+
+/// Height of one hart bar, as a whole percent. Under a speed
+/// limit the bar shows how much of the limit the hart is using
+/// (its MIPS over the per-hart limit), so a hart spinning at
+/// the limit fills the bar even though its execution-time share
+/// is small; unlimited, it shows the busy percent (runnable
+/// share: executing plus speed-limit wait, excluding WFI).
+fn hart_bar_percent(ips: f64, limit_ips: u64, busy_percent: f64) -> u8 {
+    let percent = if limit_ips > 0 {
+        ips / limit_ips as f64 * 100.0
+    } else {
+        busy_percent
+    };
+    percent.clamp(0.0, 100.0).round() as u8
+}
+
+/// Build the status bar data from the shared worker snapshot.
+/// Called by the event loop and by a publisher thread: on
+/// Windows, dragging or resizing a window (or opening a menu)
+/// enters a modal loop that blocks the winit event loop, so
+/// status publishing must not depend on about_to_wait or the
+/// MIPS/bars would freeze for the whole drag even though the
+/// machine and render threads keep running.
+fn build_status(
+    cpu_state: &Mutex<Option<(CpuSnapshot, usize, State, kazupc::MachineMetrics)>>,
+    actual_ips: &AtomicU64,
+    running_state: &AtomicBool,
+    fps: &AtomicU64,
+    mouse: &Mouse,
+) -> StatusData {
+    // MIPS, busy percent and per-hart bars come from the
+    // worker's machine metrics snapshot so they describe the
+    // same sample interval.
+    let (mips, limit_mips, busy, hart_bars) = match &*cpu_state.lock().unwrap() {
+        Some((_, _, _, metrics)) => (
+            metrics.total_mips(),
+            // The speed limit is per hart, so the machine-wide
+            // ceiling shown next to total MIPS is the per-hart
+            // limit times the hart count (the sum of the
+            // per-hart limits). Zero on any hart means unlimited.
+            if !metrics.harts.is_empty() && metrics.harts.iter().all(|h| h.limit_ips > 0) {
+                Some(metrics.harts.iter().map(|h| h.limit_ips).sum::<u64>() as f64 / 1_000_000.0)
+            } else {
+                None
+            },
+            metrics.max_busy_percent,
+            metrics
+                .harts
+                .iter()
+                .map(|h| hart_bar_percent(h.ips, h.limit_ips, h.busy_percent))
+                .collect(),
+        ),
+        None => (
+            actual_ips.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+            None,
+            0.0,
+            Vec::new(),
+        ),
+    };
+    StatusData {
+        running: running_state.load(Ordering::Acquire),
+        cpu_text: match limit_mips {
+            Some(limit) => format!(
+                "{} / {} MIPS  busy {:.1}%  {} fps",
+                fmt_mips(mips),
+                fmt_mips(limit),
+                busy,
+                fps.load(Ordering::Relaxed)
+            ),
+            None => format!(
+                "{} MIPS  busy {:.1}%  {} fps",
+                fmt_mips(mips),
+                busy,
+                fps.load(Ordering::Relaxed)
+            ),
+        },
+        mouse_text: if mouse.captured() {
+            "Captured".to_string()
+        } else if mouse.relative_mode() {
+            "Click to capture".to_string()
+        } else {
+            "Absolute".to_string()
+        },
+        hart_bars,
+    }
+}
+
+/// Publish status data for the render thread; wake it on change.
+fn publish_status(shared: &Mutex<StatusData>, frames: &SharedFrames, data: StatusData) {
+    let mut guard = shared.lock().unwrap();
+    if *guard != data {
+        *guard = data;
+        drop(guard);
+        frames.1.notify_all();
+    }
+}
+
+/// Summary lines for the Resources window.
+fn resources_lines(
+    data: &StatusData,
+    displays: &[kazupc::DisplayInfo],
+    ram_mb: u64,
+    fps: u64,
+) -> Vec<String> {
+    let (video_w, video_h) = displays.first().map_or((0, 0), |d| (d.width, d.height));
+    vec![
+        format!("CPU    {}", data.cpu_text),
+        format!("RAM    {} MiB", ram_mb),
+        format!("Video  {}x{}  {} fps", video_w, video_h, fps),
+        format!(
+            "Audio  s{} stereo {} kHz  {} frames",
+            kazupc::AUDIO_BITS_PER_SAMPLE,
+            kazupc::AUDIO_SAMPLE_RATE / 1000,
+            kazupc::AUDIO_BUFFER_FRAMES
+        ),
+    ]
 }
 
 impl App {
@@ -582,12 +1218,22 @@ impl App {
         // loop blocks the winit event loop while a menu is open, and
         // the guest screen must keep updating through it.
         let frames = self.frames.clone();
+        let status_text = self.status_text.clone();
         let frame_epoch = self.frame_epoch.clone();
         let fps = self.fps.clone();
         let shutdown = self.shutdown.clone();
         std::thread::spawn(move || {
             let mut drawn: Vec<Option<u64>> = vec![None; windows.len()];
-            let mut frame_dims: Vec<Option<(u32, u32)>> = vec![None; windows.len()];
+            let mut drawn_status: Option<StatusData> = None;
+            let mut drawn_size: Vec<Option<(u32, u32)>> = vec![None; windows.len()];
+            // Last resize request per display: (frame dims it was
+            // for, requested size, inner size when requested, when
+            // requested). The native menu bar can eat part of a
+            // requested inner height on Windows, so the settled
+            // size is measured and the error fed back into the
+            // next request instead of assuming a menu height.
+            let mut resize_request: Vec<Option<((u32, u32), (u32, u32), (u32, u32), Instant)>> =
+                vec![None; windows.len()];
             let mut fps_count = 0u64;
             let mut fps_since = Instant::now();
             let mut seen_epoch = frame_epoch.load(Ordering::Acquire);
@@ -605,60 +1251,147 @@ impl App {
                 if epoch != seen_epoch {
                     seen_epoch = epoch;
                     drawn = vec![None; windows.len()];
-                    frame_dims = vec![None; windows.len()];
+                    drawn_status = None;
+                    drawn_size = vec![None; windows.len()];
+                    resize_request = vec![None; windows.len()];
                 }
+                let status = status_text.lock().unwrap().clone();
+                let status_changed = drawn_status.as_ref() != Some(&status);
                 let guard = lock.lock().unwrap();
                 let snapshot: Vec<Option<(u64, u32, u32, Vec<u8>)>> = guard
                     .iter()
                     .enumerate()
                     .map(|(index, f)| {
+                        // Redraw the same generation when the window
+                        // size changed since it was drawn (mode-set
+                        // resize settling, DPI change, config
+                        // reload): otherwise a static guest screen
+                        // stays scaled to the old window size.
+                        let inner = windows[index].inner_size();
                         f.as_ref()
-                            .filter(|f| drawn[index] != Some(f.generation))
+                            .filter(|f| {
+                                let status = if index == 0 {
+                                    status_bar_height(&windows[index])
+                                } else {
+                                    0
+                                };
+                                drawn[index] != Some(f.generation)
+                                    || drawn_size[index] != Some((inner.width, inner.height))
+                                    || (index == 0 && status_changed)
+                                    // Inner size still off the exact
+                                    // guest-plus-status size: keep
+                                    // passing so the resize feedback
+                                    // below can correct it even on a
+                                    // static frame.
+                                    || inner.width != f.width
+                                    || inner.height != f.height + status
+                            })
                             .map(|f| (f.generation, f.width, f.height, f.pixels.clone()))
                     })
                     .collect();
                 drop(guard);
                 for (index, frame) in snapshot.iter().enumerate() {
-                    if let Some((generation, _, _, _)) = frame {
-                        if drawn[index] == Some(*generation) {
-                            continue;
-                        }
-                    } else if drawn[index].is_some() {
+                    if frame.is_none() && drawn[index].is_some() {
                         // Unchanged frame already on screen; drawing
                         // the None case would fill it black.
                         continue;
                     }
+                    // A frame in the snapshot is either a new
+                    // generation or the drawn generation at a new
+                    // window size (the snapshot filter decided);
+                    // both must draw. Skipping the latter left a
+                    // static screen (firmware after reset, an idle
+                    // guest) scaled to the pre-resize window size
+                    // forever, because no new frame ever arrives
+                    // to replace it.
+                    let is_new_generation = frame
+                        .as_ref()
+                        .is_some_and(|(generation, _, _, _)| drawn[index] != Some(*generation));
+                    // Size the frame is about to be drawn at; if
+                    // the resize requested below lands during the
+                    // draw, the next pass sees a different size
+                    // and redraws instead of trusting this one.
+                    let inner_before = windows[index].inner_size();
                     // Guest mode set: follow the frame size with
                     // the host window (display 0 keeps room for
                     // the status bar, as at creation).
                     if let Some((_, width, height, _)) = frame {
-                        if frame_dims[index] != Some((*width, *height)) {
-                            // The menu bar eats MENU_BAR_HEIGHT of
-                            // the requested inner height on Windows,
-                            // so the settled client height is the
-                            // frame plus the status bar only. Skip
-                            // the request when already settled:
-                            // re-requesting the compensated size
-                            // grows the window by the menu height.
-                            let status = if index == 0 { STATUS_BAR_HEIGHT } else { 0 };
-                            let inner = windows[index].inner_size();
-                            if inner.width != *width || inner.height != height + status {
-                                let bar = if index == 0 {
-                                    STATUS_BAR_HEIGHT + MENU_BAR_HEIGHT
-                                } else {
-                                    0
-                                };
-                                let _ = windows[index].request_inner_size(
-                                    winit::dpi::PhysicalSize::new(*width, height + bar),
+                        // Desired inner size is exactly the
+                        // frame plus the custom status bar. The
+                        // native menu bar may eat part of a
+                        // requested inner height on Windows, so
+                        // request the exact size first, measure
+                        // where it settles, and feed the error
+                        // back into the next request; no menu
+                        // height is assumed anywhere.
+                        let status = if index == 0 {
+                            status_bar_height(&windows[index])
+                        } else {
+                            0
+                        };
+                        let desired = (*width, height + status);
+                        let inner = windows[index].inner_size();
+                        let inner = (inner.width, inner.height);
+                        if inner != desired {
+                            let request = match resize_request[index] {
+                                Some((dims, arg, inner_at_request, requested_at))
+                                    if dims == (*width, *height) =>
+                                {
+                                    // Already requested for this
+                                    // mode: correct once the request
+                                    // has settled, either because
+                                    // the window moved or because
+                                    // enough time passed with no
+                                    // movement (the request landed
+                                    // exactly where the window
+                                    // already was, e.g. the menu
+                                    // ate the difference). Cap the
+                                    // correction so a window that
+                                    // cannot reach the desired size
+                                    // is not chased forever.
+                                    (inner != inner_at_request
+                                        || requested_at.elapsed() >= Duration::from_millis(50))
+                                    .then(|| {
+                                        (
+                                            (i64::from(arg.0)
+                                                - (i64::from(inner.0) - i64::from(desired.0)))
+                                            .clamp(1, i64::from(desired.0) + 128)
+                                                as u32,
+                                            (i64::from(arg.1)
+                                                - (i64::from(inner.1) - i64::from(desired.1)))
+                                            .clamp(1, i64::from(desired.1) + 128)
+                                                as u32,
+                                        )
+                                    })
+                                }
+                                _ => Some(desired),
+                            };
+                            if let Some(request) = request {
+                                let already = matches!(
+                                    resize_request[index],
+                                    Some((dims, arg, _, _))
+                                        if dims == (*width, *height) && arg == request
                                 );
+                                if !already {
+                                    let _ = windows[index].request_inner_size(
+                                        winit::dpi::PhysicalSize::new(request.0, request.1),
+                                    );
+                                    resize_request[index] =
+                                        Some(((*width, *height), request, inner, Instant::now()));
+                                }
                             }
                         }
-                        frame_dims[index] = Some((*width, *height));
                     }
-                    if draw_one(&windows[index], &mut surfaces[index], frame.as_ref(), index)
-                        .is_ok()
+                    if draw_one(
+                        &windows[index],
+                        &mut surfaces[index],
+                        frame.as_ref(),
+                        index,
+                        (index == 0).then_some(&status),
+                    )
+                    .is_ok()
                         && index == 0
-                        && frame.is_some()
+                        && is_new_generation
                     {
                         fps_count += 1;
                         if fps_since.elapsed() >= Duration::from_secs(1) {
@@ -669,6 +1402,10 @@ impl App {
                     }
                     if let Some(frame) = frame {
                         drawn[index] = Some(frame.0);
+                        drawn_size[index] = Some((inner_before.width, inner_before.height));
+                    }
+                    if index == 0 {
+                        drawn_status = Some(status.clone());
                     }
                 }
             }
@@ -680,104 +1417,97 @@ impl App {
         el.exit();
     }
 
-    /// Pin the status bar to the bottom of display 0's client
-    /// area. Position comes from the real client rect, not winit's
-    /// inner size: the menu bar makes the two disagree by
-    /// MENU_BAR_HEIGHT, which pushed the bar partly below the
-    /// client area and clipped its text. Only moves the bar when
-    /// it is actually out of place.
-    #[cfg(windows)]
-    fn sync_status_bar(&self) {
-        let Some(bar) = self.status_bar else {
-            return;
-        };
-        // SAFETY: bar is the live status bar child window; its
-        // parent is the live display 0 window.
-        unsafe {
-            use windows_sys::Win32::{
-                Foundation::{HWND, POINT, RECT},
-                Graphics::Gdi::ClientToScreen,
-                UI::WindowsAndMessaging::{GetClientRect, GetParent, GetWindowRect, MoveWindow},
-            };
-            let bar = bar as HWND;
-            let parent = GetParent(bar);
-            if parent.is_null() {
-                return;
-            }
-            let mut client = RECT::default();
-            GetClientRect(parent, &mut client);
-            let width = client.right - client.left;
-            let top = client.bottom - STATUS_BAR_HEIGHT as i32;
-            let mut origin = POINT {
-                x: client.left,
-                y: top,
-            };
-            ClientToScreen(parent, &mut origin);
-            let mut current = RECT::default();
-            GetWindowRect(bar, &mut current);
-            if current.left != origin.x
-                || current.top != origin.y
-                || current.right - current.left != width
-                || current.bottom - current.top != STATUS_BAR_HEIGHT as i32
-            {
-                MoveWindow(bar, 0, top, width, STATUS_BAR_HEIGHT as i32, 1);
-            }
-        }
+    /// Publish the status bar data for the render thread to
+    /// paint below the guest frame; wake it only on change.
+    /// A publisher thread does the same on a timer so the bar
+    /// stays live while the Windows modal move/resize/menu
+    /// loop blocks this event loop.
+    fn update_status(&mut self) {
+        let data = build_status(
+            &self.cpu_state,
+            &self.actual_ips,
+            &self.running_state,
+            &self.fps,
+            &self.mouse,
+        );
+        publish_status(&self.status_text, &self.frames, data);
     }
 
-    #[cfg(windows)]
-    fn update_status(&mut self) {
-        let Some(bar) = self.status_bar else {
+    /// Open the compact Resources window, or focus it if it is
+    /// already open (single instance; never a second window).
+    /// Custom-drawn with winit and softbuffer, separate from
+    /// the CPU State WebView. Painting runs on its own thread
+    /// so it keeps updating during the Windows modal
+    /// move/resize/menu loop, which blocks the event loop.
+    fn open_resources(&mut self, el: &ActiveEventLoop) {
+        if let Some((window, _)) = &self.resources {
+            window.focus_window();
             return;
-        };
-        let actual = self.actual_ips.load(Ordering::Relaxed) as f64 / 1_000_000.0;
-        let cpu = if self.speed == 0 {
-            format!(
-                "CPU: {} MIPS total (unlimited per hart)  {} fps (present {})",
-                fmt_mips(actual),
-                self.fps.load(Ordering::Relaxed),
-                self.present_fps.load(Ordering::Relaxed)
-            )
-        } else {
-            format!(
-                "CPU: {} MIPS total ({} MIPS/hart)  {} fps (present {})",
-                fmt_mips(actual),
-                fmt_mips(self.speed as f64 / 1_000_000.0),
-                self.fps.load(Ordering::Relaxed),
-                self.present_fps.load(Ordering::Relaxed)
-            )
-        };
-        let mouse = if self.grabbed {
-            "Mouse: Captured (Ctrl+Alt+G to release)"
-        } else if self.mouse.relative_mode() {
-            "Mouse: Click to capture"
-        } else {
-            "Mouse: Absolute"
-        };
-        let parts = [
-            if self.running_state.load(Ordering::Acquire) {
-                "Running".to_string()
-            } else {
-                "Paused".to_string()
-            },
-            cpu,
-            mouse.to_string(),
-        ];
-        for (i, text) in parts.into_iter().enumerate() {
-            if self.status_text[i] != text {
-                let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
-                // SAFETY: bar is the live status bar child window and wide is
-                // a null-terminated UTF-16 string valid for the call.
-                unsafe {
-                    windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
-                        bar as windows_sys::Win32::Foundation::HWND,
-                        windows_sys::Win32::UI::Controls::SB_SETTEXTW,
-                        i,
-                        wide.as_ptr() as isize,
-                    );
-                }
-                self.status_text[i] = text;
+        }
+        self.uncapture();
+        let result = (|| -> Result<_, String> {
+            let window = Arc::new(
+                el.create_window(
+                    Window::default_attributes()
+                        .with_title("Resources")
+                        .with_resizable(false)
+                        .with_enabled_buttons(
+                            winit::window::WindowButtons::CLOSE
+                                | winit::window::WindowButtons::MINIMIZE,
+                        )
+                        .with_inner_size(winit::dpi::LogicalSize::new(400, 270)),
+                )
+                .map_err(|e| e.to_string())?,
+            );
+            let context = softbuffer::Context::new(window.clone()).map_err(|e| e.to_string())?;
+            let surface =
+                softbuffer::Surface::new(&context, window.clone()).map_err(|e| e.to_string())?;
+            Ok((window, surface))
+        })();
+        match result {
+            Ok((window, mut surface)) => {
+                let stop = Arc::new(AtomicBool::new(false));
+                let painter_stop = stop.clone();
+                let painter_window = window.clone();
+                let status_text = self.status_text.clone();
+                let displays = self.displays_shared.clone();
+                let ram_mb = self.ram_mb.clone();
+                let fps = self.fps.clone();
+                std::thread::spawn(move || {
+                    while !painter_stop.load(Ordering::Acquire) {
+                        let data = status_text.lock().unwrap().clone();
+                        let lines = resources_lines(
+                            &data,
+                            &displays.lock().unwrap(),
+                            ram_mb.load(Ordering::Relaxed),
+                            fps.load(Ordering::Relaxed),
+                        );
+                        let size = painter_window.inner_size();
+                        if let (Some(x), Some(y)) =
+                            (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
+                        {
+                            if surface.resize(x, y).is_ok() {
+                                let scale =
+                                    (painter_window.scale_factor().round().max(1.0)) as usize;
+                                if let Ok(mut buffer) = surface.buffer_mut() {
+                                    draw_resources(
+                                        &mut buffer,
+                                        size.width,
+                                        size.height,
+                                        scale,
+                                        &lines,
+                                        &data.hart_bars,
+                                    );
+                                    let _ = buffer.present();
+                                }
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                });
+                self.resources = Some((window, stop));
             }
+            Err(e) => tinyfiledialogs::message_box_ok("Resources", &e, MessageBoxIcon::Error),
         }
     }
 }
@@ -808,12 +1538,7 @@ impl ApplicationHandler for App {
                             )
                             .with_inner_size(winit::dpi::PhysicalSize::new(
                                 width,
-                                height
-                                    + if index == 0 {
-                                        STATUS_BAR_HEIGHT + MENU_BAR_HEIGHT
-                                    } else {
-                                        0
-                                    },
+                                height + if index == 0 { STATUS_BAR_HEIGHT } else { 0 },
                             )),
                     )
                     .map_err(|e| e.to_string())?,
@@ -831,6 +1556,19 @@ impl ApplicationHandler for App {
             #[cfg(target_os = "windows")]
             {
                 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                // The creation size used the unscaled status
+                // height; request the exact guest-plus-status
+                // inner size now that the window's DPI is known.
+                // Attaching the menu below may shrink the client
+                // area; the render thread measures the settled
+                // size and corrects the request, so no menu
+                // height is assumed here either.
+                if let Some(display) = self.displays.first() {
+                    let _ = w.request_inner_size(winit::dpi::PhysicalSize::new(
+                        display.width,
+                        display.height + status_bar_height(&w),
+                    ));
+                }
                 let handle = w.window_handle().map_err(|e| e.to_string())?;
                 let RawWindowHandle::Win32(h) = handle.as_raw() else {
                     return Err("Win32 window handle required".into());
@@ -860,51 +1598,6 @@ impl ApplicationHandler for App {
                 unsafe { menu.init_for_hwnd(h.hwnd.get()) }.map_err(|e| e.to_string())?;
                 self.menu = Some(menu);
                 self.running_item = Some(running);
-                // SAFETY: h.hwnd belongs to the live Win32 window retained by App.
-                unsafe {
-                    use windows_sys::Win32::{
-                        Foundation::{HWND, RECT},
-                        UI::{
-                            Controls::{
-                                ICC_BAR_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
-                                SB_SETPARTS, STATUSCLASSNAMEW,
-                            },
-                            WindowsAndMessaging::{
-                                CreateWindowExW, GWLP_HINSTANCE, GetClientRect, GetWindowLongPtrW,
-                                SendMessageW, WS_CHILD, WS_VISIBLE,
-                            },
-                        },
-                    };
-                    let parent = h.hwnd.get() as HWND;
-                    let icc = INITCOMMONCONTROLSEX {
-                        dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-                        dwICC: ICC_BAR_CLASSES,
-                    };
-                    InitCommonControlsEx(&icc);
-                    let mut rect = RECT::default();
-                    GetClientRect(parent, &mut rect);
-                    let bar = CreateWindowExW(
-                        0,
-                        STATUSCLASSNAMEW,
-                        std::ptr::null(),
-                        WS_CHILD | WS_VISIBLE,
-                        0,
-                        rect.bottom - STATUS_BAR_HEIGHT as i32,
-                        rect.right,
-                        STATUS_BAR_HEIGHT as i32,
-                        parent,
-                        std::ptr::null_mut(),
-                        GetWindowLongPtrW(parent, GWLP_HINSTANCE)
-                            as windows_sys::Win32::Foundation::HINSTANCE,
-                        std::ptr::null(),
-                    );
-                    if bar.is_null() {
-                        return Err("Failed to create status bar".into());
-                    }
-                    let widths: [i32; 3] = [90, 360, -1];
-                    SendMessageW(bar, SB_SETPARTS, widths.len(), widths.as_ptr() as isize);
-                    self.status_bar = Some(bar as isize);
-                }
             }
             self.start_render_thread(render_windows, surfaces);
             Ok(())
@@ -929,6 +1622,25 @@ impl ApplicationHandler for App {
             }
             return;
         }
+        if self.resources.as_ref().is_some_and(|(w, _)| w.id() == id) {
+            if matches!(event, WindowEvent::CloseRequested) {
+                if let Some((_, stop)) = self.resources.take() {
+                    stop.store(true, Ordering::Release);
+                }
+            } else if matches!(event, WindowEvent::Resized(_)) {
+                // Fixed-size window: the maximize button is
+                // disabled, but undo a maximize arriving through
+                // a keyboard shortcut or title-bar double click.
+                if let Some((window, _)) = &self.resources {
+                    if window.is_maximized() {
+                        window.set_maximized(false);
+                    }
+                }
+            }
+            // Resize/redraw/scale changes are picked up by the
+            // painter thread on its next pass.
+            return;
+        }
         let Some(index) = self
             .windows
             .iter()
@@ -939,14 +1651,8 @@ impl ApplicationHandler for App {
         self.sync_mouse();
         match event {
             WindowEvent::Resized(_size) => {
-                // Only display 0 owns the status bar. The hidden
-                // preallocated display windows also report Resized
-                // at startup; honoring those moved the bar up by
-                // the status height and left a white strip below.
-                #[cfg(windows)]
-                if index == 0 {
-                    self.sync_status_bar();
-                }
+                // The render thread notices the new inner size
+                // and redraws the frame and status bar at it.
             }
             WindowEvent::CloseRequested => self.menu_event("machine.exit", el),
             WindowEvent::RedrawRequested => {
@@ -955,7 +1661,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 if let (Some(w), Some(display)) = (&self.windows[index], self.displays.get(index)) {
-                    let bar = if index == 0 { STATUS_BAR_HEIGHT } else { 0 };
+                    let bar = if index == 0 { status_bar_height(w) } else { 0 };
                     let s = w.inner_size();
                     // Scale by the current guest mode (the latest
                     // scanned-out frame), not the configured
@@ -973,6 +1679,16 @@ impl ApplicationHandler for App {
                         .get(index)
                         .and_then(|f| f.as_ref())
                         .map_or((display.width, display.height), |f| (f.width, f.height));
+                    self.over_status_bar =
+                        index == 0 && position.y >= f64::from(s.height.saturating_sub(bar));
+                    self.over_hart_bars = false;
+                    if self.over_status_bar {
+                        let scale = (bar / STATUS_BAR_HEIGHT).max(1);
+                        let hart_count = self.status_text.lock().unwrap().hart_bars.len();
+                        let (bars_x, bars_w) = hart_bars_frame(s.width, scale, hart_count);
+                        self.over_hart_bars = position.x >= f64::from(bars_x)
+                            && position.x < f64::from(bars_x + bars_w);
+                    }
                     if let Some((x, y)) = map_cursor(
                         position.x,
                         position.y,
@@ -987,6 +1703,17 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if state == ElementState::Pressed
+                    && button == MouseButton::Left
+                    && self.over_hart_bars
+                    && !self.grabbed
+                {
+                    self.open_resources(el);
+                    return;
+                }
+                if state == ElementState::Pressed && self.over_status_bar && !self.grabbed {
+                    return;
+                }
                 if self.mouse.relative_mode() && !self.grabbed {
                     if state == ElementState::Pressed {
                         self.capture();
@@ -1071,17 +1798,19 @@ impl ApplicationHandler for App {
                     let display = self.displays.get(index);
                     window.set_visible(display.is_some());
                     if let Some(display) = display {
-                        let status = if index == 0 { STATUS_BAR_HEIGHT } else { 0 };
+                        let status = if index == 0 {
+                            status_bar_height(window)
+                        } else {
+                            0
+                        };
                         let inner = window.inner_size();
                         if inner.width != display.width || inner.height != display.height + status {
-                            let bar = if index == 0 {
-                                STATUS_BAR_HEIGHT + MENU_BAR_HEIGHT
-                            } else {
-                                0
-                            };
+                            // Exact guest-plus-status size; the
+                            // render thread feeds back any menu
+                            // shrinkage it measures.
                             let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(
                                 display.width,
-                                display.height + bar,
+                                display.height + status,
                             ));
                         }
                     }
@@ -1104,9 +1833,6 @@ impl ApplicationHandler for App {
             item.set_checked(self.running_state.load(Ordering::Acquire));
         }
         self.disks.sync_labels();
-        #[cfg(windows)]
-        self.sync_status_bar();
-        #[cfg(windows)]
         self.update_status();
         #[cfg(windows)]
         {
@@ -1233,6 +1959,7 @@ struct SharedDevices {
     frame_epoch: Arc<AtomicU64>,
     displays: Arc<Mutex<Vec<kazupc::DisplayInfo>>>,
     speed: Arc<AtomicU64>,
+    ram_mb: Arc<AtomicU64>,
     reset_flag: Arc<AtomicBool>,
     frame_proxy: EventLoopProxy<()>,
 }
@@ -1284,6 +2011,7 @@ fn build_machine(
         reset_flag.store(true, Ordering::Release);
     });
     cpu.set_speed(config.speed);
+    shared.ram_mb.store(config.ram_mb, Ordering::Relaxed);
     shared
         .metrics
         .ram
@@ -1548,6 +2276,7 @@ fn main() -> Result<(), String> {
         frame_epoch: frame_epoch.clone(),
         displays: displays_shared.clone(),
         speed: speed_shared.clone(),
+        ram_mb: Arc::new(AtomicU64::new(config.ram_mb)),
         reset_flag: Arc::new(AtomicBool::new(false)),
         frame_proxy,
     };
@@ -1560,6 +2289,7 @@ fn main() -> Result<(), String> {
     let present_fps = Arc::new(AtomicU64::new(0));
     let worker_present_fps = present_fps.clone();
     let worker_shutdown = shutdown.clone();
+    let app_ram_mb = shared.ram_mb.clone();
     let worker = std::thread::spawn(move || -> Result<(), String> {
         let mut current = config;
         let slots = resolve_slots(&current, &cli.disks)?;
@@ -1630,7 +2360,7 @@ fn main() -> Result<(), String> {
             if sample.elapsed() >= Duration::from_millis(500) {
                 let metrics = cpu.machine_metrics();
                 shared.metrics.busy.store(
-                    (metrics.average_busy_percent * 100.0).min(10000.0) as u64,
+                    (metrics.max_busy_percent * 100.0).min(10000.0) as u64,
                     Ordering::Relaxed,
                 );
                 let steps = cpu.total_steps();
@@ -1675,6 +2405,30 @@ fn main() -> Result<(), String> {
                 .map_err(|_| "CPU worker panicked".to_string())?;
         }
     };
+    // Status publisher thread: keeps the status bar (and the
+    // Resources window, which reads the same data) live while
+    // the Windows modal move/resize/menu loop blocks the winit
+    // event loop. The machine worker and render thread already
+    // run independently of the event loop for the same reason.
+    let status_text = Arc::new(Mutex::new(StatusData::default()));
+    let app_fps = Arc::new(AtomicU64::new(0));
+    {
+        let status_text = status_text.clone();
+        let frames = frames.clone();
+        let cpu_state = cpu_state.clone();
+        let actual_ips = actual_ips.clone();
+        let running_state = running_state.clone();
+        let fps = app_fps.clone();
+        let mouse = mouse.clone();
+        let shutdown = shutdown.clone();
+        std::thread::spawn(move || {
+            while !shutdown.load(Ordering::Acquire) {
+                let data = build_status(&cpu_state, &actual_ips, &running_state, &fps, &mouse);
+                publish_status(&status_text, &frames, data);
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+    }
     let mut app = App {
         menu: None,
         speed,
@@ -1688,10 +2442,9 @@ fn main() -> Result<(), String> {
         crash_report,
         #[cfg(windows)]
         crash_shown: None,
-        #[cfg(windows)]
-        status_bar: None,
-        #[cfg(windows)]
-        status_text: Default::default(),
+        status_text,
+        resources: None,
+        ram_mb: app_ram_mb,
         actual_ips,
         running_item: None,
         running_state,
@@ -1699,7 +2452,7 @@ fn main() -> Result<(), String> {
         disks: HostDiskUi::new(disks),
         worker_error,
         windows: vec![None; MAX_DISPLAYS],
-        fps: Arc::new(AtomicU64::new(0)),
+        fps: app_fps,
         present_fps,
         shutdown: shutdown.clone(),
         displays,
@@ -1714,6 +2467,8 @@ fn main() -> Result<(), String> {
         next: Instant::now(),
         focused: false,
         grabbed: false,
+        over_status_bar: false,
+        over_hart_bars: false,
         last_relative: false,
         modifiers: Default::default(),
         suppress_g: false,

@@ -91,7 +91,7 @@ size = 60
 [[device]]
 id = "metrics"
 name = "KazuPC Metrics"
-description = "Virtual CPU usage and installed RAM size"
+description = "Virtual CPU busy percent and installed RAM size"
 uuid = "42f28ec9-6b15-52b9-baab-9f0248add3d8"
 class = 7
 size = 16
@@ -206,7 +206,7 @@ source_lo = 52
 source_hi = 56
 
 [registers.metrics]
-usage = 0
+busy = 0
 ram_bytes = 8
 
 [registers.rtc]

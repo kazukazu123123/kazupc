@@ -112,13 +112,27 @@ impl SpeedLimiter {
             self.reserved = batch;
             return LimiterDecision::Run(batch);
         }
-        if interrupt {
+        if interrupt && self.tokens >= 0 {
+            // One small batch may go into debt so a pending
+            // interrupt is not delayed, but the debt is bounded:
+            // while tokens are negative, further interrupt
+            // batches wait for refill like any other work.
+            // Otherwise a level-triggered interrupt that stays
+            // pending would bypass the limit entirely, 16
+            // instructions per call with no pacing.
             let batch = minimum.min(16).max(1);
             self.tokens -= batch as i128 * MICRO;
             self.reserved = batch;
             return LimiterDecision::Run(batch);
         }
-        let missing_micro = minimum as i128 * MICRO - self.tokens;
+        // An interrupt batch only needs the debt repaid to zero;
+        // ordinary work waits for a full minimum batch.
+        let target_micro = if interrupt {
+            0
+        } else {
+            minimum as i128 * MICRO
+        };
+        let missing_micro = target_micro - self.tokens;
         // missing instructions / limit, in nanoseconds, rounded up.
         let wait_ns = (missing_micro * 1_000 + limit as i128 - 1) / limit as i128;
         LimiterDecision::Wait(Duration::from_nanos(wait_ns.max(1) as u64))
@@ -138,21 +152,32 @@ impl SpeedLimiter {
 
 /// Per-hart performance snapshot. Rates are measured over the
 /// interval since the previous snapshot of the same hart (the
-/// machine snapshot samples every hart at one instant).
+/// machine snapshot samples every hart at one instant), with a
+/// minimum sample interval: snapshots taken sooner than that
+/// return the previous rates (with current cumulative counters
+/// and state) instead of dividing a burst-sized instruction
+/// delta by a near-zero interval.
 ///
+/// `usage_percent` is the virtual CPU usage: time actually
+/// spent executing guest instructions over the wall-clock
+/// interval, excluding WFI waits and speed-limit waits. A
+/// guest spinning under a low limit therefore shows low usage
+/// even though it is continuously runnable; an unlimited guest
+/// that never waits approaches 100%.
 /// `busy_percent` counts time the guest was runnable: executing
-/// plus waiting only because of the speed limit. That keeps a
-/// continuously runnable guest near 100% even at a low limit.
-/// `wfi_percent` and `throttle_percent` are the WFI-wait and
-/// speed-limit-wait shares of the same wall-clock interval, so
-/// busy + wfi may exceed 100 only by the throttle share already
-/// included in busy; busy - throttle + wfi is at most 100.
+/// plus waiting only because of the speed limit (usage plus
+/// throttle), so a continuously runnable guest stays near
+/// 100% even at a low limit. `wfi_percent` and
+/// `throttle_percent` are the WFI-wait and speed-limit-wait
+/// shares of the same interval, so usage + throttle + wfi is
+/// at most 100 (apart from measurement boundaries).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HartMetrics {
     pub hart_id: u32,
     pub state: CoreState,
     pub instructions: u64,
     pub ips: f64,
+    pub usage_percent: f64,
     pub busy_percent: f64,
     pub wfi_percent: f64,
     pub throttle_percent: f64,
@@ -171,7 +196,11 @@ impl HartMetrics {
 pub struct MachineMetrics {
     pub harts: Vec<HartMetrics>,
     pub total_ips: f64,
-    pub average_busy_percent: f64,
+    pub average_usage_percent: f64,
+    /// Busiest hart's busy percent. The displayed machine busy
+    /// figure is the maximum, not the average, so one pinned
+    /// hart is not diluted by idle siblings.
+    pub max_busy_percent: f64,
     pub running_harts: usize,
     pub waiting_harts: usize,
     pub stopped_harts: usize,
@@ -183,12 +212,25 @@ impl MachineMetrics {
     }
 }
 
+/// Shortest interval a rate snapshot is computed over. The
+/// limiter's 10 ms burst can land inside a much shorter window
+/// when two consumers sample back to back (for example the
+/// headless frontend's 500 ms usage sample and its 1 s status
+/// sample colliding), which reported tens of MIPS on a hart
+/// limited to 1 MIPS. 250 ms keeps that burst contribution
+/// negligible while staying responsive for status displays.
+const MIN_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
+
 struct Sample {
     at: Instant,
     instructions: u64,
-    busy_ns: u64,
+    exec_ns: u64,
     wfi_ns: u64,
     throttle_ns: u64,
+    /// Last computed rates, returned unchanged (apart from the
+    /// cumulative counters and state) inside the minimum
+    /// sample interval.
+    last: Option<HartMetrics>,
 }
 
 /// Counters shared between one hart's execution thread and any
@@ -200,7 +242,7 @@ pub(crate) struct HartShared {
     pub id: u32,
     limit: Arc<AtomicU64>,
     instructions: AtomicU64,
-    busy_ns: AtomicU64,
+    exec_ns: AtomicU64,
     wfi_ns: AtomicU64,
     throttle_ns: AtomicU64,
     state: AtomicU32,
@@ -216,7 +258,7 @@ impl HartShared {
             id,
             limit,
             instructions: AtomicU64::new(0),
-            busy_ns: AtomicU64::new(0),
+            exec_ns: AtomicU64::new(0),
             wfi_ns: AtomicU64::new(0),
             throttle_ns: AtomicU64::new(0),
             state: AtomicU32::new(CoreState::Parked as u32),
@@ -224,9 +266,10 @@ impl HartShared {
             sample: Mutex::new(Sample {
                 at: Instant::now(),
                 instructions: 0,
-                busy_ns: 0,
+                exec_ns: 0,
                 wfi_ns: 0,
                 throttle_ns: 0,
+                last: None,
             }),
         }
     }
@@ -253,13 +296,13 @@ impl HartShared {
         self.instructions.load(Ordering::Relaxed)
     }
 
-    pub fn record(&self, steps: usize, busy: Duration, wfi: Duration, throttle: Duration) {
+    pub fn record(&self, steps: usize, exec: Duration, wfi: Duration, throttle: Duration) {
         if steps > 0 {
             self.instructions.fetch_add(steps as u64, Ordering::Relaxed);
         }
-        if !busy.is_zero() {
-            self.busy_ns
-                .fetch_add(busy.as_nanos() as u64, Ordering::Relaxed);
+        if !exec.is_zero() {
+            self.exec_ns
+                .fetch_add(exec.as_nanos() as u64, Ordering::Relaxed);
         }
         if !wfi.is_zero() {
             self.wfi_ns
@@ -273,7 +316,7 @@ impl HartShared {
 
     pub fn reset(&self) {
         self.instructions.store(0, Ordering::Relaxed);
-        self.busy_ns.store(0, Ordering::Relaxed);
+        self.exec_ns.store(0, Ordering::Relaxed);
         self.wfi_ns.store(0, Ordering::Relaxed);
         self.throttle_ns.store(0, Ordering::Relaxed);
         self.generation.fetch_add(1, Ordering::AcqRel);
@@ -281,59 +324,69 @@ impl HartShared {
         *s = Sample {
             at: Instant::now(),
             instructions: 0,
-            busy_ns: 0,
+            exec_ns: 0,
             wfi_ns: 0,
             throttle_ns: 0,
+            last: None,
         };
     }
 
-    /// Snapshot at `now`; also returns the instruction delta and
-    /// interval so the machine can total over the same window.
-    pub fn snapshot(&self, now: Instant) -> (HartMetrics, u64, Duration) {
+    /// Snapshot at `now`. Inside the minimum sample interval
+    /// the previous rates are returned with current cumulative
+    /// counters and state, and the baseline is left untouched,
+    /// so back-to-back consumers cannot shrink each other's
+    /// window (see `MIN_SAMPLE_INTERVAL`).
+    pub fn snapshot(&self, now: Instant) -> HartMetrics {
         let instructions = self.instructions();
-        let busy_ns = self.busy_ns.load(Ordering::Relaxed);
+        let exec_ns = self.exec_ns.load(Ordering::Relaxed);
         let wfi_ns = self.wfi_ns.load(Ordering::Relaxed);
         let throttle_ns = self.throttle_ns.load(Ordering::Relaxed);
         let mut s = self.sample.lock().unwrap();
         let elapsed = now.saturating_duration_since(s.at);
-        let d_instructions = instructions.wrapping_sub(s.instructions);
-        let d_busy = busy_ns.wrapping_sub(s.busy_ns);
-        let d_wfi = wfi_ns.wrapping_sub(s.wfi_ns);
-        let d_throttle = throttle_ns.wrapping_sub(s.throttle_ns);
-        *s = Sample {
-            at: now,
-            instructions,
-            busy_ns,
-            wfi_ns,
-            throttle_ns,
-        };
-        let secs = elapsed.as_secs_f64();
-        let wall_ns = elapsed.as_nanos() as f64;
-        let pct = |ns: u64| {
-            if wall_ns > 0.0 {
-                (ns as f64 / wall_ns * 100.0).min(100.0)
-            } else {
-                0.0
-            }
-        };
-        (
-            HartMetrics {
+        if elapsed < MIN_SAMPLE_INTERVAL {
+            let mut metrics = s.last.unwrap_or(HartMetrics {
                 hart_id: self.id,
                 state: self.state(),
                 instructions,
-                ips: if secs > 0.0 {
-                    d_instructions as f64 / secs
-                } else {
-                    0.0
-                },
-                busy_percent: pct(d_busy.saturating_add(d_throttle)),
-                wfi_percent: pct(d_wfi),
-                throttle_percent: pct(d_throttle),
+                ips: 0.0,
+                usage_percent: 0.0,
+                busy_percent: 0.0,
+                wfi_percent: 0.0,
+                throttle_percent: 0.0,
                 limit_ips: self.limit(),
-            },
-            d_instructions,
-            elapsed,
-        )
+            });
+            metrics.state = self.state();
+            metrics.instructions = instructions;
+            metrics.limit_ips = self.limit();
+            return metrics;
+        }
+        let d_instructions = instructions.wrapping_sub(s.instructions);
+        let d_exec = exec_ns.wrapping_sub(s.exec_ns);
+        let d_wfi = wfi_ns.wrapping_sub(s.wfi_ns);
+        let d_throttle = throttle_ns.wrapping_sub(s.throttle_ns);
+        let secs = elapsed.as_secs_f64();
+        let wall_ns = elapsed.as_nanos() as f64;
+        let pct = |ns: u64| (ns as f64 / wall_ns * 100.0).min(100.0);
+        let metrics = HartMetrics {
+            hart_id: self.id,
+            state: self.state(),
+            instructions,
+            ips: d_instructions as f64 / secs,
+            usage_percent: pct(d_exec),
+            busy_percent: pct(d_exec.saturating_add(d_throttle)),
+            wfi_percent: pct(d_wfi),
+            throttle_percent: pct(d_throttle),
+            limit_ips: self.limit(),
+        };
+        *s = Sample {
+            at: now,
+            instructions,
+            exec_ns,
+            wfi_ns,
+            throttle_ns,
+            last: Some(metrics),
+        };
+        metrics
     }
 }
 
@@ -349,6 +402,11 @@ pub(crate) struct HartRunner {
     generation: u64,
     last_finish: Option<Instant>,
     was_waiting: bool,
+    /// Set when `begin` last returned `Wait`: the guest was
+    /// runnable from that instant until the next `begin`, so
+    /// the whole gap is throttle time however the caller
+    /// slept (or failed to sleep) in between.
+    throttle_since: Option<Instant>,
 }
 
 impl HartRunner {
@@ -360,6 +418,7 @@ impl HartRunner {
             epoch: Instant::now(),
             last_finish: None,
             was_waiting: false,
+            throttle_since: None,
         }
     }
 
@@ -370,6 +429,7 @@ impl HartRunner {
             self.limiter.reset();
             self.last_finish = None;
             self.was_waiting = false;
+            self.throttle_since = None;
         }
     }
 
@@ -385,26 +445,30 @@ impl HartRunner {
             }
             self.was_waiting = false;
         }
-        self.limiter.acquire(
+        if let Some(since) = self.throttle_since.take() {
+            self.shared
+                .record(0, Duration::ZERO, Duration::ZERO, now.duration_since(since));
+        }
+        let decision = self.limiter.acquire(
             now.duration_since(self.epoch).as_nanos() as u64,
             self.shared.limit(),
             max_steps,
             interrupt,
-        )
+        );
+        if matches!(decision, LimiterDecision::Wait(_)) {
+            self.throttle_since = Some(now);
+        }
+        decision
     }
 
     /// Record a finished batch. `waiting` means the hart entered
     /// WFI; the following idle gap is charged to WFI in `begin`.
-    pub fn finish(&mut self, steps: usize, busy: Duration, waiting: bool) {
+    pub fn finish(&mut self, steps: usize, exec: Duration, waiting: bool) {
         self.limiter.settle(steps);
         self.shared
-            .record(steps, busy, Duration::ZERO, Duration::ZERO);
+            .record(steps, exec, Duration::ZERO, Duration::ZERO);
         self.last_finish = Some(Instant::now());
         self.was_waiting = waiting;
-    }
-
-    pub fn note_throttle(&self, wait: Duration) {
-        self.shared.record(0, Duration::ZERO, Duration::ZERO, wait);
     }
 
     pub fn note_wfi(&mut self, wait: Duration) {
@@ -417,6 +481,7 @@ impl HartRunner {
         self.limiter.reset();
         self.last_finish = None;
         self.was_waiting = false;
+        self.throttle_since = None;
         self.generation = self.shared.generation.load(Ordering::Acquire);
     }
 }

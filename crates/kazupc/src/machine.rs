@@ -467,14 +467,23 @@ impl KazuPC {
             self.space
                 .write_bytes(d.info.vram_addr, &pixels, MemAttrs::DEBUG)
                 .expect("mapped VRAM");
-            if let Some((_, p, last)) = &mut d.present {
+            // The reset frame carries the present flip counter,
+            // like capture_frame: using the display's static
+            // generation here sent the frame generation backwards
+            // (and could collide with the last drawn generation),
+            // so hosts skipped the reset frame and kept scaling
+            // the guest's last mode into the restored window.
+            let generation = if let Some((_, p, last)) = &mut d.present {
                 *last = p.reset();
-            }
+                *last
+            } else {
+                d.info.generation
+            };
             d.last_capture = None;
             d.next_vsync = None;
             let frame = Frame {
                 display_id: d.info.id,
-                generation: d.info.generation,
+                generation,
                 width,
                 height,
                 pixels: vec![0; mode_len((width, height))],
@@ -511,30 +520,21 @@ impl KazuPC {
     pub fn hart_metrics(&self, id: u32) -> Option<crate::HartMetrics> {
         self.harts
             .get(id as usize)
-            .map(|hart| hart.snapshot(Instant::now()).0)
+            .map(|hart| hart.snapshot(Instant::now()))
     }
 
-    /// All-hart metrics sampled at one instant. Total IPS is the
-    /// summed instruction delta over the same interval.
+    /// All-hart metrics sampled at one instant. Total IPS is
+    /// the sum of the per-hart rates, so it always agrees with
+    /// the hart rows even when a hart returns its cached rates
+    /// inside the minimum sample interval.
     pub fn machine_metrics(&self) -> crate::MachineMetrics {
         let now = Instant::now();
-        let mut harts = Vec::with_capacity(self.harts.len());
-        let mut total_instructions = 0u64;
-        let mut interval = Duration::ZERO;
-        for hart in &self.harts {
-            let (metrics, delta, elapsed) = hart.snapshot(now);
-            total_instructions = total_instructions.saturating_add(delta);
-            interval = interval.max(elapsed);
-            harts.push(metrics);
-        }
+        let harts: Vec<_> = self.harts.iter().map(|hart| hart.snapshot(now)).collect();
         let count = harts.len().max(1) as f64;
         crate::MachineMetrics {
-            total_ips: if interval.is_zero() {
-                0.0
-            } else {
-                total_instructions as f64 / interval.as_secs_f64()
-            },
-            average_busy_percent: harts.iter().map(|h| h.busy_percent).sum::<f64>() / count,
+            total_ips: harts.iter().map(|h| h.ips).sum(),
+            average_usage_percent: harts.iter().map(|h| h.usage_percent).sum::<f64>() / count,
+            max_busy_percent: harts.iter().map(|h| h.busy_percent).fold(0.0, f64::max),
             running_harts: harts
                 .iter()
                 .filter(|h| h.state == crate::CoreState::Running)
@@ -735,6 +735,8 @@ impl KazuPC {
     /// threads under the same per-hart speed limit. When hart 0
     /// is throttled, this waits at most 10 ms (waking early on
     /// input) and may return zero; callers should loop.
+    /// `tick(0)` only services devices (including vsync flips)
+    /// and executes no guest instructions.
     pub fn tick(&mut self, max_steps: usize) -> usize {
         self.tick_inner(max_steps).0
     }
@@ -757,6 +759,13 @@ impl KazuPC {
         self.set_interrupt(8, local & 8 != 0);
         self.set_interrupt(1 << 7, timer || local & 128 != 0);
         let interrupt = input || timer || local != 0;
+        if max_steps == 0 {
+            // Device service only (above): the speed limiter
+            // would clamp a zero budget up to one instruction,
+            // which can trap and stop the machine before the
+            // next vsync flip is ever serviced.
+            return (0, self.is_waiting() && !interrupt);
+        }
         if self.is_waiting() && !interrupt {
             self.harts[0].set_state(crate::CoreState::Waiting);
             return (0, true);
@@ -767,18 +776,16 @@ impl KazuPC {
                 // Sleep in a bounded slice so host commands and
                 // interrupts stay responsive at very low limits.
                 let slice = wait.min(Duration::from_millis(10));
-                let begin = Instant::now();
-                self.input_irq.wait(slice);
-                self.hart0.note_throttle(begin.elapsed());
+                self.input_irq.wait_throttle(slice);
                 return (0, false);
             }
         };
         self.harts[0].set_state(crate::CoreState::Running);
         let begin = Instant::now();
         let result = self.cpu.run(batch);
-        let busy = begin.elapsed();
+        let exec = begin.elapsed();
         let waiting = self.cpu.is_waiting() && result.exit.is_none();
-        self.hart0.finish(result.steps, busy, waiting);
+        self.hart0.finish(result.steps, exec, waiting);
         if waiting {
             self.harts[0].set_state(crate::CoreState::Waiting);
         }
@@ -798,7 +805,7 @@ impl KazuPC {
         }
         self.steps = self.steps.saturating_add(result.steps);
         self.cycles = self.cycles.saturating_add(result.cycles);
-        self.exec_time += busy;
+        self.exec_time += exec;
         if let Some(exit) = result.exit {
             for f in &mut self.exceptions {
                 f(&exit);

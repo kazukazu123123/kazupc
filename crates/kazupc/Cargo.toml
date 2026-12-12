@@ -50,7 +50,6 @@ path = "../../tests/smp.rs"
 kccioi-ui = { path = "../kccioi-ui" }
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.101.0", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm"] }
 wry = "0.58.2"
 cpal = "0.18.2"
 

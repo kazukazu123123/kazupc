@@ -123,6 +123,17 @@ fn speed_limiter_is_deterministic_and_caps_burst() {
         LimiterDecision::Wait(wait) => assert!(wait > StdDuration::from_micros(256)),
         other => panic!("expected wait, got {other:?}"),
     }
+    // A still-pending interrupt cannot keep borrowing: while in
+    // debt it waits, and only runs again once the debt is repaid
+    // (16 instructions at 1 MIPS take 16 us to earn back).
+    assert!(matches!(
+        limiter.acquire(0, 1_000_000, 10_000, true),
+        LimiterDecision::Wait(_)
+    ));
+    assert_eq!(
+        limiter.acquire(16_000, 1_000_000, 10_000, true),
+        LimiterDecision::Run(16)
+    );
     // Unused reservation is refunded.
     let mut limiter = SpeedLimiter::new();
     assert!(matches!(
@@ -192,13 +203,103 @@ fn speed_limit_applies_per_hart() {
         );
         assert!(hart.throttle_percent > 0.0);
         assert!(hart.busy_percent > 50.0);
+        // Usage excludes the speed-limit wait: a hart spinning
+        // at 2 MIPS is runnable (busy) almost all the time but
+        // actually executing only a small share of it.
+        assert!(
+            hart.usage_percent < hart.busy_percent,
+            "hart {} usage {} not below busy {}",
+            hart.hart_id,
+            hart.usage_percent,
+            hart.busy_percent
+        );
+        assert!(hart.usage_percent < 50.0);
+        assert!(
+            hart.usage_percent + hart.throttle_percent + hart.wfi_percent <= 101.0,
+            "hart {} shares exceed wall time",
+            hart.hart_id
+        );
     }
     assert!(metrics.total_ips > 0.0);
+    assert!(metrics.average_usage_percent < metrics.max_busy_percent);
     pc.stop();
     assert_eq!(
         metrics.running_harts + metrics.waiting_harts + metrics.stopped_harts,
         4
     );
+}
+
+#[test]
+fn back_to_back_metrics_do_not_spike_total_ips() {
+    // Regression: two consumers sampling back to back (the
+    // headless usage sample and status sample colliding) divided
+    // a burst-sized delta by a near-zero interval and reported
+    // 22.6 MIPS total on one hart limited to 1 MIPS/hart.
+    let mut pc = loop_pc(1, 1_000_000);
+    let deadline = Instant::now() + Duration::from_millis(600);
+    while Instant::now() < deadline {
+        pc.tick(10_000);
+    }
+    let first = pc.machine_metrics();
+    assert_eq!(first.harts.len(), 1);
+    assert!(
+        first.total_ips > 500_000.0 && first.total_ips < 1_500_000.0,
+        "total IPS off the 1 MIPS limit: {}",
+        first.total_ips
+    );
+    // More execution, then an immediate second sample: rates
+    // must be the cached ones, not a short-window spike, while
+    // the cumulative counter still advances.
+    pc.tick(10_000);
+    let second = pc.machine_metrics();
+    assert_eq!(second.total_ips, first.total_ips);
+    assert_eq!(second.harts[0].ips, first.harts[0].ips);
+    assert!(second.harts[0].instructions >= first.harts[0].instructions);
+    pc.stop();
+}
+
+#[test]
+fn busy_stays_high_at_very_low_limit_with_pending_vsync() {
+    // Regression: at 0.1 MIPS with a display attached, the
+    // unacknowledged vsync pending bit made the throttle wait
+    // return immediately, so the worker spun unclassified and
+    // busy read ~4% for a continuously runnable guest.
+    let mut pc = KazuPC::new(KazuPCConfig {
+        cores: 1,
+        ram_size: 1 << 20,
+        speed: 100_000,
+        ..Default::default()
+    })
+    .unwrap();
+    pc.add_display(kazupc::DisplayConfig {
+        width: 64,
+        height: 64,
+        refresh_rate: 60,
+    })
+    .unwrap();
+    // addi x1,x1,1; jal zero,-4 (spin, never WFI, never acks IRQ)
+    pc.load_program(&[0x00108093, 0xffdff06f]).unwrap();
+    pc.start();
+    let deadline = Instant::now() + Duration::from_millis(600);
+    while Instant::now() < deadline {
+        pc.tick(10_000);
+    }
+    let metrics = pc.machine_metrics();
+    let hart = &metrics.harts[0];
+    assert!(
+        hart.instructions > 30_000 && hart.instructions < 120_000,
+        "0.1 MIPS limit not held: {} instructions",
+        hart.instructions
+    );
+    assert!(
+        hart.busy_percent > 50.0,
+        "busy too low at 0.1 MIPS: {} (throttle {}, wfi {})",
+        hart.busy_percent,
+        hart.throttle_percent,
+        hart.wfi_percent
+    );
+    assert_eq!(metrics.max_busy_percent, hart.busy_percent);
+    pc.stop();
 }
 
 #[test]
