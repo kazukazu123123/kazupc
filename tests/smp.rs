@@ -406,3 +406,75 @@ fn amoadd_no_lost_updates_across_harts() {
     let value = pc.read_memory(0x1000, 4).unwrap();
     assert_eq!(u32::from_le_bytes(value.try_into().unwrap()), 8000);
 }
+
+#[test]
+fn fence_i_during_another_harts_slice_is_seen_on_its_next_slice() {
+    use kazupc::{MemAttrs, MemOps, MemResult};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    // Hart 0 stops in a device read after executing the old instruction.
+    // Hart 1 replaces it, issues FENCE.I and releases that read. No
+    // host-side write_memory call can invalidate the cached block for us.
+    #[derive(Debug, Default)]
+    struct Rendezvous {
+        entered: AtomicBool,
+        released: AtomicBool,
+    }
+
+    impl MemOps for Rendezvous {
+        fn read(&self, offset: u64, dst: &mut [u8], _: MemAttrs) -> MemResult {
+            dst.fill(0);
+            if offset == 0 {
+                self.entered.store(true, Ordering::Release);
+                let limit = Instant::now() + Duration::from_secs(5);
+                while !self.released.load(Ordering::Acquire) {
+                    assert!(Instant::now() < limit, "secondary did not finish");
+                    std::thread::yield_now();
+                }
+            } else {
+                dst[0] = u8::from(self.entered.load(Ordering::Acquire));
+            }
+            Ok(())
+        }
+
+        fn write(&self, _: u64, _: &[u8], _: MemAttrs) -> MemResult {
+            self.released.store(true, Ordering::Release);
+            Ok(())
+        }
+    }
+
+    let mut pc = KazuPC::new(KazuPCConfig {
+        cores: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let (_, base) = pc
+        .add_device("rendezvous", 8, Arc::new(Rendezvous::default()))
+        .unwrap();
+    // addi x3,zero,1; ld x1,256(zero); lw zero,0(x1); jal zero,-12
+    pc.load_program(&[0x00100193, 0x10003083, 0x0000a003, 0xff5ff06f])
+        .unwrap();
+    pc.write_memory(256, &base.to_le_bytes()).unwrap();
+    pc.write_memory(264, &0x00200193u32.to_le_bytes()).unwrap();
+    let worker = [
+        0x10003083u32, // ld x1,256(zero)
+        0x0040a103,    // lw x2,4(x1)
+        0xfe010ee3,    // beqz x2,-4
+        0x10802103,    // lw x2,264(zero)
+        0x00202023,    // sw x2,0(zero)
+        0x0000100f,    // fence.i
+        0x0000a023,    // sw zero,0(x1)
+        0x10500073,    // wfi
+    ];
+    let bytes: Vec<_> = worker.iter().flat_map(|x| x.to_le_bytes()).collect();
+    pc.write_memory(512, &bytes).unwrap();
+    pc.start();
+    pc.start_core(1, 512).unwrap();
+    assert_eq!(pc.tick(4), 4);
+    assert_eq!(pc.cpu_snapshot().regs[3], 1);
+    assert_eq!(pc.tick(1), 1);
+    assert_eq!(pc.cpu_snapshot().regs[3], 2);
+}
