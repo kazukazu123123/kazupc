@@ -106,20 +106,16 @@ discover devices through the HAL helpers (for example
   scanning the bus for Metrics). Then it calls `main`.
 - `link.ld` - linker script: image at address 0, BSS bounds for
   `start.S`.
-- `make_binary.py` - extracts the raw binary (`.kazupc`) from the
-  linked ELF PT_LOAD segments. zig objcopy drops the first
-  segment when a later segment starts at a nonzero address, so
-  guests are extracted this way instead.
 - `examples/hello.c` - the minimal guest above.
 
 ## Building
 
-Requires zig (for `zig cc`) and Python 3. From this directory:
+Requires zig (for `zig cc` and `zig objcopy`). From this directory:
 
 ```sh
 zig cc -target riscv64-freestanding -mcpu=generic_rv64+m+a+c -O2 \
     -nostdlib -T link.ld start.S examples/hello.c -o hello.elf
-python3 make_binary.py hello.elf hello.kazupc
+zig objcopy -O binary hello.elf hello.kazupc
 ```
 
 Clang works too, with a RISC-V target and the same linker script:
@@ -128,8 +124,16 @@ Clang works too, with a RISC-V target and the same linker script:
 clang --target=riscv64-unknown-elf -march=rv64imac -O2 \
     -nostdlib -fuse-ld=lld -T link.ld start.S examples/hello.c \
     -o hello.elf
-python3 make_binary.py hello.elf hello.kazupc
+llvm-objcopy -O binary hello.elf hello.kazupc
 ```
+
+The SDK does not ship a binary-extraction tool: create the raw
+`.kazupc` payload yourself with `objcopy -O binary` (zig,
+LLVM, or GNU) or your own tool. The payload must contain every
+linked `PT_LOAD` segment's file bytes at its virtual address,
+zero-filled between segments, starting at address 0; check
+that your objcopy preserves all segments for your layout
+before installing the result.
 
 Your own program is just another C file with a `main` that
 includes `kazupc.h`; there is no libc, so use the SDK helpers
