@@ -81,7 +81,9 @@ operating system is bundled; guest programs are separate.
 
 The `sdk/` folder has everything needed: `kazupc.h`
 (high-level API), `kazupc_hal.h` (generated low-level HAL),
-`start.S`, `link.ld`, `make_binary.py` and an example. A whole
+`start.S`, `link.ld` and an example. Users create the raw
+`.kazupc` payload themselves (for example with
+`objcopy -O binary` or their own tool); see the SDK README. A whole
 program is a few lines:
 
 ```c
