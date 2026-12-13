@@ -1,5 +1,7 @@
 mod host_config;
 mod host_disk;
+#[cfg(windows)]
+mod menu_capture;
 use host_disk::HostDiskUi;
 use kazupc::{
     CpuSnapshot, DiskManager, DisplayConfig, KazuPC, KazuPCConfig, Keyboard, MAX_DISKS, Mouse,
@@ -1119,6 +1121,21 @@ fn resources_lines(
 }
 
 impl App {
+    #[cfg(windows)]
+    fn filter_menu_keys(window: &Window, captured: bool) {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let Ok(handle) = window.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::Win32(h) = handle.as_raw() else {
+            return;
+        };
+        // SAFETY: Capture changes run on the event thread that owns window.
+        if !unsafe { menu_capture::set_captured(h.hwnd.get() as _, captured) } {
+            eprintln!("Failed to update the menu keyboard filter");
+        }
+    }
+
     fn capture(&mut self) {
         if !self.focused || !self.mouse.relative_mode() || self.grabbed {
             return;
@@ -1129,6 +1146,8 @@ impl App {
                 .is_ok()
         {
             w.set_cursor_visible(false);
+            #[cfg(windows)]
+            Self::filter_menu_keys(w, true);
             self.grabbed = true;
             self.mouse.set_captured(true);
             w.set_title("KazuPC Display 0 - Ctrl+Alt+G to release");
@@ -1139,6 +1158,8 @@ impl App {
         if self.grabbed
             && let Some(w) = self.windows.first().and_then(Option::as_ref)
         {
+            #[cfg(windows)]
+            Self::filter_menu_keys(w, false);
             let _ = w.set_cursor_grab(CursorGrabMode::None);
             w.set_cursor_visible(true);
             w.set_title("KazuPC Display 0");

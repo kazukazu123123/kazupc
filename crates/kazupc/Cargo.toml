@@ -50,6 +50,7 @@ path = "../../tests/smp.rs"
 kccioi-ui = { path = "../kccioi-ui" }
 
 [target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 wry = "0.58.2"
 cpal = "0.18.2"
 
@@ -108,3 +109,7 @@ path = "../../tests/frame_scanout.rs"
 [[test]]
 name = "frame_transfer_bench"
 path = "../../tests/frame_transfer_bench.rs"
+
+[[test]]
+name = "menu_capture"
+path = "../../tests/menu_capture.rs"
