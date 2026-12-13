@@ -84,6 +84,7 @@ struct SpaceBus<'a> {
     ram_store: &'a RamStore,
     monitor: Option<&'a MonitorSlot>,
     icache_gen: &'a AtomicU64,
+    seen_icache_gen: &'a mut u64,
 }
 
 impl SpaceBus<'_> {
@@ -308,7 +309,12 @@ impl brisk::Bus for SpaceBus<'_> {
     }
 
     fn fence_i(&mut self) {
-        self.icache_gen.fetch_add(1, Ordering::SeqCst);
+        // Brisk has just invalidated this hart. Acknowledge only the
+        // generation we publish here, never a later fence from a sibling.
+        *self.seen_icache_gen = self
+            .icache_gen
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
     }
 }
 
@@ -404,10 +410,10 @@ impl Cpu {
                 ram_store,
                 monitor: monitor.as_ref(),
                 icache_gen,
+                seen_icache_gen,
             },
             max_steps as u64,
         );
-        *seen_icache_gen = icache_gen.load(Ordering::SeqCst);
         // Map brisk exits onto the rsemu-core exit shape the machine
         // consumes. `Wfi` is not an exit at this layer: the machine
         // polls `is_waiting`. Ecall/ebreak/trap only surface from
