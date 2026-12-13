@@ -1,0 +1,13 @@
+[package]
+name = "kazupc-cli"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Headless KazuPC frontend: TCP server streaming frames and audio, accepting input"
+
+[dependencies]
+kazupc = { path = "../kazupc" }
+
+[[test]]
+name = "cli_protocol"
+path = "../../tests/cli_protocol.rs"

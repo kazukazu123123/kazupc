@@ -14,6 +14,7 @@
 
 use crate::{BusError, InterruptSignal, MemAttrs, MemOps, MemResult};
 use rsemu_core::space::AddressSpace;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
@@ -147,6 +148,12 @@ impl Inner {
 /// on Windows when the guest starts the device.
 pub struct Audio {
     inner: Arc<Inner>,
+    /// An external consumer (headless frontend) pulls frames via
+    /// [`Audio::pull_frames`] at 48 kHz. While set, no host
+    /// playback stream is started and the machine tick does not
+    /// drain the ring silently; the external consumer is the
+    /// only reader.
+    external: AtomicBool,
     #[cfg(windows)]
     stream: Mutex<Option<cpal::Stream>>,
 }
@@ -166,15 +173,38 @@ impl Audio {
                 irq,
                 regs: Mutex::new(Registers::default()),
             }),
+            external: AtomicBool::new(false),
             #[cfg(windows)]
             stream: Mutex::new(None),
         }
+    }
+
+    /// Hand ring consumption to an external consumer that calls
+    /// [`Audio::pull_frames`] at 48 kHz (for example a headless
+    /// frontend streaming PCM to a client). Call before the
+    /// guest starts the device. While external output is on, no
+    /// host playback stream is opened and timed silent draining
+    /// is disabled, so the external consumer is the only reader
+    /// and guest-visible free-space/underrun/IRQ timing follows
+    /// its pull rate. Turning it off resumes silent draining on
+    /// the machine tick; host playback restarts on the next
+    /// guest start.
+    pub fn set_external_output(&self, external: bool) {
+        self.external.store(external, Ordering::Release);
+        if external {
+            self.stop_playback();
+        }
+        let mut regs = self.inner.regs.lock().unwrap();
+        regs.host_output = external;
+        regs.last_service = None;
+        regs.service_credit = 0.0;
     }
 
     pub fn reset(&self) {
         self.stop_playback();
         let mut regs = self.inner.regs.lock().unwrap();
         *regs = Registers::default();
+        regs.host_output = self.external.load(Ordering::Acquire);
         drop(regs);
         self.inner.irq.clear(AUDIO_IRQ);
     }
@@ -237,9 +267,12 @@ impl Audio {
             regs.underruns = 0;
             regs.service_credit = 0.0;
             regs.last_service = Some(Instant::now());
+            regs.host_output = self.external.load(Ordering::Acquire);
             self.inner.update_irq(&mut regs);
         }
-        self.start_playback();
+        if !self.external.load(Ordering::Acquire) {
+            self.start_playback();
+        }
         Ok(())
     }
 
@@ -247,7 +280,7 @@ impl Audio {
         self.stop_playback();
         let mut regs = self.inner.regs.lock().unwrap();
         regs.running = false;
-        regs.host_output = false;
+        regs.host_output = self.external.load(Ordering::Acquire);
         regs.last_service = None;
     }
 
