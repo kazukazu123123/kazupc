@@ -38,7 +38,7 @@ impl VirtualDisk {
     }
 
     fn create_inner(path: &Path, bytes: u64, overwrite: bool) -> io::Result<Self> {
-        if bytes == 0 || bytes % SECTOR != 0 || bytes.checked_add(HEADER).is_none() {
+        if bytes == 0 || !bytes.is_multiple_of(SECTOR) || bytes.checked_add(HEADER).is_none() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let mut file = OpenOptions::new()
@@ -73,7 +73,7 @@ impl VirtualDisk {
             || sectors.checked_mul(SECTOR).is_none()
             || block_size != BLOCK
             || len < HEADER
-            || (len - HEADER) % RECORD != 0
+            || !(len - HEADER).is_multiple_of(RECORD)
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -109,7 +109,7 @@ impl VirtualDisk {
     }
 
     fn check(&self, lba: u64, len: usize) -> io::Result<u64> {
-        if len % SECTOR as usize != 0
+        if !len.is_multiple_of(SECTOR as usize)
             || lba
                 .checked_add(len as u64 / SECTOR)
                 .is_none_or(|end| end > self.sectors)
@@ -183,8 +183,8 @@ impl VirtualDisk {
             .ok_or(io::ErrorKind::InvalidInput)?;
         if image.is_empty()
             || len > LIMIT
-            || load % 4 != 0
-            || entry % 2 != 0
+            || !load.is_multiple_of(4)
+            || !entry.is_multiple_of(2)
             || end > RAM_CEILING
             || entry < load
             || entry >= load + len

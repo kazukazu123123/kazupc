@@ -128,7 +128,7 @@ impl SpeedLimiter {
             // Otherwise a level-triggered interrupt that stays
             // pending would bypass the limit entirely, 16
             // instructions per call with no pacing.
-            let batch = minimum.min(16).max(1);
+            let batch = minimum.clamp(1, 16);
             self.tokens -= batch as i128 * MICRO;
             self.reserved = batch;
             return LimiterDecision::Run(batch);

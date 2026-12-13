@@ -1,6 +1,6 @@
 # Firmware UI widgets
 
-The kccioi-ui crate is a no_std, allocation-free UI library. Rect provides shared geometry and hit testing; theme provides shared colors. Widget drawing uses Ui and the GPU. State and input handling can be tested without accessing MMIO.
+The kccioi-ui crate is a no_std, allocation-free UI library. Rect provides shared geometry and hit testing; theme provides shared colors. Widget drawing uses Ui and the GPU. `Ui::text_fit_clipped` takes the vertical clip as a `top..bottom` range with an exclusive bottom edge. State and input handling can be tested without accessing MMIO.
 
 | Widget | Behavior |
 |---|---|

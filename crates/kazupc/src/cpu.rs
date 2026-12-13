@@ -57,12 +57,10 @@ struct BriskCore {
 /// lives in an rsemu `RamStore` whose cells are interior-mutable and
 /// shared with sibling harts and DMA devices (storage, GPU) through the
 /// same `AddressSpace`, so handing brisk a `&mut [u8]` over it would be
-/// unsound. Fixed-width accesses into little-endian system RAM use a
-/// per-hart access cache backed by the shared address space. The cache
-/// holds mappings and still reads current RAM contents. Writes keep
-/// address-space monitoring and dirty-page tracking. Other regions keep
-/// the byte-access path, including MMIO callbacks and accesses that
-/// straddle the end of RAM.
+/// unsound. Fixed-width system RAM and aligned VRAM accesses use the
+/// per-hart access cache backed by the shared address space. It holds
+/// mappings, not pixels, and preserves monitoring and dirty tracking.
+/// MMIO and accesses straddling the end of system RAM keep the byte path.
 ///
 /// Atomics: AMO and PTE A/D updates are host compare-exchange
 /// operations on the RAM cells themselves (`RamStore::update_value`),
@@ -94,13 +92,23 @@ impl SpaceBus<'_> {
         addr.checked_add(u64::from(size))
             .is_some_and(|end| end <= self.ram_size)
     }
+
+    #[inline]
+    fn cached_access(&self, addr: u64, size: u8) -> bool {
+        // Only little-endian RAM mappings live in this reserved window.
+        // Keep the old byte path for unaligned accesses; the cache handles
+        // unmapped addresses and invalidates mappings after hotplug.
+        self.in_ram(addr, size)
+            || (addr.wrapping_sub(crate::VRAM_WINDOW_BASE) < crate::VRAM_WINDOW_SIZE
+                && addr.is_multiple_of(u64::from(size)))
+    }
 }
 
 impl brisk::Bus for SpaceBus<'_> {
     fn read(&mut self, addr: u64, size: u8) -> Result<u64, brisk::BusError> {
         let attrs = MemAttrs::default().with_secure(true).with_privileged(true);
         let width = Width::from_bytes(u64::from(size)).ok_or(brisk::BusError::AccessFault)?;
-        if self.in_ram(addr, size) {
+        if self.cached_access(addr, size) {
             return self
                 .accesses
                 .load(self.space, addr, width, attrs)
@@ -116,7 +124,7 @@ impl brisk::Bus for SpaceBus<'_> {
     fn write(&mut self, addr: u64, size: u8, value: u64) -> Result<(), brisk::BusError> {
         let attrs = MemAttrs::default().with_secure(true).with_privileged(true);
         let width = Width::from_bytes(u64::from(size)).ok_or(brisk::BusError::AccessFault)?;
-        if self.in_ram(addr, size) {
+        if self.cached_access(addr, size) {
             return self
                 .accesses
                 .write(self.space, addr, width, value, attrs)

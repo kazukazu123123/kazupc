@@ -203,9 +203,9 @@ impl Write for Text {
     }
 }
 
-/// Secondary-hart entry: registers start zeroed and there is no
-/// stack, so set `sp` from the hart ID (one 8 KiB stack per hart
-/// in the scratch area) before calling into Rust.
+// Secondary-hart entry: registers start zeroed and there is no
+// stack, so set `sp` from the hart ID (one 8 KiB stack per hart
+// in the scratch area) before calling into Rust.
 core::arch::global_asm!(
     ".section .text.bench_worker",
     ".global kccioi_bench_worker_entry",
@@ -395,8 +395,8 @@ impl Workers {
         if escaped() {
             return None;
         }
-        for hart in 1..self.threads {
-            instructions += shared.instructions[hart].load(Ordering::Acquire);
+        for count in &shared.instructions[1..self.threads] {
+            instructions += count.load(Ordering::Acquire);
         }
         Some(Sample {
             instructions,

@@ -197,19 +197,33 @@ fn confirmation_defaults_to_cancel() {
 
 #[test]
 fn animation_eases_and_reverses() {
-    let mut a = kccioi_ui::Animation::new();
-    a.set(true, 100);
-    assert_eq!(a.value(100), 0);
-    assert!(a.value(37_600) < 256);
-    assert_eq!(a.value(75_100), 512);
-    assert!(a.value(112_600) > 768);
-    assert_eq!(a.value(150_100), 1024);
-    assert!(!a.active(150_100));
-    a.set(false, 150_100);
-    let mid = a.value(225_100);
-    a.set(true, 225_100);
-    assert_eq!(a.value(225_100), mid);
-    assert_eq!(a.value(375_100), 1024);
+    use kccioi_ui::Animation;
+
+    let mut a = Animation::new();
+    let start = 100;
+    let end = start + Animation::DURATION;
+    let quarter = Animation::DURATION / 4;
+    a.set(true, start);
+    assert_eq!(a.value(start), 0);
+    assert!(a.active(start));
+    let early = a.value(start + quarter);
+    let halfway = a.value(start + 2 * quarter);
+    let late = a.value(start + 3 * quarter);
+    // Ease-out advances faster than linear at first, then slows down.
+    assert!(early > 256 && early < halfway && halfway < late && late < 1024);
+    assert!(halfway - early < early);
+    assert!(late - halfway < halfway - early);
+    assert_eq!(a.value(end), 1024);
+    assert!(a.active(end - 1));
+    assert!(!a.active(end));
+
+    a.set(false, end);
+    let reverse_at = end + 2 * quarter;
+    let mid = a.value(reverse_at);
+    assert!(mid > 0 && mid < 512);
+    a.set(true, reverse_at);
+    assert_eq!(a.value(reverse_at), mid);
+    assert_eq!(a.value(reverse_at + Animation::DURATION), 1024);
 }
 
 #[test]

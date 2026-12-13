@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// System command register values. Reset and stop are latched
-/// for the machine loop to act on after the current CPU slice;
+/// for the machine loop to act on between CPU slices;
 /// suppress-held-input applies synchronously in the write, so
 /// the snapshot is exactly the input held at handoff.
 pub(crate) const COMMAND_RESET: u32 = 1;
@@ -19,7 +19,11 @@ pub(crate) struct SystemController {
 
 impl SystemController {
     pub fn take(&self) -> u32 {
-        self.command.swap(0, Ordering::AcqRel)
+        if self.command.load(Ordering::Acquire) == 0 {
+            0
+        } else {
+            self.command.swap(0, Ordering::AcqRel)
+        }
     }
 
     pub(crate) fn connect_keyboard(&self, keyboard: Arc<Keyboard>) {

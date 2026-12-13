@@ -1,4 +1,5 @@
-use kazupc::{DeviceClass, DisplayConfig, KazuPC, State};
+use kazupc::{CoreState, DeviceClass, DisplayConfig, KazuPC, KazuPCConfig, State};
+use std::time::{Duration, Instant};
 
 #[test]
 fn guest_reset_clears_devices_and_restarts() {
@@ -41,8 +42,42 @@ fn guest_reset_clears_devices_and_restarts() {
     pc.tick(4);
     assert_eq!(pc.state(), State::Running);
     pc.write_memory(system, &2u32.to_le_bytes()).unwrap();
-    pc.tick(0);
+    assert_eq!(pc.tick(0), 0);
     assert_eq!(pc.state(), State::Stopped);
+}
+
+#[test]
+fn secondary_hart_can_stop_machine_while_hart_zero_waits() {
+    let mut pc = KazuPC::new(KazuPCConfig {
+        cores: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let system = pc.add_system_controller().unwrap();
+    pc.load_program(&[0x10500073]).unwrap(); // wfi
+    pc.write_memory(0x100, &system.to_le_bytes()).unwrap();
+    let program = [
+        0x1000_3283u32, // ld t0, 0x100(zero)
+        0x0020_0313,    // addi t1, zero, 2
+        0x0062_a023,    // sw t1, 0(t0)
+        0x1050_0073,    // wfi
+    ];
+    let code: Vec<_> = program.into_iter().flat_map(u32::to_le_bytes).collect();
+    pc.write_memory(0x200, &code).unwrap();
+    pc.start();
+    pc.tick(1);
+    assert!(pc.is_waiting());
+    pc.start_core(1, 0x200).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while pc.core_state(1) != Some(CoreState::Waiting) {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert_eq!(pc.read_memory(system, 4).unwrap(), 2u32.to_le_bytes());
+    assert_eq!(pc.tick(1), 0);
+    assert_eq!(pc.state(), State::Stopped);
+    assert_eq!(pc.core_state(1), Some(CoreState::Parked));
+    assert_eq!(pc.read_memory(system, 4).unwrap(), [0; 4]);
 }
 
 #[test]

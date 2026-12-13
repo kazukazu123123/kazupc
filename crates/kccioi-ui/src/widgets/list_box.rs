@@ -61,10 +61,10 @@ impl ListBox<'_> {
         let max = self.items.len() - 1;
         self.selected = self.selected.min(max);
         let visible = self.visible().max(1);
-        if e.click {
-            if let Some(i) = self.hit(x, y) {
-                self.selected = i;
-            }
+        if e.click
+            && let Some(i) = self.hit(x, y)
+        {
+            self.selected = i;
         }
         if focus && matches!(e.key, 81 | 82) {
             self.selected = if e.key == 81 {

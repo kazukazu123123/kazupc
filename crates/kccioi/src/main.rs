@@ -201,7 +201,7 @@ fn device_class_name(class: u32) -> &'static str {
     }
 }
 
-fn hex_text<'a>(value: u64, buffer: &'a mut [u8; 18]) -> &'a str {
+fn hex_text(value: u64, buffer: &mut [u8; 18]) -> &str {
     buffer[0] = b'0';
     buffer[1] = b'x';
     let mut end = 2;
@@ -363,7 +363,6 @@ fn setup_once(ui: &Ui, state: &mut SetupState) -> Option<(usize, u32)> {
         row_y[*slot as usize] = boot_row(i).y << 8;
     }
     let mut row_time = kazupc_hal::timer();
-    let mut rows_moving = false;
     // Detected devices accordion on the System page. The list
     // height eases exponentially (1/256 pixels, same 35 ms time
     // constant as the boot rows) and the Mounted disks row below
@@ -382,7 +381,6 @@ fn setup_once(ui: &Ui, state: &mut SetupState) -> Option<(usize, u32)> {
     } else {
         0
     };
-    let mut devices_moving = false;
     let buttons = [
         Button {
             bounds: Rect::new(left, by, bw, 30),
@@ -474,10 +472,10 @@ fn setup_once(ui: &Ui, state: &mut SetupState) -> Option<(usize, u32)> {
             if page == 0 && check.bounds.contains(x, cy) {
                 return Some(3);
             }
-            if page == 0 {
-                if let Some(i) = (0..boot_n).find(|&i| boot_row(i).contains(x, cy)) {
-                    return Some(i + 10);
-                }
+            if page == 0
+                && let Some(i) = (0..boot_n).find(|&i| boot_row(i).contains(x, cy))
+            {
+                return Some(i + 10);
             }
             None
         };
@@ -528,6 +526,7 @@ fn setup_once(ui: &Ui, state: &mut SetupState) -> Option<(usize, u32)> {
         let frame_now = kazupc_hal::timer();
         let dt = frame_now.saturating_sub(row_time).min(50_000);
         row_time = frame_now;
+        let mut rows_moving = false;
         if page == 0 && dialog.is_none() {
             let (visible, _) = visible_order(order, present);
             let mut preview = visible;
@@ -540,7 +539,6 @@ fn setup_once(ui: &Ui, state: &mut SetupState) -> Option<(usize, u32)> {
                 }
                 preview[insert] = slot;
             }
-            rows_moving = false;
             for (i, slot) in preview.iter().take(boot_n).enumerate() {
                 let dragged = boot_drag.is_some_and(|(from, _, _, _)| visible[from] == *slot);
                 // The dragged row slides right on press and back
@@ -567,8 +565,6 @@ fn setup_once(ui: &Ui, state: &mut SetupState) -> Option<(usize, u32)> {
                     rows_moving = true;
                 }
             }
-        } else {
-            rows_moving = false;
         }
         // One device per row block; rows grow downward in
         // content coordinates, pushing the Mounted disks row
@@ -584,20 +580,20 @@ fn setup_once(ui: &Ui, state: &mut SetupState) -> Option<(usize, u32)> {
         } else {
             0
         };
-        if page == 1 && dialog.is_none() {
+        let devices_moving = if page == 1 && dialog.is_none() {
             let target = device_full_h_px.saturating_mul(256).min(i64::MAX as u64) as i64;
             let diff = target - devices_h;
             if diff.abs() <= 128 {
                 devices_h = target;
-                devices_moving = false;
+                false
             } else {
                 let step = diff.saturating_mul(dt as i64) / (dt as i64 + 35_000);
                 devices_h += if step == 0 { diff.signum() } else { step };
-                devices_moving = true;
+                true
             }
         } else {
-            devices_moving = false;
-        }
+            false
+        };
         let devices_h_px = (devices_h >> 8).max(0) as u64;
         // Room reserved for the list in the page layout: the
         // full open height while expanding or growing, and the
@@ -924,8 +920,7 @@ fn setup_once(ui: &Ui, state: &mut SetupState) -> Option<(usize, u32)> {
                                     "No devices",
                                     0xff666666,
                                     right - left - 16,
-                                    view_top as i32,
-                                    view_bottom as i32,
+                                    view_top as i32..view_bottom as i32,
                                 );
                             }
                             // First row intersecting the viewport.
@@ -964,51 +959,48 @@ fn setup_once(ui: &Ui, state: &mut SetupState) -> Option<(usize, u32)> {
                                 // an earlier partial redraw.
                                 Rect::new(left, entry_y, right - left, DEVICE_ROW_H_PX as i32)
                                     .fill(ui, 0xffdddddd);
-                                if row < device_count {
-                                    if let Some(device) = kazupc_hal::device(row) {
-                                        // Prefer the name from the bus
-                                        // record; fall back to the class
-                                        // name for unnamed devices.
-                                        let name = match device.name_str() {
-                                            "" => device_class_name(device.class),
-                                            name => name,
-                                        };
-                                        // Name left, base address
-                                        // right-aligned on the same
-                                        // line, description muted and
-                                        // indented below.
-                                        let mut buffer = [0u8; 18];
-                                        let address = hex_text(device.base, &mut buffer);
-                                        let address_w = Ui::text_width(address, false);
-                                        let address_x = right - 8 - address_w;
-                                        ui.text_fit_clipped(
-                                            left + 8,
-                                            entry_y,
-                                            name,
-                                            0xff242424,
-                                            (address_x - left - 16).max(0),
-                                            view_top as i32,
-                                            view_bottom as i32,
-                                        );
-                                        ui.text_fit_clipped(
-                                            address_x,
-                                            entry_y,
-                                            address,
-                                            0xff666666,
-                                            address_w,
-                                            view_top as i32,
-                                            view_bottom as i32,
-                                        );
-                                        ui.text_fit_clipped(
-                                            left + 16,
-                                            entry_y + 18,
-                                            device.description_str(),
-                                            0xff777777,
-                                            (right - left - 24).max(0),
-                                            view_top as i32,
-                                            view_bottom as i32,
-                                        );
-                                    }
+                                if row < device_count
+                                    && let Some(device) = kazupc_hal::device(row)
+                                {
+                                    // Prefer the name from the bus
+                                    // record; fall back to the class
+                                    // name for unnamed devices.
+                                    let name = match device.name_str() {
+                                        "" => device_class_name(device.class),
+                                        name => name,
+                                    };
+                                    // Name left, base address
+                                    // right-aligned on the same
+                                    // line, description muted and
+                                    // indented below.
+                                    let mut buffer = [0u8; 18];
+                                    let address = hex_text(device.base, &mut buffer);
+                                    let address_w = Ui::text_width(address, false);
+                                    let address_x = right - 8 - address_w;
+                                    ui.text_fit_clipped(
+                                        left + 8,
+                                        entry_y,
+                                        name,
+                                        0xff242424,
+                                        (address_x - left - 16).max(0),
+                                        view_top as i32..view_bottom as i32,
+                                    );
+                                    ui.text_fit_clipped(
+                                        address_x,
+                                        entry_y,
+                                        address,
+                                        0xff666666,
+                                        address_w,
+                                        view_top as i32..view_bottom as i32,
+                                    );
+                                    ui.text_fit_clipped(
+                                        left + 16,
+                                        entry_y + 18,
+                                        device.description_str(),
+                                        0xff777777,
+                                        (right - left - 24).max(0),
+                                        view_top as i32..view_bottom as i32,
+                                    );
                                 }
                             }
                         }
@@ -1284,12 +1276,12 @@ fn setup_once(ui: &Ui, state: &mut SetupState) -> Option<(usize, u32)> {
                 if let Some(i) = sidebar.hit(x, y) {
                     page = i;
                     focus.set(0);
-                } else if page == 0 {
-                    if let Some(i) = (0..boot_n).find(|&i| boot_row(i).contains(x, cy)) {
-                        boot_sel = i;
-                        focus.set(6);
-                        boot_drag = Some((i, i, cy - boot_row(i).y, cy));
-                    }
+                } else if page == 0
+                    && let Some(i) = (0..boot_n).find(|&i| boot_row(i).contains(x, cy))
+                {
+                    boot_sel = i;
+                    focus.set(6);
+                    boot_drag = Some((i, i, cy - boot_row(i).y, cy));
                 }
             }
             match e.key {
@@ -1695,8 +1687,7 @@ fn boot_menu_once(
                     panel.w - 32,
                 );
             }
-            for i in 0..n {
-                let slot = slots[i];
+            for (i, &slot) in slots[..n].iter().enumerate() {
                 let r = row(panel, i);
                 let active = i == selected;
                 r.fill(
@@ -1810,28 +1801,29 @@ fn boot_menu_once(
             cursor.hide(ui);
             return Some(BootMenuResult::Exit);
         }
-        if e.click {
-            if let Some(i) = hover {
-                selected = i;
-                dirty = true;
-                attempt = true;
-            }
+        if e.click
+            && let Some(i) = hover
+        {
+            selected = i;
+            dirty = true;
+            attempt = true;
         }
-        if attempt && n > 0 {
-            if let Some(entry) = &entries[slots[selected]] {
-                let slot = entry.slot;
-                if let Some(booted) = disk_boot::boot_slot(slot) {
-                    return Some(BootMenuResult::Boot(booted));
-                }
-                // The disk changed or failed to load; refresh the
-                // list and let the user pick again.
-                (entries, capacities) = probe_all();
-                (slots, n) = shown(&capacities);
-                selected = selected.min(n.saturating_sub(1));
-                hover = None;
-                failed = true;
-                dirty = true;
+        if attempt
+            && n > 0
+            && let Some(entry) = &entries[slots[selected]]
+        {
+            let slot = entry.slot;
+            if let Some(booted) = disk_boot::boot_slot(slot) {
+                return Some(BootMenuResult::Boot(booted));
             }
+            // The disk changed or failed to load; refresh the
+            // list and let the user pick again.
+            (entries, capacities) = probe_all();
+            (slots, n) = shown(&capacities);
+            selected = selected.min(n.saturating_sub(1));
+            hover = None;
+            failed = true;
+            dirty = true;
         }
     }
 }

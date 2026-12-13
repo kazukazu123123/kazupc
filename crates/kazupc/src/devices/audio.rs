@@ -224,7 +224,7 @@ impl Audio {
         {
             let mut regs = self.inner.regs.lock().unwrap();
             let bytes = u64::from(AUDIO_BUFFER_FRAMES) * FRAME_BYTES;
-            if regs.dma % 4 != 0
+            if !regs.dma.is_multiple_of(4)
                 || regs
                     .dma
                     .checked_add(bytes)
@@ -279,7 +279,7 @@ impl Audio {
 
 impl MemOps for Audio {
     fn read(&self, offset: u64, d: &mut [u8], _: MemAttrs) -> MemResult {
-        if offset % 4 != 0 || d.len() != 4 {
+        if !offset.is_multiple_of(4) || d.len() != 4 {
             return Err(BusError::BadAccess);
         }
         let regs = self.inner.regs.lock().unwrap();
@@ -307,7 +307,7 @@ impl MemOps for Audio {
     }
 
     fn write(&self, offset: u64, d: &[u8], _: MemAttrs) -> MemResult {
-        if offset % 4 != 0 || d.len() != 4 {
+        if !offset.is_multiple_of(4) || d.len() != 4 {
             return Err(BusError::BadAccess);
         }
         let v = u32::from_le_bytes(d.try_into().unwrap());

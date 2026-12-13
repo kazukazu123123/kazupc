@@ -114,8 +114,7 @@ impl ComboBox<'_> {
                 label,
                 if active { t::WHITE } else { t::TEXT },
                 r.w - 16,
-                top,
-                bottom,
+                top..bottom,
             );
         }
     }

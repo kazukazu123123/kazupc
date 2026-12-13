@@ -377,7 +377,9 @@ pub fn storage_command(slot: u32, command: u32, lba: u64, count: u32, dma: usize
     if slot >= STORAGE_MAX_DISKS {
         return false;
     }
-    if command != STORAGE_FLUSH && (count == 0 || count > STORAGE_MAX_SECTORS || dma % 4 != 0) {
+    if command != STORAGE_FLUSH
+        && (count == 0 || count > STORAGE_MAX_SECTORS || !dma.is_multiple_of(4))
+    {
         return false;
     }
     let Some(a) = find(CLASS_STORAGE) else {

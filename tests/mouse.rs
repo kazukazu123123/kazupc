@@ -43,23 +43,27 @@ fn mouse_modes_and_reset() {
 fn guest_reads_consume_relative_motion() {
     let mut pc = KazuPC::default();
     let m = pc.add_mouse().unwrap();
-    // lui/addi x1 = mouse base; addi x2,x0,1; sw x2,20(x1);
-    // lw x3,24(x1); sw x3,0x100(x0); lw x3,24(x1); sw x3,0x104(x0)
-    let mouse = base(&pc);
-    let lui = (((mouse + 0x800) >> 12) as u32) << 12 | 0x0b7;
-    let addi = (((mouse & 0xfff) as u32) << 20) | 0x0000_8093;
+    // The discovered BAR is above 4 GiB. Load its full address from
+    // guest RAM, then switch the device into relative mode.
+    pc.write_memory(0x80, &base(&pc).to_le_bytes()).unwrap();
     pc.load_program(&[
-        lui, addi, 0x00100113, 0x0020aa23, 0x0180a183, 0x10302023, 0x0180a183, 0x10302223,
-        0x0000006f,
+        0x08003083, // ld x1, 0x80(zero)
+        0x00100113, // addi x2, zero, 1
+        0x0020aa23, // sw x2, 20(x1)
+        0x0180a183, // lw x3, 24(x1)
+        0x10302023, // sw x3, 0x100(zero)
+        0x0180a183, // lw x3, 24(x1)
+        0x10302223, // sw x3, 0x104(zero)
+        0x0000006f, // j .
     ])
     .unwrap();
     pc.start();
-    pc.tick(3);
+    assert_eq!(pc.tick(3), 3);
     assert_eq!(reg(&pc, 20), 1);
     m.set_captured(true);
     m.motion(-19, 8);
     assert_eq!(reg(&pc, 24), -19);
-    pc.tick(4);
+    assert_eq!(pc.tick(4), 4);
     assert_eq!(pc.read_memory(0x100, 4).unwrap(), (-19i32).to_le_bytes());
     assert_eq!(pc.read_memory(0x104, 4).unwrap(), [0; 4]);
 }

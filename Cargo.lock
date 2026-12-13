@@ -1420,7 +1420,6 @@ dependencies = [
  "rsemu-core",
  "softbuffer",
  "tinyfiledialogs",
- "windows-sys 0.101.0",
  "winit",
  "wry",
 ]

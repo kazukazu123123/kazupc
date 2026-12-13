@@ -224,7 +224,16 @@ enum MachineCommand {
     Reset,
 }
 
-type SharedFrames = Arc<(Mutex<Vec<Option<kazupc::Frame>>>, Condvar)>;
+type SharedFrames = Arc<(Mutex<Vec<Option<Arc<kazupc::Frame>>>>, Condvar)>;
+type CpuStateSample = (CpuSnapshot, usize, State, kazupc::MachineMetrics);
+
+#[derive(Clone, Copy)]
+struct ResizeRequest {
+    frame_size: (u32, u32),
+    requested_size: (u32, u32),
+    inner_at_request: (u32, u32),
+    requested_at: Instant,
+}
 
 /// Map a cursor position in a display window's client area to
 /// guest pixels. The guest frame is scaled to fill the client
@@ -276,7 +285,7 @@ struct App {
     // Latest boot-hart snapshot from the worker, shown by the Windows
     // CPU State window.
     #[allow(dead_code)]
-    cpu_state: Arc<Mutex<Option<(CpuSnapshot, usize, State, kazupc::MachineMetrics)>>>,
+    cpu_state: Arc<Mutex<Option<CpuStateSample>>>,
     // Latest crash report (step count, text) from the worker; the CPU
     // State window opens automatically when a new one appears.
     #[allow(dead_code)]
@@ -873,7 +882,7 @@ fn draw_resources(
             // window so edge labels do not clip.
             let label = i.to_string();
             let label_w = text_width(&label) * s;
-            if slot >= label_w + 2 * s || i % 8 == 0 {
+            if slot >= label_w + 2 * s || i.is_multiple_of(8) {
                 let label_x = (frame_x + 6 * s + j as i64 * slot + (slot - label_w) / 2)
                     .clamp(0, (width as i64 - label_w).max(0));
                 draw_text(
@@ -897,7 +906,7 @@ fn draw_resources(
 fn draw_one(
     window: &Window,
     surface: &mut softbuffer::Surface<Arc<Window>, Arc<Window>>,
-    frame: Option<&(u64, u32, u32, Vec<u8>)>,
+    frame: Option<&kazupc::Frame>,
     index: usize,
     status: Option<&StatusData>,
 ) -> Result<(), String> {
@@ -909,7 +918,13 @@ fn draw_one(
     let mut b = surface.buffer_mut().map_err(|e| e.to_string())?;
     // No frame presented yet: an uninitialized display is black,
     // not whatever the window buffer happened to contain.
-    let Some((_, frame_width, frame_height, pixels)) = frame else {
+    let Some(kazupc::Frame {
+        width: frame_width,
+        height: frame_height,
+        pixels,
+        ..
+    }) = frame
+    else {
         b.fill(0);
         if let Some(parts) = status {
             let bar = status_bar_height(window);
@@ -944,8 +959,8 @@ fn draw_one(
     }
     if size.width == *frame_width && display_height == *frame_height {
         // Native size: straight copy, no per-pixel scaling math.
-        for (dst, src) in b.iter_mut().zip(pixels.chunks_exact(4)) {
-            *dst = u32::from_le_bytes(src.try_into().unwrap()) & 0xffffff;
+        for (dst, &src) in b.iter_mut().zip(pixels.as_chunks::<4>().0) {
+            *dst = u32::from_le_bytes(src) & 0xffffff;
         }
     } else {
         for yy in 0..display_height as usize {
@@ -1009,7 +1024,7 @@ fn hart_bar_percent(ips: f64, limit_ips: u64, busy_percent: f64) -> u8 {
 /// MIPS/bars would freeze for the whole drag even though the
 /// machine and render threads keep running.
 fn build_status(
-    cpu_state: &Mutex<Option<(CpuSnapshot, usize, State, kazupc::MachineMetrics)>>,
+    cpu_state: &Mutex<Option<CpuStateSample>>,
     actual_ips: &AtomicU64,
     running_state: &AtomicBool,
     fps: &AtomicU64,
@@ -1108,26 +1123,25 @@ impl App {
         if !self.focused || !self.mouse.relative_mode() || self.grabbed {
             return;
         }
-        if let Some(w) = self.windows.first().and_then(Option::as_ref) {
-            if w.set_cursor_grab(CursorGrabMode::Locked)
+        if let Some(w) = self.windows.first().and_then(Option::as_ref)
+            && w.set_cursor_grab(CursorGrabMode::Locked)
                 .or_else(|_| w.set_cursor_grab(CursorGrabMode::Confined))
                 .is_ok()
-            {
-                w.set_cursor_visible(false);
-                self.grabbed = true;
-                self.mouse.set_captured(true);
-                w.set_title("KazuPC Display 0 - Ctrl+Alt+G to release");
-            }
+        {
+            w.set_cursor_visible(false);
+            self.grabbed = true;
+            self.mouse.set_captured(true);
+            w.set_title("KazuPC Display 0 - Ctrl+Alt+G to release");
         }
     }
 
     fn uncapture(&mut self) {
-        if let Some(w) = self.windows.first().and_then(Option::as_ref) {
-            if self.grabbed {
-                let _ = w.set_cursor_grab(CursorGrabMode::None);
-                w.set_cursor_visible(true);
-                w.set_title("KazuPC Display 0");
-            }
+        if self.grabbed
+            && let Some(w) = self.windows.first().and_then(Option::as_ref)
+        {
+            let _ = w.set_cursor_grab(CursorGrabMode::None);
+            w.set_cursor_visible(true);
+            w.set_title("KazuPC Display 0");
         }
         self.grabbed = false;
         self.mouse.set_captured(false);
@@ -1161,34 +1175,28 @@ impl App {
                     "CPU Speed per Hart",
                     "MIPS per hart (0 = Unlimited):",
                     &format!("{}", self.speed as f64 / 1_000_000.0),
-                ) {
-                    if let Ok(n) = value.trim().parse::<f64>() {
-                        if n.is_finite() && n >= 0.0 && n <= 1_000_000.0 {
-                            self.speed = if n == 0.0 {
-                                0
-                            } else {
-                                (n * 1_000_000.0).round().max(1.0) as u64
-                            };
-                            let _ = self.commands.send(MachineCommand::Speed(self.speed));
-                            // Write through to the config file (like
-                            // Disk menu insert/eject) so the reset
-                            // reload keeps the menu-set speed. A
-                            // --speed/--max override wins on reload
-                            // and is never written; the menu change
-                            // then lasts only until the next reset.
-                            if !self.speed_from_cli {
-                                if let Err(e) = host_config::write_speed(self.speed) {
-                                    tinyfiledialogs::message_box_ok(
-                                        "CPU Speed per Hart",
-                                        &format!(
-                                            "Speed applied, but could not be saved to {}: {e}",
-                                            host_config::CONFIG_FILE
-                                        ),
-                                        MessageBoxIcon::Error,
-                                    );
-                                }
-                            }
-                        }
+                ) && let Ok(n) = value.trim().parse::<f64>()
+                    && (0.0..=1_000_000.0).contains(&n)
+                {
+                    self.speed = if n == 0.0 {
+                        0
+                    } else {
+                        (n * 1_000_000.0).round().max(1.0) as u64
+                    };
+                    let _ = self.commands.send(MachineCommand::Speed(self.speed));
+                    // A --speed/--max override wins on reload and is never
+                    // written; the menu change lasts only until the next reset.
+                    if !self.speed_from_cli
+                        && let Err(e) = host_config::write_speed(self.speed)
+                    {
+                        tinyfiledialogs::message_box_ok(
+                            "CPU Speed per Hart",
+                            &format!(
+                                "Speed applied, but could not be saved to {}: {e}",
+                                host_config::CONFIG_FILE
+                            ),
+                            MessageBoxIcon::Error,
+                        );
                     }
                 }
             }
@@ -1310,11 +1318,11 @@ impl App {
             // requested inner height on Windows, so the settled
             // size is measured and the error fed back into the
             // next request instead of assuming a menu height.
-            let mut resize_request: Vec<Option<((u32, u32), (u32, u32), (u32, u32), Instant)>> =
-                vec![None; windows.len()];
+            let mut resize_request = vec![None::<ResizeRequest>; windows.len()];
             let mut fps_count = 0u64;
             let mut fps_since = Instant::now();
             let mut seen_epoch = frame_epoch.load(Ordering::Acquire);
+            let mut snapshot = vec![None; windows.len()];
             while !shutdown.load(Ordering::Acquire) {
                 let (lock, wake) = &*frames;
                 let guard = lock.lock().unwrap();
@@ -1336,44 +1344,11 @@ impl App {
                 }
                 let status = status_text.lock().unwrap().clone();
                 let status_changed = drawn_status.as_ref() != Some(&status);
-                let guard = lock.lock().unwrap();
-                let snapshot: Vec<Option<(u64, u32, u32, Vec<u8>)>> = guard
-                    .iter()
-                    .enumerate()
-                    .map(|(index, f)| {
-                        // Redraw the same generation when the window
-                        // size changed since it was drawn (mode-set
-                        // resize settling, DPI change, config
-                        // reload): otherwise a static guest screen
-                        // stays scaled to the old window size.
-                        let inner = windows[index].inner_size();
-                        f.as_ref()
-                            .filter(|f| {
-                                if windows[index].is_visible() != Some(true) {
-                                    return false;
-                                }
-                                let status = if index == 0 {
-                                    status_bar_height(&windows[index])
-                                } else {
-                                    0
-                                };
-                                drawn[index] != Some(f.generation)
-                                    || drawn_size[index] != Some((inner.width, inner.height))
-                                    || (index == 0 && status_changed)
-                                    // Inner size still off the exact
-                                    // guest-plus-status size: keep
-                                    // passing so the resize feedback
-                                    // below can correct it even on a
-                                    // static frame.
-                                    || inner.width != f.width
-                                    || inner.height != f.height + status
-                                    || !drawn_visible[index]
-                            })
-                            .map(|f| (f.generation, f.width, f.height, f.pixels.clone()))
-                    })
-                    .collect();
-                drop(guard);
-                for (index, frame) in snapshot.iter().enumerate() {
+                // Only share handles under the mailbox lock. Native
+                // window queries and drawing never block frame publication.
+                snapshot.clone_from(&lock.lock().unwrap());
+                for (index, frame) in snapshot.iter_mut().enumerate() {
+                    let frame = frame.take();
                     if windows[index].is_visible() != Some(true) {
                         // Do not draw into a hidden preallocated
                         // window and then trust that draw once the
@@ -1385,31 +1360,30 @@ impl App {
                         drawn_visible[index] = false;
                         continue;
                     }
+                    let inner_before = windows[index].inner_size();
+                    let frame = frame.as_deref().filter(|f| {
+                        let status = if index == 0 {
+                            status_bar_height(&windows[index])
+                        } else {
+                            0
+                        };
+                        // Resize feedback must run even on an unchanged frame.
+                        drawn[index] != Some(f.generation)
+                            || drawn_size[index] != Some((inner_before.width, inner_before.height))
+                            || (index == 0 && status_changed)
+                            || inner_before.width != f.width
+                            || inner_before.height != f.height + status
+                            || !drawn_visible[index]
+                    });
                     if frame.is_none() && drawn[index].is_some() && drawn_visible[index] {
-                        // Unchanged frame already on screen; drawing
-                        // the None case would fill it black.
                         continue;
                     }
-                    // A frame in the snapshot is either a new
-                    // generation or the drawn generation at a new
-                    // window size (the snapshot filter decided);
-                    // both must draw. Skipping the latter left a
-                    // static screen (firmware after reset, an idle
-                    // guest) scaled to the pre-resize window size
-                    // forever, because no new frame ever arrives
-                    // to replace it.
-                    let is_new_generation = frame
-                        .as_ref()
-                        .is_some_and(|(generation, _, _, _)| drawn[index] != Some(*generation));
-                    // Size the frame is about to be drawn at; if
-                    // the resize requested below lands during the
-                    // draw, the next pass sees a different size
-                    // and redraws instead of trusting this one.
-                    let inner_before = windows[index].inner_size();
+                    let is_new_generation =
+                        frame.is_some_and(|f| drawn[index] != Some(f.generation));
                     // Guest mode set: follow the frame size with
                     // the host window (display 0 keeps room for
                     // the status bar, as at creation).
-                    if let Some((_, width, height, _)) = frame {
+                    if let Some(kazupc::Frame { width, height, .. }) = frame {
                         // Desired inner size is exactly the
                         // frame plus the custom status bar. The
                         // native menu bar may eat part of a
@@ -1428,9 +1402,12 @@ impl App {
                         let inner = (inner.width, inner.height);
                         if inner != desired {
                             let request = match resize_request[index] {
-                                Some((dims, arg, inner_at_request, requested_at))
-                                    if dims == (*width, *height) =>
-                                {
+                                Some(ResizeRequest {
+                                    frame_size,
+                                    requested_size,
+                                    inner_at_request,
+                                    requested_at,
+                                }) if frame_size == (*width, *height) => {
                                     // Already requested for this
                                     // mode: correct once the request
                                     // has settled, either because
@@ -1447,11 +1424,11 @@ impl App {
                                         || requested_at.elapsed() >= Duration::from_millis(50))
                                     .then(|| {
                                         (
-                                            (i64::from(arg.0)
+                                            (i64::from(requested_size.0)
                                                 - (i64::from(inner.0) - i64::from(desired.0)))
                                             .clamp(1, i64::from(desired.0) + 128)
                                                 as u32,
-                                            (i64::from(arg.1)
+                                            (i64::from(requested_size.1)
                                                 - (i64::from(inner.1) - i64::from(desired.1)))
                                             .clamp(1, i64::from(desired.1) + 128)
                                                 as u32,
@@ -1461,17 +1438,19 @@ impl App {
                                 _ => Some(desired),
                             };
                             if let Some(request) = request {
-                                let already = matches!(
-                                    resize_request[index],
-                                    Some((dims, arg, _, _))
-                                        if dims == (*width, *height) && arg == request
-                                );
+                                let already = resize_request[index].is_some_and(|r| {
+                                    r.frame_size == (*width, *height) && r.requested_size == request
+                                });
                                 if !already {
                                     let _ = windows[index].request_inner_size(
                                         winit::dpi::PhysicalSize::new(request.0, request.1),
                                     );
-                                    resize_request[index] =
-                                        Some(((*width, *height), request, inner, Instant::now()));
+                                    resize_request[index] = Some(ResizeRequest {
+                                        frame_size: (*width, *height),
+                                        requested_size: request,
+                                        inner_at_request: inner,
+                                        requested_at: Instant::now(),
+                                    });
                                 }
                             }
                         }
@@ -1479,7 +1458,7 @@ impl App {
                     let drawn_ok = draw_one(
                         &windows[index],
                         &mut surfaces[index],
-                        frame.as_ref(),
+                        frame,
                         index,
                         (index == 0).then_some(&status),
                     )
@@ -1501,7 +1480,7 @@ impl App {
                     drawn_visible[index] = drawn_ok;
                     if drawn_ok {
                         if let Some(frame) = frame {
-                            drawn[index] = Some(frame.0);
+                            drawn[index] = Some(frame.generation);
                             drawn_size[index] = Some((inner_before.width, inner_before.height));
                         }
                         if index == 0 {
@@ -1602,27 +1581,26 @@ impl App {
                         let size = painter_window.inner_size();
                         if let (Some(x), Some(y)) =
                             (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
+                            && surface.resize(x, y).is_ok()
                         {
-                            if surface.resize(x, y).is_ok() {
-                                let dpi_scale =
-                                    (painter_window.scale_factor().round().max(1.0)) as usize;
-                                let scale = resources_scale(
+                            let dpi_scale =
+                                (painter_window.scale_factor().round().max(1.0)) as usize;
+                            let scale = resources_scale(
+                                size.width,
+                                size.height,
+                                dpi_scale,
+                                data.hart_bars.len(),
+                            );
+                            if let Ok(mut buffer) = surface.buffer_mut() {
+                                draw_resources(
+                                    &mut buffer,
                                     size.width,
                                     size.height,
-                                    dpi_scale,
-                                    data.hart_bars.len(),
+                                    scale,
+                                    &lines,
+                                    &data.hart_bars,
                                 );
-                                if let Ok(mut buffer) = surface.buffer_mut() {
-                                    draw_resources(
-                                        &mut buffer,
-                                        size.width,
-                                        size.height,
-                                        scale,
-                                        &lines,
-                                        &data.hart_bars,
-                                    );
-                                    let _ = buffer.present();
-                                }
+                                let _ = buffer.present();
                             }
                         }
                         std::thread::sleep(Duration::from_millis(200));
@@ -1754,10 +1732,10 @@ impl ApplicationHandler for App {
                 // Fixed-size window: the maximize button is
                 // disabled, but undo a maximize arriving through
                 // a keyboard shortcut or title-bar double click.
-                if let Some((window, _)) = &self.resources {
-                    if window.is_maximized() {
-                        window.set_maximized(false);
-                    }
+                if let Some((window, _)) = &self.resources
+                    && window.is_maximized()
+                {
+                    window.set_maximized(false);
                 }
             }
             // Resize/redraw/scale changes are picked up by the
@@ -1879,11 +1857,11 @@ impl ApplicationHandler for App {
                         return;
                     }
                 }
-                if let PhysicalKey::Code(k) = event.physical_key {
-                    if let Some(code) = key(k) {
-                        self.keyboard
-                            .key(code, event.state == ElementState::Pressed);
-                    }
+                if let PhysicalKey::Code(k) = event.physical_key
+                    && let Some(code) = key(k)
+                {
+                    self.keyboard
+                        .key(code, event.state == ElementState::Pressed);
                 }
             }
             WindowEvent::Focused(true) => {
@@ -1904,10 +1882,11 @@ impl ApplicationHandler for App {
     fn user_event(&mut self, _el: &ActiveEventLoop, _event: ()) {}
 
     fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
-        if self.grabbed && self.focused {
-            if let DeviceEvent::MouseMotion { delta: (x, y) } = event {
-                self.mouse.motion(x.round() as i32, y.round() as i32);
-            }
+        if self.grabbed
+            && self.focused
+            && let DeviceEvent::MouseMotion { delta: (x, y) } = event
+        {
+            self.mouse.motion(x.round() as i32, y.round() as i32);
         }
     }
 
@@ -1974,20 +1953,20 @@ impl ApplicationHandler for App {
             }
         }
         #[cfg(windows)]
-        if let Some((view, _)) = &self.cpu_window {
-            if Instant::now() >= self.cpu_next_update {
-                self.cpu_next_update = Instant::now() + Duration::from_millis(200);
-                if let Some((snapshot, steps, state, metrics)) = &*self.cpu_state.lock().unwrap() {
-                    let mut text = String::new();
-                    if let Some((_, report)) = &*self.crash_report.lock().unwrap() {
-                        text += report;
-                        text += "\n";
-                    }
-                    text += &format_cpu_state(snapshot, *steps, *state, metrics);
-                    let _ = view.evaluate_script(&format!(
-                        "document.getElementById('s').textContent = `{text}`"
-                    ));
+        if let Some((view, _)) = &self.cpu_window
+            && Instant::now() >= self.cpu_next_update
+        {
+            self.cpu_next_update = Instant::now() + Duration::from_millis(200);
+            if let Some((snapshot, steps, state, metrics)) = &*self.cpu_state.lock().unwrap() {
+                let mut text = String::new();
+                if let Some((_, report)) = &*self.crash_report.lock().unwrap() {
+                    text += report;
+                    text += "\n";
                 }
+                text += &format_cpu_state(snapshot, *steps, *state, metrics);
+                let _ = view.evaluate_script(&format!(
+                    "document.getElementById('s').textContent = `{text}`"
+                ));
             }
         }
         self.sync_mouse();
@@ -2153,28 +2132,22 @@ fn build_machine(
     let frames = shared.frames.clone();
     let frame_proxy = shared.frame_proxy.clone();
     let displays = shared.displays.clone();
-    cpu.on_frame(move |f| {
+    cpu.on_shared_frame(move |f| {
         let _ = frame_proxy.send_event(());
         // Keep the published display list at the current guest
         // mode so the UI follows resolution changes (and the
         // return to the configured mode on reset) instead of
         // only config reloads.
-        if let Ok(mut infos) = displays.lock() {
-            if let Some(info) = infos.get_mut(f.display_id as usize) {
-                info.width = f.width;
-                info.height = f.height;
-            }
+        if let Ok(mut infos) = displays.lock()
+            && let Some(info) = infos.get_mut(f.display_id as usize)
+        {
+            info.width = f.width;
+            info.height = f.height;
         }
-        if let Ok(mut slots) = frames.0.lock() {
-            if let Some(slot) = slots.get_mut(f.display_id as usize) {
-                *slot = Some(kazupc::Frame {
-                    display_id: f.display_id,
-                    generation: f.generation,
-                    width: f.width,
-                    height: f.height,
-                    pixels: f.pixels.clone(),
-                });
-            }
+        if let Ok(mut slots) = frames.0.lock()
+            && let Some(slot) = slots.get_mut(f.display_id as usize)
+        {
+            *slot = Some(Arc::clone(f));
         }
         frames.1.notify_all();
     });
