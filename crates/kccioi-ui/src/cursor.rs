@@ -60,6 +60,12 @@ pub struct Cursor {
     shape: Option<bool>,
 }
 
+impl Default for Cursor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Cursor {
     pub const fn new() -> Self {
         Self {

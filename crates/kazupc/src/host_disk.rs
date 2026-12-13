@@ -83,7 +83,7 @@ impl HostDiskUi {
             let connected = self.manager.lock().unwrap().effective(slot).is_some();
             let eject = MenuItem::with_id(format!("disk.{slot}.eject"), "Eject", connected, None);
             let sub = Submenu::with_items(
-                &format!("Disk {slot}"),
+                format!("Disk {slot}"),
                 true,
                 &[&status, &PredefinedMenuItem::separator(), &insert, &eject],
             )

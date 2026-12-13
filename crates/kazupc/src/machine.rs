@@ -1,4 +1,6 @@
-use crate::devices::display::{Display, DisplayConfig, DisplayId, DisplayInfo, Frame, mode_len};
+use crate::devices::display::{
+    Display, DisplayConfig, DisplayId, DisplayInfo, Frame, capture_buffer, mode_len,
+};
 use crate::{
     cpu::Cpu,
     devices::{console::Console, ram::Ram},
@@ -69,7 +71,7 @@ pub struct KazuPC {
     next_generation: u64,
     display_added: Vec<Handler<DisplayInfo>>,
     display_removed: Vec<Handler<DisplayInfo>>,
-    frame_handlers: Vec<Handler<Frame>>,
+    frame_handlers: Vec<Handler<Arc<Frame>>>,
     config: KazuPCConfig,
     cpu: Cpu,
     reset_vector: u64,
@@ -290,7 +292,7 @@ impl KazuPC {
     }
 
     pub fn start_core(&self, id: u32, entry: u64) -> Result<(), String> {
-        if self.state != State::Running || id == 0 || entry % 2 != 0 {
+        if self.state != State::Running || id == 0 || !entry.is_multiple_of(2) {
             return Err("Invalid core start".into());
         }
         self.secondary
@@ -480,16 +482,21 @@ impl KazuPC {
                 d.info.generation
             };
             d.last_capture = None;
+            d.last_frame = None;
+            d.spare_pixels = Vec::new();
             d.next_vsync = None;
-            let frame = Frame {
-                display_id: d.info.id,
-                generation,
-                width,
-                height,
-                pixels: vec![0; mode_len((width, height))],
-            };
-            for f in &mut self.frame_handlers {
-                f(&frame);
+            if !self.frame_handlers.is_empty() {
+                let (width, height) = *d.mode.lock().unwrap();
+                let frame = Arc::new(Frame {
+                    display_id: d.info.id,
+                    generation,
+                    width,
+                    height,
+                    pixels: vec![0; mode_len((width, height))],
+                });
+                for f in &mut self.frame_handlers {
+                    f(&frame);
+                }
             }
         }
         self.steps = 0;
@@ -741,8 +748,29 @@ impl KazuPC {
         self.tick_inner(max_steps).0
     }
 
+    fn service_system_command(&mut self, executed: usize) -> bool {
+        use crate::devices::system::{COMMAND_RESET, COMMAND_STOP};
+
+        let restart = match self.system.as_ref().map_or(0, |s| s.take()) {
+            COMMAND_RESET => true,
+            COMMAND_STOP => false,
+            _ => return false,
+        };
+        self.steps = self.steps.saturating_add(executed);
+        self.reset();
+        if restart {
+            self.start();
+        }
+        true
+    }
+
     fn tick_inner(&mut self, max_steps: usize) -> (usize, bool) {
         if self.state != State::Running {
+            return (0, false);
+        }
+        // A command can arrive from a secondary hart while hart 0 is in
+        // WFI or the caller is servicing devices without running any code.
+        if self.service_system_command(0) {
             return (0, false);
         }
         if let Some(storage) = &self.storage {
@@ -789,19 +817,8 @@ impl KazuPC {
         if waiting {
             self.harts[0].set_state(crate::CoreState::Waiting);
         }
-        match self.system.as_ref().map_or(0, |s| s.take()) {
-            1 => {
-                self.steps = self.steps.saturating_add(result.steps);
-                self.reset();
-                self.start();
-                return (result.steps, false);
-            }
-            2 => {
-                self.steps = self.steps.saturating_add(result.steps);
-                self.reset();
-                return (result.steps, false);
-            }
-            _ => {}
+        if self.service_system_command(result.steps) {
+            return (result.steps, false);
         }
         self.steps = self.steps.saturating_add(result.steps);
         self.cycles = self.cycles.saturating_add(result.cycles);
@@ -873,7 +890,8 @@ impl KazuPC {
             .next_generation
             .checked_add(1)
             .ok_or("Generation exhausted")?;
-        let region = crate::devices::display::allocate(config)?;
+        let vram = crate::devices::display::allocate(config)?;
+        let region = Region::ram("display-vram", vram.clone());
         let vram_addr = self
             .vram
             .allocate(crate::devices::display::VRAM_CAPACITY as u64)?;
@@ -900,7 +918,10 @@ impl KazuPC {
                 info,
                 mode: Arc::new(Mutex::new((config.width, config.height))),
                 mapping,
+                vram,
                 last_capture: None,
+                last_frame: None,
+                spare_pixels: Vec::new(),
                 next_vsync: None,
                 present: None,
                 present_base: None,
@@ -943,8 +964,7 @@ impl KazuPC {
             return Err("Present already enabled".into());
         }
         let p = Arc::new(crate::devices::display::Present::new(
-            &self.space,
-            d.info.vram_addr,
+            d.vram.clone(),
             d.mode.clone(),
         ));
         let address = self.mmio.allocate(1580)?;
@@ -1047,6 +1067,10 @@ impl KazuPC {
         d.info.height = config.height;
         d.info.refresh_rate = config.refresh_rate;
         d.next_vsync = None;
+        if resized {
+            d.last_frame = None;
+            d.spare_pixels = Vec::new();
+        }
         match &d.present {
             Some((_, present, _)) if resized => present.host_set_mode(config.width, config.height),
             Some((_, present, _)) => present.host_set_initial(config.width, config.height),
@@ -1080,28 +1104,35 @@ impl KazuPC {
         self.display_removed.push(Box::new(f));
     }
 
-    pub fn on_frame(&mut self, f: impl FnMut(&Frame) + 'static) {
+    pub fn on_frame(&mut self, mut f: impl FnMut(&Frame) + 'static) {
+        self.on_shared_frame(move |frame| f(frame));
+    }
+
+    /// Receive the same captured image as [`Self::on_frame`], with shared
+    /// ownership for frontends that pass frames to another thread.
+    pub fn on_shared_frame(&mut self, f: impl FnMut(&Arc<Frame>) + 'static) {
         self.frame_handlers.push(Box::new(f));
     }
 
     pub fn capture_frame(&self, id: DisplayId) -> Result<Frame, String> {
         let d = self.displays.get(&id).ok_or("Unknown display")?;
+        Self::capture_display(d, Vec::new())
+    }
+
+    fn capture_display(d: &Display, pixels: Vec<u8>) -> Result<Frame, String> {
+        if let Some((_, p, _)) = &d.present {
+            return Ok(p.capture(d.info.id, pixels));
+        }
         let (width, height) = *d.mode.lock().unwrap();
-        let pixels = if let Some((_, p, _)) = &d.present {
-            p.pixels()
-        } else {
-            self.read_memory(d.info.vram_addr, mode_len((width, height)))
-                .map_err(|e| format!("{e:?}"))?
-        };
+        let len = mode_len((width, height));
+        let mut pixels = capture_buffer(pixels, len);
+        pixels.resize(len, 0);
+        d.vram
+            .read_at(0, &mut pixels)
+            .map_err(|e| format!("{e:?}"))?;
         Ok(Frame {
-            display_id: id,
-            // Frame generation tracks vsync flips, so hosts can skip
-            // redrawing unchanged frames; without a present device
-            // it falls back to the display generation.
-            generation: d
-                .present
-                .as_ref()
-                .map_or(d.info.generation, |(_, p, _)| p.front.lock().unwrap().0),
+            display_id: d.info.id,
+            generation: d.info.generation,
             width,
             height,
             pixels,
@@ -1113,37 +1144,55 @@ impl KazuPC {
             return Ok(());
         }
         let now = Instant::now();
-        let ids: Vec<_> = self
-            .displays
-            .iter()
-            .filter(|(_, d)| {
-                d.present
-                    .as_ref()
-                    .is_none_or(|(_, p, last)| p.front.lock().unwrap().0 != *last)
-                    // Capture a changed frame immediately, rate
-                    // limited to just under the refresh interval:
-                    // vsync flips always pass, while a second
-                    // capture in the same refresh interval does
-                    // not become an extra drawn frame. A fixed
-                    // capture grid judders against vsync-paced
-                    // presents whenever the phases drift apart.
-                    && d.last_capture.is_none_or(|last| {
-                        now.duration_since(last)
-                            >= Duration::from_secs_f64(0.9 / f64::from(d.info.refresh_rate))
-                    })
-            })
-            .map(|(&id, _)| id)
-            .collect();
-        for id in ids {
-            let frame = self.capture_frame(id)?;
-            let d = self.displays.get_mut(&id).unwrap();
+        for d in self.displays.values_mut() {
+            // Capture a new flip immediately, rate-limited to just under
+            // the refresh interval. An independent capture grid judders
+            // against vsync-paced guests as the phases drift apart.
+            let since_capture = d.last_capture.map(|last| now.duration_since(last));
+            if since_capture.is_some_and(|since| {
+                since < Duration::from_secs_f64(0.9 / f64::from(d.info.refresh_rate))
+            }) {
+                continue;
+            }
+            if let Some((_, p, last)) = &d.present
+                && p.generation() == *last
+            {
+                if since_capture.is_some_and(|since| since >= Duration::from_secs(1))
+                    && (d.last_frame.is_some() || !d.spare_pixels.is_empty())
+                {
+                    d.last_frame = None;
+                    d.spare_pixels = Vec::new();
+                    p.release_spares();
+                }
+                continue;
+            }
+            // Borrowed-only consumers already released the previous frame.
+            // A mailbox consumer normally releases it after publication below.
+            let retired = d
+                .last_frame
+                .take()
+                .and_then(|frame| match Arc::try_unwrap(frame) {
+                    Ok(frame) => {
+                        d.spare_pixels = frame.pixels;
+                        None
+                    }
+                    Err(frame) => Some(frame),
+                });
+            let pixels = std::mem::take(&mut d.spare_pixels);
+            let frame = Arc::new(Self::capture_display(d, pixels)?);
             d.last_capture = Some(now);
-            if let Some((_, p, last)) = &mut d.present {
-                *last = p.front.lock().unwrap().0;
+            if let Some((_, _, last)) = &mut d.present {
+                *last = frame.generation;
             }
             for f in &mut self.frame_handlers {
                 f(&frame);
             }
+            if let Some(old) = retired.and_then(Arc::into_inner)
+                && (old.width, old.height) == (frame.width, frame.height)
+            {
+                d.spare_pixels = old.pixels;
+            }
+            d.last_frame = Some(frame);
         }
         Ok(())
     }

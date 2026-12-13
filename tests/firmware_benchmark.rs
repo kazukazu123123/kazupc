@@ -150,7 +150,9 @@ fn exercise_test_bench(
             (y + 7..y + 21).any(|line| {
                 pc.read_memory(address(vram, text_x, line), 144 * 4)
                     .unwrap()
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .any(|rgba| rgba[..3] != panel)
             }),
             "missing numeric result in row {y}"

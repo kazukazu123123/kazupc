@@ -202,12 +202,11 @@ fn set_value_line(text: &str, section_name: &str, key: &str, value: &str) -> Str
             }
             continue;
         }
-        if section == section_name {
-            if let Some((k, _)) = line.split_once('=') {
-                if k.trim() == key {
-                    target = Some(i);
-                }
-            }
+        if section == section_name
+            && let Some((k, _)) = line.split_once('=')
+            && k.trim() == key
+        {
+            target = Some(i);
         }
     }
     if let Some(i) = target {

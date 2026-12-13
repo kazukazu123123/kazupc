@@ -130,7 +130,7 @@ impl Mouse {
 
 impl MemOps for Mouse {
     fn read(&self, o: u64, d: &mut [u8], a: MemAttrs) -> MemResult {
-        if o % 4 != 0 || o >= 36 || d.len() != 4 {
+        if !o.is_multiple_of(4) || o >= 36 || d.len() != 4 {
             return Err(BusError::BadAccess);
         }
         let mut s = self.state.lock().unwrap();
@@ -238,7 +238,7 @@ impl Keyboard {
 
 impl MemOps for Keyboard {
     fn read(&self, o: u64, d: &mut [u8], _: MemAttrs) -> MemResult {
-        if o % 4 != 0 || o >= 32 || d.len() != 4 {
+        if !o.is_multiple_of(4) || o >= 32 || d.len() != 4 {
             return Err(BusError::BadAccess);
         }
         let i = (o / 4) as usize;

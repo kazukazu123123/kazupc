@@ -26,6 +26,12 @@ pub struct Ui {
     offset_y: core::cell::Cell<i64>,
 }
 
+impl Default for Ui {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Ui {
     pub fn new() -> Self {
         Self {
@@ -109,13 +115,14 @@ impl Ui {
     }
 
     pub fn text(&self, x: i32, y: i32, s: &str, c: u32) {
-        self.draw_text(x, y, s, c, false, i32::MIN, i32::MAX)
+        self.draw_text(x, y, s, c, false, i32::MIN..i32::MAX)
     }
 
     pub fn text_fit(&self, x: i32, y: i32, s: &str, c: u32, max_width: i32) {
-        self.text_fit_clipped(x, y, s, c, max_width, i32::MIN, i32::MAX);
+        self.text_fit_clipped(x, y, s, c, max_width, i32::MIN..i32::MAX);
     }
 
+    /// Fit text to `max_width` and clip it to the given vertical range.
     pub fn text_fit_clipped(
         &self,
         x: i32,
@@ -123,14 +130,13 @@ impl Ui {
         s: &str,
         c: u32,
         max_width: i32,
-        top: i32,
-        bottom: i32,
+        clip_y: core::ops::Range<i32>,
     ) {
         if max_width <= 0 {
             return;
         }
         if Self::text_width(s, false) <= max_width {
-            self.draw_text(x, y, s, c, false, top, bottom);
+            self.draw_text(x, y, s, c, false, clip_y);
             return;
         }
         let dots = Self::text_width("...", false);
@@ -145,20 +151,19 @@ impl Ui {
             }
             end = next;
         }
-        self.draw_text(x, y, &s[..end], c, false, top, bottom);
+        self.draw_text(x, y, &s[..end], c, false, clip_y.clone());
         self.draw_text(
             x + Self::text_width(&s[..end], false),
             y,
             "...",
             c,
             false,
-            top,
-            bottom,
+            clip_y,
         );
     }
 
     pub fn heading(&self, x: i32, y: i32, s: &str, c: u32) {
-        self.draw_text(x, y, s, c, true, i32::MIN, i32::MAX)
+        self.draw_text(x, y, s, c, true, i32::MIN..i32::MAX)
     }
 
     pub fn text_width(s: &str, large: bool) -> i32 {
@@ -177,7 +182,15 @@ impl Ui {
         ((width + 32) / 64) as i32
     }
 
-    fn draw_text(&self, x: i32, y: i32, s: &str, c: u32, large: bool, top: i32, bottom: i32) {
+    fn draw_text(
+        &self,
+        x: i32,
+        y: i32,
+        s: &str,
+        c: u32,
+        large: bool,
+        clip_y: core::ops::Range<i32>,
+    ) {
         let (w, hh, data) = if large {
             (36, 38, &include_bytes!("font32.bin")[..])
         } else {
@@ -189,8 +202,8 @@ impl Ui {
             .unwrap_or(Rect::new(0, 0, self.width(), self.height()));
         let offset_y = self.offset_y.get();
         let y = i64::from(y).saturating_add(offset_y);
-        let top = i64::from(top).saturating_add(offset_y);
-        let bottom = i64::from(bottom).saturating_add(offset_y);
+        let top = i64::from(clip_y.start).saturating_add(offset_y);
+        let bottom = i64::from(clip_y.end).saturating_add(offset_y);
         let y0 = y.max(top).max(i64::from(clip.y));
         let y1 = (y + hh as i64)
             .min(bottom)
@@ -390,6 +403,12 @@ fn held_mask() -> u64 {
         }
     }
     mask
+}
+
+impl Default for Input {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Input {

@@ -5,6 +5,12 @@ pub struct Animation {
     start: u64,
 }
 
+impl Default for Animation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Animation {
     pub const DURATION: u64 = 120_000;
 

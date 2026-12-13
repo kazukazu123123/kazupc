@@ -300,7 +300,7 @@ impl MemOps for Smp {
         if o >= 0x800 {
             return self.irq_read(o, d);
         }
-        if d.len() != 4 || o % 4 != 0 {
+        if d.len() != 4 || !o.is_multiple_of(4) {
             return Err(BusError::BadAccess);
         }
 
@@ -312,13 +312,7 @@ impl MemOps for Smp {
                 let reg = (o - 32) % 16;
                 if id == 0 {
                     match reg {
-                        0 => {
-                            if self.enabled.load(Ordering::Acquire) {
-                                1
-                            } else {
-                                0
-                            }
-                        }
+                        0 => u32::from(self.enabled.load(Ordering::Acquire)),
                         _ => 0,
                     }
                 } else {
@@ -346,7 +340,7 @@ impl MemOps for Smp {
         if o >= 0x800 {
             return self.irq_write(o, d);
         }
-        if d.len() != 4 || o < 48 || o % 4 != 0 || !self.enabled.load(Ordering::Acquire) {
+        if d.len() != 4 || o < 48 || !o.is_multiple_of(4) || !self.enabled.load(Ordering::Acquire) {
             return Err(BusError::BadAccess);
         }
         let id = ((o - 32) / 16) as usize;
@@ -375,7 +369,7 @@ impl MemOps for Smp {
                 match v {
                     1 => {
                         let entry = self.entries.lock().unwrap()[id - 1];
-                        if entry % 2 != 0
+                        if !entry.is_multiple_of(2)
                             || !matches!(s.state, CoreState::Parked | CoreState::Halted)
                         {
                             return Err(BusError::BadAccess);
@@ -477,10 +471,10 @@ impl Smp {
                 .store(u64::from_le_bytes(d.try_into().unwrap()), Ordering::Release),
             _ => return Err(BusError::BadAccess),
         }
-        if id > 0 {
-            if let Some(c) = self.cores[id - 1].upgrade() {
-                c.1.notify_one();
-            }
+        if id > 0
+            && let Some(c) = self.cores[id - 1].upgrade()
+        {
+            c.1.notify_one();
         }
         Ok(())
     }

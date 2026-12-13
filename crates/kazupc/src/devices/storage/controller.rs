@@ -86,7 +86,7 @@ impl StorageController {
                     return Err(2);
                 }
                 let size = u64::from(r.count) * 512;
-                if r.dma % 4 != 0
+                if !r.dma.is_multiple_of(4)
                     || r.dma
                         .checked_add(size)
                         .is_none_or(|end| end > self.ram_size)
@@ -164,7 +164,7 @@ impl StorageController {
 
 impl MemOps for StorageController {
     fn read(&self, offset: u64, d: &mut [u8], _: MemAttrs) -> MemResult {
-        if offset % 4 != 0 || d.len() != 4 {
+        if !offset.is_multiple_of(4) || d.len() != 4 {
             return Err(BusError::BadAccess);
         }
         let r = self.regs.lock().unwrap();
@@ -210,7 +210,7 @@ impl MemOps for StorageController {
     }
 
     fn write(&self, offset: u64, d: &[u8], _: MemAttrs) -> MemResult {
-        if offset % 4 != 0 || d.len() != 4 {
+        if !offset.is_multiple_of(4) || d.len() != 4 {
             return Err(BusError::BadAccess);
         }
         let v = u32::from_le_bytes(d.try_into().unwrap());

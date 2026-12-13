@@ -31,7 +31,7 @@ impl Gpu {
 
 impl MemOps for Gpu {
     fn read(&self, o: u64, d: &mut [u8], _: MemAttrs) -> MemResult {
-        if d.len() != 4 || o % 4 != 0 {
+        if d.len() != 4 || !o.is_multiple_of(4) {
             return Err(BusError::BadAccess);
         }
         let (width, height) = *self.mode.lock().unwrap();
@@ -56,7 +56,7 @@ impl MemOps for Gpu {
                 u32::from_le_bytes(d.try_into().unwrap());
             return Ok(());
         }
-        if o % 4 != 0 || o >= 28 || d.len() != 4 {
+        if !o.is_multiple_of(4) || o >= 28 || d.len() != 4 {
             return Err(BusError::BadAccess);
         }
         let v = u32::from_le_bytes(d.try_into().unwrap());
@@ -89,7 +89,7 @@ impl MemOps for Gpu {
                 let dst = self.vram_addr + (u64::from(j) * u64::from(width) + u64::from(x)) * 4;
                 if a != 255 {
                     space.read_bytes(dst, &mut row, MemAttrs::DEBUG)?;
-                    for pixel in row.chunks_exact_mut(4) {
+                    for pixel in row.as_chunks_mut::<4>().0 {
                         blend(pixel, c, a);
                     }
                 }
@@ -117,7 +117,7 @@ impl MemOps for Gpu {
             for py in y0..y1 {
                 let dst = self.vram_addr + (py as u64 * u64::from(width) + x0 as u64) * 4;
                 space.read_bytes(dst, &mut row, MemAttrs::DEBUG)?;
-                for (i, pixel) in row.chunks_exact_mut(4).enumerate() {
+                for (i, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     let a =
                         (u32::from(mask[(py - dy) as usize * w as usize + (x0 - dx) as usize + i])
                             * (c >> 24)

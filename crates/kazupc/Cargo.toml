@@ -100,3 +100,11 @@ path = "../../tests/firmware_benchmark.rs"
 [[test]]
 name = "firmware_display"
 path = "../../tests/firmware_display.rs"
+
+[[test]]
+name = "frame_scanout"
+path = "../../tests/frame_scanout.rs"
+
+[[test]]
+name = "frame_transfer_bench"
+path = "../../tests/frame_transfer_bench.rs"

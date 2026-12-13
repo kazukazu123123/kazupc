@@ -206,7 +206,7 @@ impl Bus {
 
 impl MemOps for Bus {
     fn read(&self, o: u64, d: &mut [u8], _: MemAttrs) -> MemResult {
-        if d.len() != 4 || o % 4 != 0 {
+        if d.len() != 4 || !o.is_multiple_of(4) {
             return Err(BusError::BadAccess);
         }
         let e = self.entries.lock().unwrap();
