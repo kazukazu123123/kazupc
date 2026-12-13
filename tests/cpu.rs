@@ -169,3 +169,52 @@ fn doubleword_load_past_ram_end_faults() {
     assert_eq!(snap.mcause, 5);
     assert_eq!(snap.mtval, 0x1000);
 }
+
+#[test]
+fn sv39_walk_sets_accessed_on_fetch_and_dirty_on_store() {
+    const ROOT: u64 = 0x1000;
+    const LEAF: u64 = 0x10f; // Identity-mapped 1 GiB leaf with V/R/W/X and an RSW bit.
+    const ACCESSED: u64 = 1 << 6;
+    const DIRTY: u64 = 1 << 7;
+
+    let mut cpu = brisk();
+    let mut code = vec![
+        0xfff0_0293, // addi x5, x0, -1
+        0x3b02_9073, // csrw pmpaddr0, x5
+        0x01f0_0293, // addi x5, x0, 31
+        0x3a02_9073, // csrw pmpcfg0, x5 (NAPOT RWX)
+        0x0080_0293, // addi x5, x0, 8
+        0x03c2_9293, // slli x5, x5, 60
+        0x0012_e293, // ori x5, x5, 1 (Sv39 root PPN)
+        0x1802_9073, // csrw satp, x5
+        0x0800_0293, // addi x5, x0, 0x80
+        0x3412_9073, // csrw mepc, x5
+        0x0010_0293, // addi x5, x0, 1
+        0x00b2_9293, // slli x5, x5, 11 (MPP = S)
+        0x3002_9073, // csrw mstatus, x5
+        0x3020_0073, // mret
+    ];
+    let boot_steps = code.len();
+    code.resize(0x80 / 4, 0x0000_0013);
+    code.extend([
+        0x02a0_0313, // addi x6, x0, 42
+        0x1060_2023, // sw x6, 0x100(x0)
+        0x1050_0073, // wfi
+    ]);
+
+    cpu.write_memory(ROOT, &LEAF.to_le_bytes()).unwrap();
+    cpu.load_program(&code).unwrap();
+    cpu.start();
+    cpu.tick(boot_steps + 1);
+    assert_eq!(cpu.cpu_snapshot().priv_mode, 1);
+    assert_eq!(
+        cpu.read_memory(ROOT, 8).unwrap(),
+        (LEAF | ACCESSED).to_le_bytes()
+    );
+    cpu.tick(1);
+    assert_eq!(cpu.read_memory(0x100, 4).unwrap(), 42u32.to_le_bytes());
+    assert_eq!(
+        cpu.read_memory(ROOT, 8).unwrap(),
+        (LEAF | ACCESSED | DIRTY).to_le_bytes()
+    );
+}

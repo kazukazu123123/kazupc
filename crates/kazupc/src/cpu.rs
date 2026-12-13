@@ -188,6 +188,39 @@ impl brisk::Bus for SpaceBus<'_> {
         Ok(old)
     }
 
+    fn compare_exchange(
+        &mut self,
+        addr: u64,
+        size: u8,
+        expected: u64,
+        value: u64,
+    ) -> Result<bool, brisk::BusError> {
+        let bytes = u64::from(size);
+        if !matches!(size, 4 | 8) || !addr.is_multiple_of(bytes) || !self.in_ram(addr, size) {
+            return Err(brisk::BusError::AccessFault);
+        }
+        let width = if size == 4 { Width::U32 } else { Width::U64 };
+        let monitor = self.space.monitor();
+        let old = self
+            .ram_store
+            .update_value(addr, width, Endian::Little, |old| {
+                if old == expected {
+                    monitor.note_store(addr, bytes);
+                    value
+                } else {
+                    old
+                }
+            })
+            .map_err(|_| brisk::BusError::AccessFault)?
+            .ok_or(brisk::BusError::AccessFault)?;
+
+        let stored = old == expected;
+        if stored {
+            monitor.note_store(addr, bytes);
+        }
+        Ok(stored)
+    }
+
     fn load_reserved(
         &mut self,
         addr: u64,

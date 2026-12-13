@@ -8,7 +8,7 @@ publish = false
 brisk = { path = "../../../SelfMadeLibraries/brisk" }
 kazupc-hal = { path = "../kazupc-hal" }
 muda = "0.22.2"
-rsemu-core = { version = "0.1.1", features = ["std"] }
+rsemu-core = { version = "0.1.1", features = ["std", "ram-wide"] }
 softbuffer = "0.4"
 tinyfiledialogs = "3.9.1"
 winit = "0.30.13"
