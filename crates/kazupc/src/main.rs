@@ -340,6 +340,10 @@ struct App {
     next: Instant,
     focused: bool,
     grabbed: bool,
+    // Native menu bar hidden while the mouse is captured (see
+    // set_menu_hidden); tracked so hide/show are not repeated
+    // on every uncapture call.
+    menu_hidden: bool,
     // Cursor is over display 0's status bar: presses there do
     // not reach the guest (releases always do, so a drag ending
     // on the bar cannot leave a button stuck).
@@ -1119,6 +1123,50 @@ fn resources_lines(
 }
 
 impl App {
+    /// Hide or show the native menu bar on display 0.
+    ///
+    /// The menu is hidden for the whole capture: on Windows,
+    /// releasing Alt by itself (or pressing F10 / Alt+mnemonic)
+    /// activates the menu bar, which starts a modal menu loop
+    /// that shows the host cursor again and steals keyboard
+    /// input from the guest until it is dismissed. winit passes
+    /// the Alt key-up to DefWindowProc only when the window has
+    /// a menu, so detaching the menu while captured makes Alt a
+    /// plain guest key. The menu is unreachable while the cursor
+    /// is locked and hidden anyway; it returns on release. The
+    /// client area grows by the menu height while hidden, and
+    /// the render thread's resize feedback shrinks the window
+    /// back to the exact guest-plus-status inner size.
+    fn set_menu_hidden(&mut self, hidden: bool) {
+        if self.menu_hidden == hidden {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        if let (Some(menu), Some(w)) = (&self.menu, self.windows.first().and_then(Option::as_ref)) {
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            let Ok(handle) = w.window_handle() else {
+                return;
+            };
+            let RawWindowHandle::Win32(h) = handle.as_raw() else {
+                return;
+            };
+            // SAFETY: h.hwnd belongs to the live Win32 window
+            // retained by App, and the menu was initialized for
+            // that same window in resumed().
+            let result = unsafe {
+                if hidden {
+                    menu.hide_for_hwnd(h.hwnd.get())
+                } else {
+                    menu.show_for_hwnd(h.hwnd.get())
+                }
+            };
+            if result.is_err() {
+                return;
+            }
+        }
+        self.menu_hidden = hidden;
+    }
+
     fn capture(&mut self) {
         if !self.focused || !self.mouse.relative_mode() || self.grabbed {
             return;
@@ -1146,6 +1194,7 @@ impl App {
         self.grabbed = false;
         self.mouse.set_captured(false);
         self.mouse.release();
+        self.set_menu_hidden(false);
     }
 
     fn sync_mouse(&mut self) {
@@ -2713,6 +2762,7 @@ fn main() -> Result<(), String> {
         next: Instant::now(),
         focused: false,
         grabbed: false,
+        menu_hidden: false,
         over_status_bar: false,
         over_hart_bars: false,
         last_relative: false,
