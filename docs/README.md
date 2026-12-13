@@ -9,6 +9,7 @@ KazuPC is a modular Rust RV64 virtual computer. KCCIOI is its firmware. No bundl
 - [SMP](smp.md)
 - [Firmware](firmware.md)
 - [Firmware UI widgets](ui.md)
+- [Headless frontend](headless.md)
 - [Development](development.md)
 - [Storage controller proposal](storage.md)
 
