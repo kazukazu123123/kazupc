@@ -1420,9 +1420,15 @@ dependencies = [
  "rsemu-core",
  "softbuffer",
  "tinyfiledialogs",
- "windows-sys 0.101.0",
  "winit",
  "wry",
+]
+
+[[package]]
+name = "kazupc-cli"
+version = "0.1.0"
+dependencies = [
+ "kazupc",
 ]
 
 [[package]]
