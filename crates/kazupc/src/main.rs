@@ -1,5 +1,7 @@
 mod host_config;
 mod host_disk;
+#[cfg(windows)]
+mod menu_capture;
 use host_disk::HostDiskUi;
 use kazupc::{
     CpuSnapshot, DiskManager, DisplayConfig, KazuPC, KazuPCConfig, Keyboard, MAX_DISKS, Mouse,
@@ -340,10 +342,6 @@ struct App {
     next: Instant,
     focused: bool,
     grabbed: bool,
-    // Native menu bar hidden while the mouse is captured (see
-    // set_menu_hidden); tracked so hide/show are not repeated
-    // on every uncapture call.
-    menu_hidden: bool,
     // Cursor is over display 0's status bar: presses there do
     // not reach the guest (releases always do, so a drag ending
     // on the bar cannot leave a button stuck).
@@ -1123,48 +1121,19 @@ fn resources_lines(
 }
 
 impl App {
-    /// Hide or show the native menu bar on display 0.
-    ///
-    /// The menu is hidden for the whole capture: on Windows,
-    /// releasing Alt by itself (or pressing F10 / Alt+mnemonic)
-    /// activates the menu bar, which starts a modal menu loop
-    /// that shows the host cursor again and steals keyboard
-    /// input from the guest until it is dismissed. winit passes
-    /// the Alt key-up to DefWindowProc only when the window has
-    /// a menu, so detaching the menu while captured makes Alt a
-    /// plain guest key. The menu is unreachable while the cursor
-    /// is locked and hidden anyway; it returns on release. The
-    /// client area grows by the menu height while hidden, and
-    /// the render thread's resize feedback shrinks the window
-    /// back to the exact guest-plus-status inner size.
-    fn set_menu_hidden(&mut self, hidden: bool) {
-        if self.menu_hidden == hidden {
+    #[cfg(windows)]
+    fn filter_menu_keys(window: &Window, captured: bool) {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let Ok(handle) = window.window_handle() else {
             return;
+        };
+        let RawWindowHandle::Win32(h) = handle.as_raw() else {
+            return;
+        };
+        // SAFETY: Capture changes run on the event thread that owns window.
+        if !unsafe { menu_capture::set_captured(h.hwnd.get() as _, captured) } {
+            eprintln!("Failed to update the menu keyboard filter");
         }
-        #[cfg(target_os = "windows")]
-        if let (Some(menu), Some(w)) = (&self.menu, self.windows.first().and_then(Option::as_ref)) {
-            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            let Ok(handle) = w.window_handle() else {
-                return;
-            };
-            let RawWindowHandle::Win32(h) = handle.as_raw() else {
-                return;
-            };
-            // SAFETY: h.hwnd belongs to the live Win32 window
-            // retained by App, and the menu was initialized for
-            // that same window in resumed().
-            let result = unsafe {
-                if hidden {
-                    menu.hide_for_hwnd(h.hwnd.get())
-                } else {
-                    menu.show_for_hwnd(h.hwnd.get())
-                }
-            };
-            if result.is_err() {
-                return;
-            }
-        }
-        self.menu_hidden = hidden;
     }
 
     fn capture(&mut self) {
@@ -1177,6 +1146,8 @@ impl App {
                 .is_ok()
         {
             w.set_cursor_visible(false);
+            #[cfg(windows)]
+            Self::filter_menu_keys(w, true);
             self.grabbed = true;
             self.mouse.set_captured(true);
             w.set_title("KazuPC Display 0 - Ctrl+Alt+G to release");
@@ -1187,6 +1158,8 @@ impl App {
         if self.grabbed
             && let Some(w) = self.windows.first().and_then(Option::as_ref)
         {
+            #[cfg(windows)]
+            Self::filter_menu_keys(w, false);
             let _ = w.set_cursor_grab(CursorGrabMode::None);
             w.set_cursor_visible(true);
             w.set_title("KazuPC Display 0");
@@ -1194,7 +1167,6 @@ impl App {
         self.grabbed = false;
         self.mouse.set_captured(false);
         self.mouse.release();
-        self.set_menu_hidden(false);
     }
 
     fn sync_mouse(&mut self) {
@@ -2762,7 +2734,6 @@ fn main() -> Result<(), String> {
         next: Instant::now(),
         focused: false,
         grabbed: false,
-        menu_hidden: false,
         over_status_bar: false,
         over_hart_bars: false,
         last_relative: false,
