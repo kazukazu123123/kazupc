@@ -24,6 +24,8 @@ fn fill(pc: &KazuPC, start: u32, count: u32) {
 fn audio_ring_buffer_playback_and_underrun() {
     let mut pc = KazuPC::default();
     let audio = pc.add_audio().unwrap();
+    // Only the test's explicit pulls should consume the ring.
+    audio.set_external_output(true);
     assert!(pc.add_audio().is_err());
     let base = pc.device_base(DeviceClass::Audio).unwrap();
     let info = pc
