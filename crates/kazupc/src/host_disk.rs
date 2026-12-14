@@ -1,6 +1,5 @@
 use crate::host_config;
 use kazupc::{DiskManager, MAX_DISKS, VirtualDisk};
-use muda::{MenuItem, PredefinedMenuItem, Submenu};
 use std::{
     path::Path,
     sync::{Arc, Mutex},
@@ -9,92 +8,27 @@ use tinyfiledialogs::{MessageBoxIcon, YesNo};
 
 pub struct HostDiskUi {
     pub manager: Arc<Mutex<DiskManager>>,
-    // Status and Eject item handles per slot, kept so they can
-    // follow the current assignment (config reloads and staged
-    // menu changes alike).
-    status_items: Vec<MenuItem>,
-    eject_items: Vec<MenuItem>,
-    labels: Vec<String>,
 }
 
 impl HostDiskUi {
     pub fn new(manager: Arc<Mutex<DiskManager>>) -> Self {
-        Self {
-            manager,
-            status_items: Vec::new(),
-            eject_items: Vec::new(),
-            labels: Vec::new(),
-        }
+        Self { manager }
     }
 
-    /// Status line inside one slot submenu: the effective image
-    /// name, marked while a staged change still waits for Reset.
-    fn label(&self, slot: usize) -> String {
+    pub fn status(&self, slot: usize) -> (String, bool) {
         let manager = self.manager.lock().unwrap();
-        let state = match manager.effective(slot) {
+        let effective = manager.effective(slot);
+        let mut label = match effective {
             Some(path) => {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.display().to_string());
-                format!("Connected ({name})")
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                format!("Connected ({})", name.to_string_lossy())
             }
             None => "Not Connected".into(),
         };
-        let pending =
-            manager.staged(slot).is_some() && manager.effective(slot) != manager.active(slot);
-        if pending {
-            format!("{state} (pending reset)")
-        } else {
-            state
+        if manager.staged(slot).is_some() && effective != manager.active(slot) {
+            label += " (pending reset)";
         }
-    }
-
-    /// Refresh slot labels when assignments changed, e.g. after a
-    /// config reload on reset replaced the disk manager contents.
-    pub fn sync_labels(&mut self) {
-        for slot in 0..self.status_items.len() {
-            let label = self.label(slot);
-            if self.labels.get(slot) != Some(&label) {
-                self.status_items[slot].set_text(&label);
-                if slot < self.labels.len() {
-                    self.labels[slot] = label;
-                }
-            }
-            let connected = self.manager.lock().unwrap().effective(slot).is_some();
-            self.eject_items[slot].set_enabled(connected);
-        }
-    }
-
-    pub fn menu(&mut self) -> Result<Submenu, String> {
-        let menu = Submenu::new("Disk", true);
-        menu.append(&MenuItem::with_id(
-            "disk.create",
-            "Create Disk...",
-            true,
-            None,
-        ))
-        .map_err(|e| e.to_string())?;
-        let manage = Submenu::new("Manage Disks", true);
-        for slot in 0..MAX_DISKS {
-            let label = self.label(slot);
-            let status = MenuItem::with_id(format!("disk.{slot}.status"), &label, false, None);
-            let insert = MenuItem::with_id(format!("disk.{slot}.insert"), "Insert...", true, None);
-            let connected = self.manager.lock().unwrap().effective(slot).is_some();
-            let eject = MenuItem::with_id(format!("disk.{slot}.eject"), "Eject", connected, None);
-            let sub = Submenu::with_items(
-                format!("Disk {slot}"),
-                true,
-                &[&status, &PredefinedMenuItem::separator(), &insert, &eject],
-            )
-            .map_err(|e| e.to_string())?;
-            manage.append(&sub).map_err(|e| e.to_string())?;
-            self.status_items.push(status);
-            self.eject_items.push(eject);
-            self.labels.push(label);
-        }
-        menu.append(&manage).map_err(|e| e.to_string())?;
-        Ok(menu)
+        (label, effective.is_some())
     }
 
     fn message(text: &str, error: bool) {
@@ -109,7 +43,7 @@ impl HostDiskUi {
         );
     }
 
-    fn create(&self) {
+    pub fn create(&self) {
         let Some(size) = tinyfiledialogs::input_box(
             "Create KazuPC Virtual Disk",
             "Disk size in MiB (positive integer):",
@@ -181,14 +115,14 @@ impl HostDiskUi {
         };
         match result {
             Ok(_) => Self::message(
-                "Disk created. Use Disk > Insert to mount it; Reset applies the mount.",
+                "Disk created. Use Manage Disks to insert it into a slot, then reset to apply the mount.",
                 false,
             ),
             Err(e) => Self::message(&format!("Could not create {}: {e}", path.display()), true),
         }
     }
 
-    fn insert(&self, slot: usize) {
+    pub fn insert(&self, slot: usize) {
         let Some(path) = tinyfiledialogs::open_file_dialog(
             &format!("Insert KVD into Disk {slot}"),
             "",
@@ -211,7 +145,7 @@ impl HostDiskUi {
         }
     }
 
-    fn eject(&self, slot: usize) {
+    pub fn eject(&self, slot: usize) {
         if tinyfiledialogs::message_box_yes_no(
             "Eject Disk",
             &format!("Queue ejection of Disk {slot}? The active disk remains mounted until Reset."),
@@ -234,29 +168,6 @@ impl HostDiskUi {
             ),
             Err(e) => Self::message(&e, true),
         }
-    }
-
-    pub fn dispatch(&mut self, id: &str) {
-        if id == "disk.create" {
-            self.create();
-            return;
-        }
-        let parts = id.split('.').collect::<Vec<_>>();
-        if parts.len() != 3 || parts[0] != "disk" {
-            return;
-        }
-        let Ok(slot) = parts[1].parse::<usize>() else {
-            return;
-        };
-        if slot >= MAX_DISKS {
-            return;
-        }
-        match parts[2] {
-            "insert" => self.insert(slot),
-            "eject" => self.eject(slot),
-            _ => {}
-        }
-        self.sync_labels();
     }
 }
 

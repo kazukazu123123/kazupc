@@ -1,15 +1,14 @@
 mod display_geometry;
 mod host_config;
 mod host_disk;
-#[cfg(windows)]
-mod menu_capture;
+mod host_menu;
 use display_geometry::display_inner_size;
 use host_disk::HostDiskUi;
+use host_menu::{Action as MenuAction, Layout as MenuLayout, Menu, Page as MenuPage};
 use kazupc::{
     CpuSnapshot, DiskManager, DisplayConfig, KazuPC, KazuPCConfig, Keyboard, MAX_DISKS, Mouse,
     State, StorageController, format_crash_report,
 };
-use muda::{CheckMenuItem, Menu, MenuEvent, MenuItem, Submenu};
 use std::{
     num::NonZeroU32,
     path::PathBuf,
@@ -31,14 +30,7 @@ use winit::{
 };
 
 /// Logical height of the custom-drawn status bar on display 0.
-/// The bar is painted by the render thread into the rows below
-/// the guest frame (see draw_status_bar), so the window inner
-/// size is exactly guest height plus this bar: no native status
-/// bar child window and no menu-height guessing. The native
-/// menu bar may still eat into a requested inner height on
-/// Windows; the render thread measures the settled size and
-/// feeds the error back into the next request instead of
-/// assuming a menu height.
+/// The render thread paints it into the rows below the guest frame.
 const STATUS_BAR_HEIGHT: u32 = 22;
 
 /// Physical-pixel height of the status bar on `window`. The bar
@@ -46,7 +38,11 @@ const STATUS_BAR_HEIGHT: u32 = 22;
 /// font always renders at its native size (or an exact integer
 /// multiple) instead of a fractional resample.
 fn status_bar_height(window: &Window) -> u32 {
-    STATUS_BAR_HEIGHT * window.scale_factor().round().max(1.0) as u32
+    STATUS_BAR_HEIGHT * window_ui_scale(window)
+}
+
+fn window_ui_scale(window: &Window) -> u32 {
+    window.scale_factor().round().max(1.0) as u32
 }
 
 fn desired_display_size(
@@ -59,12 +55,15 @@ fn desired_display_size(
     } else {
         1.0
     };
-    let status_height = if index == 0 {
-        status_bar_height(window)
-    } else {
-        0
-    };
-    display_inner_size(guest_size, guest_scale, status_height)
+    let mut size = display_inner_size(guest_size, guest_scale, 0);
+    if index == 0 {
+        let scale = window_ui_scale(window);
+        // Keep all menu rows reachable even in the smallest guest modes.
+        size.width = size.width.max(host_menu::PANEL_WIDTH * scale);
+        size.height = size.height.max(host_menu::PANEL_HEIGHT * scale);
+        size.height += (host_menu::BAR_HEIGHT + STATUS_BAR_HEIGHT) * scale;
+    }
+    size
 }
 // Windows and frame slots are preallocated for the maximum display
 // count so a config reload on reset can add or remove displays
@@ -247,14 +246,6 @@ enum MachineCommand {
 type SharedFrames = Arc<(Mutex<Vec<Option<Arc<kazupc::Frame>>>>, Condvar)>;
 type CpuStateSample = (CpuSnapshot, usize, State, kazupc::MachineMetrics);
 
-#[derive(Clone, Copy)]
-struct ResizeRequest {
-    desired_size: PhysicalSize<u32>,
-    requested_size: PhysicalSize<u32>,
-    inner_at_request: PhysicalSize<u32>,
-    requested_at: Instant,
-}
-
 /// Map a cursor position in a display window's client area to
 /// guest pixels. The guest frame is scaled to fill the client
 /// area above the status bar (see draw_one), so the inverse
@@ -294,7 +285,8 @@ fn map_cursor(
 }
 
 struct App {
-    menu: Option<Menu>,
+    menu: Arc<Mutex<Menu>>,
+    menu_cursor: Option<(f64, f64)>,
     speed: u64,
     #[cfg(windows)]
     licenses: Option<(wry::WebView, Window)>,
@@ -329,7 +321,6 @@ struct App {
     // Read by the status bar.
     #[allow(dead_code)]
     actual_ips: Arc<AtomicU64>,
-    running_item: Option<CheckMenuItem>,
     running_state: Arc<AtomicBool>,
     commands: Sender<MachineCommand>,
     disks: HostDiskUi,
@@ -923,78 +914,122 @@ fn draw_resources(
     let _ = height;
 }
 
+fn draw_menu(buffer: &mut [u32], layout: MenuLayout, menu: &Menu) {
+    let width = layout.width as usize;
+    let scale = i64::from(layout.scale);
+    let bar_height = i64::from(host_menu::BAR_HEIGHT) * scale;
+    let row_height = i64::from(host_menu::ROW_HEIGHT) * scale;
+    let active = menu.page.map(MenuPage::root);
+    let background = 0x1e242c;
+    let highlight = 0x354c65;
+    let foreground = 0xf1f3f5;
+    fill_rect(buffer, width, 0, 0, width as i64, bar_height, background);
+    for (page, label, left, right) in layout.tabs() {
+        let left = i64::from(left);
+        let right = i64::from(right);
+        if active == Some(page) {
+            fill_rect(buffer, width, left, 0, right - left, bar_height, highlight);
+        }
+        draw_text(
+            buffer,
+            width,
+            left + 12 * scale,
+            2 * scale,
+            scale as usize,
+            label,
+            foreground,
+            left,
+            right,
+        );
+    }
+    if let Some(page) = menu.page {
+        let (left, panel_width) = layout.panel(page);
+        let left = i64::from(left);
+        let panel_width = i64::from(panel_width);
+        for (index, row) in menu.rows.iter().enumerate() {
+            let y = bar_height + index as i64 * row_height;
+            let color = if menu.selected == Some(index) {
+                highlight
+            } else {
+                background
+            };
+            fill_rect(buffer, width, left, y, panel_width, row_height, color);
+            let color = if row.action.is_some() {
+                foreground
+            } else {
+                0xa1aab6
+            };
+            draw_text(
+                buffer,
+                width,
+                left + 12 * scale,
+                y + scale,
+                scale as usize,
+                &row.label,
+                color,
+                left,
+                left + panel_width - 6 * scale,
+            );
+        }
+    }
+}
+
 fn draw_one(
     window: &Window,
     surface: &mut softbuffer::Surface<Arc<Window>, Arc<Window>>,
     frame: Option<&kazupc::Frame>,
-    index: usize,
-    status: Option<&StatusData>,
+    chrome: Option<(&StatusData, &Menu)>,
 ) -> Result<(), String> {
     let size = window.inner_size();
     let (Some(x), Some(y)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
         return Ok(());
     };
     surface.resize(x, y).map_err(|e| e.to_string())?;
-    let mut b = surface.buffer_mut().map_err(|e| e.to_string())?;
-    // No frame presented yet: an uninitialized display is black,
-    // not whatever the window buffer happened to contain.
-    let Some(kazupc::Frame {
-        width: frame_width,
-        height: frame_height,
-        pixels,
-        ..
-    }) = frame
-    else {
-        b.fill(0);
-        if let Some(parts) = status {
-            let bar = status_bar_height(window);
-            draw_status_bar(
-                &mut b,
-                size.width,
-                size.height.saturating_sub(bar),
-                bar,
-                parts,
-            );
-        }
-        return b.present().map_err(|e| e.to_string());
+    let mut buffer = surface.buffer_mut().map_err(|e| e.to_string())?;
+    let width = size.width as usize;
+    let scale = window_ui_scale(window);
+    let (top, bottom) = if chrome.is_some() {
+        (host_menu::BAR_HEIGHT * scale, STATUS_BAR_HEIGHT * scale)
+    } else {
+        (0, 0)
     };
-    let display_height = size.height.saturating_sub(if index == 0 {
-        status_bar_height(window)
-    } else {
-        0
-    });
-    if display_height == 0 {
-        return Ok(());
-    }
-    // Rows below the guest frame are the custom-drawn status
-    // bar on display 0.
-    if let Some(parts) = status {
-        draw_status_bar(
-            &mut b,
-            size.width,
-            display_height,
-            size.height - display_height,
-            parts,
-        );
-    }
-    if size.width == *frame_width && display_height == *frame_height {
-        // Native size: straight copy, no per-pixel scaling math.
-        for (dst, &src) in b.iter_mut().zip(pixels.as_chunks::<4>().0) {
-            *dst = u32::from_le_bytes(src) & 0xffffff;
-        }
-    } else {
-        for yy in 0..display_height as usize {
-            let src_row = yy * *frame_height as usize / display_height as usize;
-            for xx in 0..size.width as usize {
-                let i = (src_row * *frame_width as usize
-                    + xx * *frame_width as usize / size.width as usize)
-                    * 4;
-                b[yy * size.width as usize + xx] =
-                    u32::from_le_bytes(pixels[i..i + 4].try_into().unwrap()) & 0xffffff;
+    let top = top.min(size.height);
+    let end = size.height.saturating_sub(bottom).max(top);
+    let height = (end - top) as usize;
+    let guest = &mut buffer[top as usize * width..end as usize * width];
+    if let Some(frame) = frame {
+        let frame_width = frame.width as usize;
+        let frame_height = frame.height as usize;
+        if width == frame_width && height == frame_height {
+            for (dst, &src) in guest.iter_mut().zip(frame.pixels.as_chunks::<4>().0) {
+                *dst = u32::from_le_bytes(src) & 0xffffff;
+            }
+        } else {
+            for (y, row) in guest.chunks_exact_mut(width).enumerate() {
+                let source = y * frame_height / height * frame_width;
+                for (x, pixel) in row.iter_mut().enumerate() {
+                    let offset = (source + x * frame_width / width) * 4;
+                    *pixel =
+                        u32::from_le_bytes(frame.pixels[offset..offset + 4].try_into().unwrap())
+                            & 0xffffff;
+                }
             }
         }
+    } else {
+        guest.fill(0);
     }
-    b.present().map_err(|e| e.to_string())
+    if let Some((status, menu)) = chrome {
+        draw_status_bar(&mut buffer, size.width, end, size.height - end, status);
+        draw_menu(
+            &mut buffer,
+            MenuLayout {
+                width: size.width,
+                scale,
+            },
+            menu,
+        );
+    }
+    buffer.present().map_err(|e| e.to_string())
 }
 
 /// WebView for static local pages (licenses, CPU state): incognito,
@@ -1139,23 +1174,224 @@ fn resources_lines(
 }
 
 impl App {
-    #[cfg(windows)]
-    fn filter_menu_keys(window: &Window, captured: bool) {
-        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let Ok(handle) = window.window_handle() else {
+    fn menu_rows(&self, page: MenuPage) -> Vec<host_menu::Row> {
+        host_menu::rows(page, self.running_state.load(Ordering::Acquire), |slot| {
+            self.disks.status(slot)
+        })
+    }
+
+    fn set_menu_page(&self, page: Option<MenuPage>, keyboard: bool) {
+        let next = page.map(|page| (page, self.menu_rows(page)));
+        let mut menu = self.menu.lock().unwrap();
+        if let Some((page, rows)) = next {
+            if menu.page.is_none() {
+                self.mouse.release();
+                self.keyboard.release();
+            }
+            menu.open(page, rows, keyboard);
+        } else if menu.page.is_some() {
+            *menu = Menu::default();
+        } else {
             return;
-        };
-        let RawWindowHandle::Win32(h) = handle.as_raw() else {
-            return;
-        };
-        // SAFETY: Capture changes run on the event thread that owns window.
-        if !unsafe { menu_capture::set_captured(h.hwnd.get() as _, captured) } {
-            eprintln!("Failed to update the menu keyboard filter");
+        }
+        drop(menu);
+        self.frames.1.notify_all();
+    }
+
+    fn refresh_menu(&self) {
+        let page = self.menu.lock().unwrap().page;
+        if let Some(page) = page {
+            let rows = self.menu_rows(page);
+            let mut menu = self.menu.lock().unwrap();
+            if menu.rows != rows {
+                menu.rows = rows;
+                let selected = menu.selected;
+                menu.select(selected);
+                drop(menu);
+                self.frames.1.notify_all();
+            }
         }
     }
 
+    fn select_menu_row(&self, row: Option<usize>) -> Option<MenuAction> {
+        let mut menu = self.menu.lock().unwrap();
+        let selected = menu.selected;
+        menu.select(row);
+        if menu.selected != selected {
+            self.frames.1.notify_all();
+        }
+        menu.action()
+    }
+
+    fn perform_menu_action(&mut self, action: MenuAction, keyboard: bool, el: &ActiveEventLoop) {
+        if let MenuAction::Open(page) = action {
+            self.set_menu_page(Some(page), keyboard);
+            return;
+        }
+        self.set_menu_page(None, false);
+        match action {
+            MenuAction::Machine(id) => self.menu_event(id, el),
+            MenuAction::CreateDisk => self.disks.create(),
+            MenuAction::InsertDisk(slot) => self.disks.insert(slot),
+            MenuAction::EjectDisk(slot) => self.disks.eject(slot),
+            MenuAction::Open(_) => unreachable!(),
+        }
+    }
+
+    fn menu_key(
+        &mut self,
+        key: KeyCode,
+        state: ElementState,
+        repeat: bool,
+        el: &ActiveEventLoop,
+    ) -> bool {
+        if self.grabbed {
+            return false;
+        }
+        let page = self.menu.lock().unwrap().page;
+        if state == ElementState::Pressed
+            && (!repeat || matches!(key, KeyCode::ArrowUp | KeyCode::ArrowDown))
+        {
+            match (page, key) {
+                (None, KeyCode::F10) => self.set_menu_page(Some(MenuPage::Machine), true),
+                (Some(_), KeyCode::F10) => self.set_menu_page(None, true),
+                (Some(page), KeyCode::Escape) => self.set_menu_page(page.parent(), true),
+                (Some(_), KeyCode::ArrowUp | KeyCode::ArrowDown) => {
+                    let direction = if key == KeyCode::ArrowUp { -1 } else { 1 };
+                    self.menu.lock().unwrap().move_selection(direction);
+                    self.frames.1.notify_all();
+                }
+                (Some(page), KeyCode::ArrowLeft | KeyCode::ArrowRight) => {
+                    let tabs = host_menu::TABS;
+                    let current = tabs
+                        .iter()
+                        .position(|tab| tab.0 == page.root())
+                        .unwrap_or(0);
+                    let offset = if key == KeyCode::ArrowRight {
+                        1
+                    } else {
+                        tabs.len() - 1
+                    };
+                    self.set_menu_page(Some(tabs[(current + offset) % tabs.len()].0), true);
+                }
+                (Some(_), KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space) => {
+                    let action = self.menu.lock().unwrap().action();
+                    if let Some(action) = action {
+                        self.perform_menu_action(action, true, el);
+                    }
+                }
+                _ => {}
+            }
+        }
+        page.is_some() || key == KeyCode::F10
+    }
+
+    fn move_display_cursor(&mut self, index: usize, position: winit::dpi::PhysicalPosition<f64>) {
+        if let (Some(w), Some(display)) = (&self.windows[index], self.displays.get(index)) {
+            let bar = if index == 0 { status_bar_height(w) } else { 0 };
+            let s = w.inner_size();
+            let mut top = 0;
+            if index == 0 {
+                self.menu_cursor = Some((position.x, position.y));
+                let layout = MenuLayout {
+                    width: s.width,
+                    scale: window_ui_scale(w),
+                };
+                top = host_menu::BAR_HEIGHT * layout.scale;
+                let (page, count) = {
+                    let menu = self.menu.lock().unwrap();
+                    (menu.page, menu.rows.len())
+                };
+                if let Some(page) = page {
+                    let row = layout.row_at(page, count, position.x, position.y);
+                    self.select_menu_row(row);
+                    return;
+                }
+            }
+            // Scale by the current guest mode (the latest
+            // scanned-out frame), not the configured
+            // display size: self.displays only follows
+            // config reloads, so using it after a guest
+            // resolution change scaled the pointer by
+            // configured/guest and it drifted from the
+            // host cursor. Before the first frame the
+            // configured size is the mode.
+            let (guest_width, guest_height) = self
+                .frames
+                .0
+                .lock()
+                .unwrap()
+                .get(index)
+                .and_then(|f| f.as_ref())
+                .map_or((display.width, display.height), |f| (f.width, f.height));
+            self.over_status_bar =
+                index == 0 && position.y >= f64::from(s.height.saturating_sub(bar));
+            self.over_hart_bars = false;
+            if self.over_status_bar {
+                let scale = (bar / STATUS_BAR_HEIGHT).max(1);
+                let hart_count = self.status_text.lock().unwrap().hart_bars.len();
+                let (bars_x, bars_w, _, _) = hart_bars_frame(s.width, scale, hart_count);
+                self.over_hart_bars =
+                    position.x >= f64::from(bars_x) && position.x < f64::from(bars_x + bars_w);
+            }
+            if let Some((x, y)) = map_cursor(
+                position.x,
+                position.y - f64::from(top),
+                s.width,
+                s.height.saturating_sub(top),
+                bar,
+                guest_width,
+                guest_height,
+            ) {
+                self.mouse.position(x, y, index as i32);
+            }
+        }
+    }
+
+    fn menu_click(&mut self, button: MouseButton, el: &ActiveEventLoop) -> bool {
+        if self.grabbed {
+            return false;
+        }
+        let (Some(window), Some((x, y))) = (&self.windows[0], self.menu_cursor) else {
+            return false;
+        };
+        let layout = MenuLayout {
+            width: window.inner_size().width,
+            scale: window_ui_scale(window),
+        };
+        let (page, count) = {
+            let menu = self.menu.lock().unwrap();
+            (menu.page, menu.rows.len())
+        };
+        if y < f64::from(host_menu::BAR_HEIGHT * layout.scale) {
+            if button == MouseButton::Left {
+                let tab = layout
+                    .tab_at(x, y)
+                    .filter(|tab| page.map(MenuPage::root) != Some(*tab));
+                self.set_menu_page(tab, false);
+            }
+            return true;
+        }
+        if let Some(page) = page {
+            let row = layout.row_at(page, count, x, y);
+            if button == MouseButton::Left
+                && let Some(action) = self.select_menu_row(row)
+            {
+                self.perform_menu_action(action, false, el);
+            } else if row.is_none() {
+                self.set_menu_page(None, false);
+            }
+            return true;
+        }
+        false
+    }
+
     fn capture(&mut self) {
-        if !self.focused || !self.mouse.relative_mode() || self.grabbed {
+        if !self.focused
+            || !self.mouse.relative_mode()
+            || self.grabbed
+            || self.menu.lock().unwrap().page.is_some()
+        {
             return;
         }
         if let Some(w) = self.windows.first().and_then(Option::as_ref)
@@ -1164,8 +1400,6 @@ impl App {
                 .is_ok()
         {
             w.set_cursor_visible(false);
-            #[cfg(windows)]
-            Self::filter_menu_keys(w, true);
             self.grabbed = true;
             self.mouse.set_captured(true);
             w.set_title("KazuPC Display 0 - Ctrl+Alt+G to release");
@@ -1176,8 +1410,6 @@ impl App {
         if self.grabbed
             && let Some(w) = self.windows.first().and_then(Option::as_ref)
         {
-            #[cfg(windows)]
-            Self::filter_menu_keys(w, false);
             let _ = w.set_cursor_grab(CursorGrabMode::None);
             w.set_cursor_visible(true);
             w.set_title("KazuPC Display 0");
@@ -1300,9 +1532,8 @@ impl App {
                 }
             }
             "machine.running" => {
-                if let Some(item) = &self.running_item {
-                    let _ = self.commands.send(MachineCommand::Run(item.is_checked()));
-                }
+                let running = self.running_state.load(Ordering::Acquire);
+                let _ = self.commands.send(MachineCommand::Run(!running));
             }
             "machine.reset" => {
                 if Self::confirm("Reset the machine? Unsaved guest work will be lost.") {
@@ -1316,11 +1547,6 @@ impl App {
                     el.exit();
                 }
             }
-            other if other.starts_with("disk.") => {
-                self.uncapture();
-                self.keyboard.release();
-                self.disks.dispatch(other);
-            }
             _ => {}
         }
     }
@@ -1330,34 +1556,18 @@ impl App {
         windows: Vec<Arc<Window>>,
         mut surfaces: Vec<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
     ) {
-        // Rendering runs on its own thread: the Windows menu modal
-        // loop blocks the winit event loop while a menu is open, and
-        // the guest screen must keep updating through it.
+        // The Windows move/resize loop can block the event thread.
         let frames = self.frames.clone();
         let status_text = self.status_text.clone();
+        let menu = self.menu.clone();
+        let displays = self.displays_shared.clone();
         let frame_epoch = self.frame_epoch.clone();
         let fps = self.fps.clone();
         let shutdown = self.shutdown.clone();
         std::thread::spawn(move || {
-            let mut drawn: Vec<Option<u64>> = vec![None; windows.len()];
-            let mut drawn_status: Option<StatusData> = None;
-            let mut drawn_size: Vec<Option<(u32, u32)>> = vec![None; windows.len()];
-            // Whether the last successful draw happened while the
-            // window was visible. Extra display windows are
-            // preallocated hidden and shown by the event loop when
-            // a display connects; a frame drawn (or attempted)
-            // before that can leave the newly shown window white
-            // on Windows, and its generation is static (the guest
-            // may never present to that display), so becoming
-            // visible must force a redraw of the retained frame.
-            let mut drawn_visible: Vec<bool> = vec![false; windows.len()];
-            // Last resize request per display: (frame dims it was
-            // for, requested size, inner size when requested, when
-            // requested). The native menu bar can eat part of a
-            // requested inner height on Windows, so the settled
-            // size is measured and the error fed back into the
-            // next request instead of assuming a menu height.
-            let mut resize_request = vec![None::<ResizeRequest>; windows.len()];
+            let mut drawn = vec![None; windows.len()];
+            let mut drawn_chrome = None;
+            let mut requested = vec![None; windows.len()];
             let mut fps_count = 0u64;
             let mut fps_since = Instant::now();
             let mut seen_epoch = frame_epoch.load(Ordering::Acquire);
@@ -1368,152 +1578,61 @@ impl App {
                 let (guard, _) = wake
                     .wait_timeout(guard, Duration::from_millis(100))
                     .unwrap();
+                snapshot.clone_from(&guard);
                 drop(guard);
-                // A rebuilt machine restarts frame generations;
-                // forget what was drawn so new frames are not
-                // mistaken for already-drawn ones.
                 let epoch = frame_epoch.load(Ordering::Acquire);
                 if epoch != seen_epoch {
                     seen_epoch = epoch;
-                    drawn = vec![None; windows.len()];
-                    drawn_status = None;
-                    drawn_size = vec![None; windows.len()];
-                    drawn_visible = vec![false; windows.len()];
-                    resize_request = vec![None; windows.len()];
+                    drawn.fill(None);
+                    requested.fill(None);
                 }
                 let status = status_text.lock().unwrap().clone();
-                let status_changed = drawn_status.as_ref() != Some(&status);
-                // Only share handles under the mailbox lock. Native
-                // window queries and drawing never block frame publication.
-                snapshot.clone_from(&lock.lock().unwrap());
+                let menu = menu.lock().unwrap().clone();
+                let chrome = (status, menu);
+                let display_count = displays.lock().unwrap().len();
                 for (index, frame) in snapshot.iter_mut().enumerate() {
                     let frame = frame.take();
-                    if windows[index].is_visible() != Some(true) {
-                        // Do not draw into a hidden preallocated
-                        // window and then trust that draw once the
-                        // event loop shows it: the shown window can
-                        // come up white, and a static initial frame
-                        // would never be redrawn. The 100ms pass
-                        // (or the wake on visibility change) draws
-                        // it once it is actually visible.
-                        drawn_visible[index] = false;
+                    let window = &windows[index];
+                    if !window.is_visible().unwrap_or(index < display_count) {
+                        // The next visible pass presents even a static frame.
+                        drawn[index] = None;
+                        requested[index] = None;
                         continue;
                     }
-                    let inner_before = windows[index].inner_size();
-                    let desired = frame
-                        .as_deref()
-                        .map(|f| desired_display_size(&windows[index], index, (f.width, f.height)));
-                    let frame = frame.as_deref().filter(|f| {
-                        // Resize feedback must run even on an unchanged frame.
-                        drawn[index] != Some(f.generation)
-                            || drawn_size[index] != Some((inner_before.width, inner_before.height))
-                            || (index == 0 && status_changed)
-                            || desired != Some(inner_before)
-                            || !drawn_visible[index]
-                    });
-                    if frame.is_none() && drawn[index].is_some() && drawn_visible[index] {
-                        continue;
-                    }
-                    let is_new_generation =
-                        frame.is_some_and(|f| drawn[index] != Some(f.generation));
-                    // Guest mode set: follow the frame size with
-                    // the host window (display 0 keeps room for
-                    // the status bar, as at creation).
-                    if let Some(desired) = desired.filter(|_| frame.is_some()) {
-                        // Desired inner size is exactly the
-                        // frame plus the custom status bar. The
-                        // native menu bar may eat part of a
-                        // requested inner height on Windows, so
-                        // request the exact size first, measure
-                        // where it settles, and feed the error
-                        // back into the next request; no menu
-                        // height is assumed anywhere.
-                        let inner = windows[index].inner_size();
-                        if inner != desired {
-                            let request = match resize_request[index] {
-                                Some(ResizeRequest {
-                                    desired_size,
-                                    requested_size,
-                                    inner_at_request,
-                                    requested_at,
-                                }) if desired_size == desired => {
-                                    // Already requested for this
-                                    // mode: correct once the request
-                                    // has settled, either because
-                                    // the window moved or because
-                                    // enough time passed with no
-                                    // movement (the request landed
-                                    // exactly where the window
-                                    // already was, e.g. the menu
-                                    // ate the difference). Cap the
-                                    // correction so a window that
-                                    // cannot reach the desired size
-                                    // is not chased forever.
-                                    (inner != inner_at_request
-                                        || requested_at.elapsed() >= Duration::from_millis(50))
-                                    .then(|| {
-                                        PhysicalSize::new(
-                                            (i64::from(requested_size.width)
-                                                - (i64::from(inner.width)
-                                                    - i64::from(desired.width)))
-                                            .clamp(1, i64::from(desired.width) + 128)
-                                                as u32,
-                                            (i64::from(requested_size.height)
-                                                - (i64::from(inner.height)
-                                                    - i64::from(desired.height)))
-                                            .clamp(1, i64::from(desired.height) + 128)
-                                                as u32,
-                                        )
-                                    })
-                                }
-                                _ => Some(desired),
-                            };
-                            if let Some(request) = request {
-                                let already = resize_request[index].is_some_and(|r| {
-                                    r.desired_size == desired && r.requested_size == request
-                                });
-                                if !already {
-                                    let _ = windows[index].request_inner_size(request);
-                                    resize_request[index] = Some(ResizeRequest {
-                                        desired_size: desired,
-                                        requested_size: request,
-                                        inner_at_request: inner,
-                                        requested_at: Instant::now(),
-                                    });
-                                }
+                    let mut inner = window.inner_size();
+                    if let Some(frame) = frame.as_deref() {
+                        let desired =
+                            desired_display_size(window, index, (frame.width, frame.height));
+                        if requested[index] != Some(desired) {
+                            requested[index] = Some(desired);
+                            if inner != desired {
+                                inner = window.request_inner_size(desired).unwrap_or(inner);
                             }
                         }
                     }
-                    let drawn_ok = draw_one(
-                        &windows[index],
-                        &mut surfaces[index],
-                        frame,
-                        index,
-                        (index == 0).then_some(&status),
-                    )
-                    .is_ok();
-                    if drawn_ok && index == 0 && is_new_generation {
-                        fps_count += 1;
-                        if fps_since.elapsed() >= Duration::from_secs(1) {
-                            fps.store(fps_count, Ordering::Relaxed);
-                            fps_count = 0;
-                            fps_since = Instant::now();
-                        }
+                    let generation = frame.as_ref().map(|frame| frame.generation);
+                    let state = (generation, inner, window_ui_scale(window));
+                    if drawn[index] == Some(state)
+                        && (index != 0 || drawn_chrome.as_ref() == Some(&chrome))
+                    {
+                        continue;
                     }
-                    // Only a successful present counts as drawn.
-                    // Marking a failed one (a surface that was not
-                    // ready yet when several displays connected at
-                    // once) left that window white forever, since
-                    // a static frame produces no new generation to
-                    // retry on; the next pass retries instead.
-                    drawn_visible[index] = drawn_ok;
-                    if drawn_ok {
-                        if let Some(frame) = frame {
-                            drawn[index] = Some(frame.generation);
-                            drawn_size[index] = Some((inner_before.width, inner_before.height));
+                    let primary = (index == 0).then_some((&chrome.0, &chrome.1));
+                    if draw_one(window, &mut surfaces[index], frame.as_deref(), primary).is_ok() {
+                        if index == 0
+                            && generation.is_some()
+                            && drawn[index].and_then(|last| last.0) != generation
+                        {
+                            fps_count += 1;
+                            if fps_since.elapsed() >= Duration::from_secs(1) {
+                                fps.store(fps_count, Ordering::Relaxed);
+                                fps_count = 0;
+                                fps_since = Instant::now();
+                            }
                         }
+                        drawn[index] = Some(state);
                         if index == 0 {
-                            drawn_status = Some(status.clone());
+                            drawn_chrome = Some(chrome.clone());
                         }
                     }
                 }
@@ -1648,15 +1767,22 @@ impl ApplicationHandler for App {
             return;
         }
         let result = (|| -> Result<(), String> {
-            // One window per display; menu and status bar live on the
-            // first, extra displays are plain frame windows.
-            let mut first = None;
+            // Only the primary display has a host menu and status bar.
             let mut surfaces = Vec::new();
             let mut render_windows = Vec::new();
             for index in 0..MAX_DISPLAYS {
                 let display = self.displays.get(index);
                 let (width, height) = display.map_or((640, 480), |d| (d.width, d.height));
-                let height = height + if index == 0 { STATUS_BAR_HEIGHT } else { 0 };
+                let (width, height) = if index == 0 {
+                    (
+                        width.max(host_menu::PANEL_WIDTH),
+                        height.max(host_menu::PANEL_HEIGHT)
+                            + host_menu::BAR_HEIGHT
+                            + STATUS_BAR_HEIGHT,
+                    )
+                } else {
+                    (width, height)
+                };
                 let initial_size = if cfg!(target_os = "macos") {
                     Size::Logical(LogicalSize::new(f64::from(width), f64::from(height)))
                 } else {
@@ -1676,62 +1802,16 @@ impl ApplicationHandler for App {
                     )
                     .map_err(|e| e.to_string())?,
                 );
+                if let Some(display) = display {
+                    let desired = desired_display_size(&w, index, (display.width, display.height));
+                    if w.inner_size() != desired {
+                        let _ = w.request_inner_size(desired);
+                    }
+                }
                 let c = softbuffer::Context::new(w.clone()).map_err(|e| e.to_string())?;
                 surfaces.push(softbuffer::Surface::new(&c, w.clone()).map_err(|e| e.to_string())?);
                 render_windows.push(w.clone());
-                if index == 0 {
-                    first = Some(w.clone());
-                }
                 self.windows[index] = Some(w);
-            }
-            #[allow(unused_variables)]
-            let w = first.ok_or("No displays")?;
-            #[cfg(target_os = "windows")]
-            {
-                use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-                // The creation size used the unscaled status
-                // height; request the exact guest-plus-status
-                // inner size now that the window's DPI is known.
-                // Attaching the menu below may shrink the client
-                // area; the render thread measures the settled
-                // size and corrects the request, so no menu
-                // height is assumed here either.
-                if let Some(display) = self.displays.first() {
-                    let _ = w.request_inner_size(desired_display_size(
-                        &w,
-                        0,
-                        (display.width, display.height),
-                    ));
-                }
-                let handle = w.window_handle().map_err(|e| e.to_string())?;
-                let RawWindowHandle::Win32(h) = handle.as_raw() else {
-                    return Err("Win32 window handle required".into());
-                };
-                let menu = Menu::new();
-                let running =
-                    CheckMenuItem::with_id("machine.running", "Running", true, true, None);
-                let reset = MenuItem::with_id("machine.reset", "Reset...", true, None);
-                let exit = MenuItem::with_id("machine.exit", "Exit...", true, None);
-                let speed = MenuItem::with_id("machine.speed", "CPU Speed per Hart...", true, None);
-                let cpu_state = MenuItem::with_id("machine.cpu_state", "CPU State...", true, None);
-                let machine = Submenu::with_items(
-                    "Machine",
-                    true,
-                    &[&running, &speed, &cpu_state, &reset, &exit],
-                )
-                .map_err(|e| e.to_string())?;
-                menu.append(&machine).map_err(|e| e.to_string())?;
-                menu.append(&self.disks.menu()?)
-                    .map_err(|e| e.to_string())?;
-                let licenses =
-                    MenuItem::with_id("help.licenses", "Third-party Licenses...", true, None);
-                let help =
-                    Submenu::with_items("Help", true, &[&licenses]).map_err(|e| e.to_string())?;
-                menu.append(&help).map_err(|e| e.to_string())?;
-                // SAFETY: h.hwnd belongs to the live Win32 window retained by App.
-                unsafe { menu.init_for_hwnd(h.hwnd.get()) }.map_err(|e| e.to_string())?;
-                self.menu = Some(menu);
-                self.running_item = Some(running);
             }
             self.start_render_thread(render_windows, surfaces);
             Ok(())
@@ -1793,50 +1873,21 @@ impl ApplicationHandler for App {
                 // The render thread owns drawing.
                 let _ = index;
             }
-            WindowEvent::CursorMoved { position, .. } => {
-                if let (Some(w), Some(display)) = (&self.windows[index], self.displays.get(index)) {
-                    let bar = if index == 0 { status_bar_height(w) } else { 0 };
-                    let s = w.inner_size();
-                    // Scale by the current guest mode (the latest
-                    // scanned-out frame), not the configured
-                    // display size: self.displays only follows
-                    // config reloads, so using it after a guest
-                    // resolution change scaled the pointer by
-                    // configured/guest and it drifted from the
-                    // host cursor. Before the first frame the
-                    // configured size is the mode.
-                    let (guest_width, guest_height) = self
-                        .frames
-                        .0
-                        .lock()
-                        .unwrap()
-                        .get(index)
-                        .and_then(|f| f.as_ref())
-                        .map_or((display.width, display.height), |f| (f.width, f.height));
-                    self.over_status_bar =
-                        index == 0 && position.y >= f64::from(s.height.saturating_sub(bar));
-                    self.over_hart_bars = false;
-                    if self.over_status_bar {
-                        let scale = (bar / STATUS_BAR_HEIGHT).max(1);
-                        let hart_count = self.status_text.lock().unwrap().hart_bars.len();
-                        let (bars_x, bars_w, _, _) = hart_bars_frame(s.width, scale, hart_count);
-                        self.over_hart_bars = position.x >= f64::from(bars_x)
-                            && position.x < f64::from(bars_x + bars_w);
-                    }
-                    if let Some((x, y)) = map_cursor(
-                        position.x,
-                        position.y,
-                        s.width,
-                        s.height,
-                        bar,
-                        guest_width,
-                        guest_height,
-                    ) {
-                        self.mouse.position(x, y, index as i32);
-                    }
-                }
+            WindowEvent::CursorMoved { position, .. } => self.move_display_cursor(index, position),
+            WindowEvent::CursorLeft { .. } if index == 0 => {
+                self.menu_cursor = None;
+                self.select_menu_row(None);
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if index == 0 && state == ElementState::Pressed && self.menu_click(button, el) {
+                    return;
+                }
+                if index == 0
+                    && state == ElementState::Pressed
+                    && let Some((x, y)) = self.menu_cursor
+                {
+                    self.move_display_cursor(index, winit::dpi::PhysicalPosition::new(x, y));
+                }
                 if state == ElementState::Pressed
                     && button == MouseButton::Left
                     && self.over_hart_bars
@@ -1862,6 +1913,15 @@ impl ApplicationHandler for App {
                 self.mouse.button(bit, state == ElementState::Pressed);
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                if index == 0 && !self.grabbed {
+                    let window = self.windows[0].as_ref().unwrap();
+                    let bar = host_menu::BAR_HEIGHT * window_ui_scale(window);
+                    if self.menu.lock().unwrap().page.is_some()
+                        || self.menu_cursor.is_some_and(|(_, y)| y < f64::from(bar))
+                    {
+                        return;
+                    }
+                }
                 if self.mouse.relative_mode() && !self.grabbed {
                     return;
                 }
@@ -1873,6 +1933,12 @@ impl ApplicationHandler for App {
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::KeyboardInput { event, .. } => {
+                if index == 0
+                    && let PhysicalKey::Code(key) = event.physical_key
+                    && self.menu_key(key, event.state, event.repeat, el)
+                {
+                    return;
+                }
                 if event.physical_key == PhysicalKey::Code(KeyCode::KeyG) {
                     if event.state == ElementState::Pressed
                         && self.grabbed
@@ -1901,6 +1967,7 @@ impl ApplicationHandler for App {
                 self.focused = true;
             }
             WindowEvent::Focused(false) => {
+                self.set_menu_page(None, false);
                 self.focused = false;
                 self.uncapture();
                 self.suppress_g = false;
@@ -1936,9 +2003,6 @@ impl ApplicationHandler for App {
                         let desired =
                             desired_display_size(window, index, (display.width, display.height));
                         if window.inner_size() != desired {
-                            // Exact guest-plus-status size; the
-                            // render thread feeds back any menu
-                            // shrinkage it measures.
                             let _ = window.request_inner_size(desired);
                         }
                     }
@@ -1957,13 +2021,7 @@ impl ApplicationHandler for App {
         if let Some(message) = message {
             tinyfiledialogs::message_box_ok("KazuPC", &message, MessageBoxIcon::Error);
         }
-        while let Ok(event) = MenuEvent::receiver().try_recv() {
-            self.menu_event(&event.id.0, el);
-        }
-        if let Some(item) = &self.running_item {
-            item.set_checked(self.running_state.load(Ordering::Acquire));
-        }
-        self.disks.sync_labels();
+        self.refresh_menu();
         self.update_status();
         #[cfg(windows)]
         {
@@ -2702,7 +2760,8 @@ fn main() -> Result<(), String> {
         });
     }
     let mut app = App {
-        menu: None,
+        menu: Arc::new(Mutex::new(Menu::default())),
+        menu_cursor: None,
         speed,
         #[cfg(windows)]
         licenses: None,
@@ -2718,7 +2777,6 @@ fn main() -> Result<(), String> {
         resources: None,
         ram_mb: app_ram_mb,
         actual_ips,
-        running_item: None,
         running_state,
         commands: command_tx,
         disks: HostDiskUi::new(disks),
