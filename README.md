@@ -50,8 +50,8 @@ cargo build --release
 ```
 
 The firmware builds automatically as part of the build; no
-external objcopy is required. The desktop frontend targets
-Windows; the machine core also builds on Linux.
+external objcopy is required. The desktop frontend uses the
+same in-window menu on Windows, macOS, and Linux.
 
 ## Running
 
@@ -124,5 +124,5 @@ in sync.
 ## License
 
 MIT. See [LICENSE](LICENSE). Third-party licenses are listed
-in `THIRD_PARTY_LICENSES.html` (Help > Third-party Licenses in
-the app), including the IBM Plex Sans JP font (SIL OFL 1.1).
+in `THIRD_PARTY_LICENSES.html` (Help > Third-party Licenses on
+Windows), including the IBM Plex Sans JP font (SIL OFL 1.1).
