@@ -113,3 +113,7 @@ path = "../../tests/frame_transfer_bench.rs"
 [[test]]
 name = "menu_capture"
 path = "../../tests/menu_capture.rs"
+
+[[test]]
+name = "display_geometry"
+path = "../../tests/display_geometry.rs"

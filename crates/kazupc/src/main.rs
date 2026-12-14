@@ -1,7 +1,9 @@
+mod display_geometry;
 mod host_config;
 mod host_disk;
 #[cfg(windows)]
 mod menu_capture;
+use display_geometry::display_inner_size;
 use host_disk::HostDiskUi;
 use kazupc::{
     CpuSnapshot, DiskManager, DisplayConfig, KazuPC, KazuPCConfig, Keyboard, MAX_DISKS, Mouse,
@@ -21,6 +23,7 @@ use std::{
 use tinyfiledialogs::{MessageBoxIcon, YesNo};
 use winit::{
     application::ApplicationHandler,
+    dpi::{LogicalSize, PhysicalSize, Size},
     event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     keyboard::{KeyCode, PhysicalKey},
@@ -41,12 +44,27 @@ const STATUS_BAR_HEIGHT: u32 = 22;
 /// Physical-pixel height of the status bar on `window`. The bar
 /// scales with display DPI in whole steps only, so the bitmap
 /// font always renders at its native size (or an exact integer
-/// multiple) instead of a fractional resample. The guest frame
-/// is sized in physical pixels; using the unscaled constant on
-/// a scaled display shrank (or grew) the guest area and
-/// stretched the frame vertically.
+/// multiple) instead of a fractional resample.
 fn status_bar_height(window: &Window) -> u32 {
-    STATUS_BAR_HEIGHT * (window.scale_factor().round().max(1.0) as u32)
+    STATUS_BAR_HEIGHT * window.scale_factor().round().max(1.0) as u32
+}
+
+fn desired_display_size(
+    window: &Window,
+    index: usize,
+    guest_size: (u32, u32),
+) -> PhysicalSize<u32> {
+    let guest_scale = if cfg!(target_os = "macos") {
+        window.scale_factor()
+    } else {
+        1.0
+    };
+    let status_height = if index == 0 {
+        status_bar_height(window)
+    } else {
+        0
+    };
+    display_inner_size(guest_size, guest_scale, status_height)
 }
 // Windows and frame slots are preallocated for the maximum display
 // count so a config reload on reset can add or remove displays
@@ -231,9 +249,9 @@ type CpuStateSample = (CpuSnapshot, usize, State, kazupc::MachineMetrics);
 
 #[derive(Clone, Copy)]
 struct ResizeRequest {
-    frame_size: (u32, u32),
-    requested_size: (u32, u32),
-    inner_at_request: (u32, u32),
+    desired_size: PhysicalSize<u32>,
+    requested_size: PhysicalSize<u32>,
+    inner_at_request: PhysicalSize<u32>,
     requested_at: Instant,
 }
 
@@ -1382,18 +1400,15 @@ impl App {
                         continue;
                     }
                     let inner_before = windows[index].inner_size();
+                    let desired = frame
+                        .as_deref()
+                        .map(|f| desired_display_size(&windows[index], index, (f.width, f.height)));
                     let frame = frame.as_deref().filter(|f| {
-                        let status = if index == 0 {
-                            status_bar_height(&windows[index])
-                        } else {
-                            0
-                        };
                         // Resize feedback must run even on an unchanged frame.
                         drawn[index] != Some(f.generation)
                             || drawn_size[index] != Some((inner_before.width, inner_before.height))
                             || (index == 0 && status_changed)
-                            || inner_before.width != f.width
-                            || inner_before.height != f.height + status
+                            || desired != Some(inner_before)
                             || !drawn_visible[index]
                     });
                     if frame.is_none() && drawn[index].is_some() && drawn_visible[index] {
@@ -1404,7 +1419,7 @@ impl App {
                     // Guest mode set: follow the frame size with
                     // the host window (display 0 keeps room for
                     // the status bar, as at creation).
-                    if let Some(kazupc::Frame { width, height, .. }) = frame {
+                    if let Some(desired) = desired.filter(|_| frame.is_some()) {
                         // Desired inner size is exactly the
                         // frame plus the custom status bar. The
                         // native menu bar may eat part of a
@@ -1413,22 +1428,15 @@ impl App {
                         // where it settles, and feed the error
                         // back into the next request; no menu
                         // height is assumed anywhere.
-                        let status = if index == 0 {
-                            status_bar_height(&windows[index])
-                        } else {
-                            0
-                        };
-                        let desired = (*width, height + status);
                         let inner = windows[index].inner_size();
-                        let inner = (inner.width, inner.height);
                         if inner != desired {
                             let request = match resize_request[index] {
                                 Some(ResizeRequest {
-                                    frame_size,
+                                    desired_size,
                                     requested_size,
                                     inner_at_request,
                                     requested_at,
-                                }) if frame_size == (*width, *height) => {
+                                }) if desired_size == desired => {
                                     // Already requested for this
                                     // mode: correct once the request
                                     // has settled, either because
@@ -1444,14 +1452,16 @@ impl App {
                                     (inner != inner_at_request
                                         || requested_at.elapsed() >= Duration::from_millis(50))
                                     .then(|| {
-                                        (
-                                            (i64::from(requested_size.0)
-                                                - (i64::from(inner.0) - i64::from(desired.0)))
-                                            .clamp(1, i64::from(desired.0) + 128)
+                                        PhysicalSize::new(
+                                            (i64::from(requested_size.width)
+                                                - (i64::from(inner.width)
+                                                    - i64::from(desired.width)))
+                                            .clamp(1, i64::from(desired.width) + 128)
                                                 as u32,
-                                            (i64::from(requested_size.1)
-                                                - (i64::from(inner.1) - i64::from(desired.1)))
-                                            .clamp(1, i64::from(desired.1) + 128)
+                                            (i64::from(requested_size.height)
+                                                - (i64::from(inner.height)
+                                                    - i64::from(desired.height)))
+                                            .clamp(1, i64::from(desired.height) + 128)
                                                 as u32,
                                         )
                                     })
@@ -1460,14 +1470,12 @@ impl App {
                             };
                             if let Some(request) = request {
                                 let already = resize_request[index].is_some_and(|r| {
-                                    r.frame_size == (*width, *height) && r.requested_size == request
+                                    r.desired_size == desired && r.requested_size == request
                                 });
                                 if !already {
-                                    let _ = windows[index].request_inner_size(
-                                        winit::dpi::PhysicalSize::new(request.0, request.1),
-                                    );
+                                    let _ = windows[index].request_inner_size(request);
                                     resize_request[index] = Some(ResizeRequest {
-                                        frame_size: (*width, *height),
+                                        desired_size: desired,
                                         requested_size: request,
                                         inner_at_request: inner,
                                         requested_at: Instant::now(),
@@ -1648,6 +1656,12 @@ impl ApplicationHandler for App {
             for index in 0..MAX_DISPLAYS {
                 let display = self.displays.get(index);
                 let (width, height) = display.map_or((640, 480), |d| (d.width, d.height));
+                let height = height + if index == 0 { STATUS_BAR_HEIGHT } else { 0 };
+                let initial_size = if cfg!(target_os = "macos") {
+                    Size::Logical(LogicalSize::new(f64::from(width), f64::from(height)))
+                } else {
+                    Size::Physical(PhysicalSize::new(width, height))
+                };
                 let w = Arc::new(
                     el.create_window(
                         Window::default_attributes()
@@ -1658,10 +1672,7 @@ impl ApplicationHandler for App {
                                 winit::window::WindowButtons::CLOSE
                                     | winit::window::WindowButtons::MINIMIZE,
                             )
-                            .with_inner_size(winit::dpi::PhysicalSize::new(
-                                width,
-                                height + if index == 0 { STATUS_BAR_HEIGHT } else { 0 },
-                            )),
+                            .with_inner_size(initial_size),
                     )
                     .map_err(|e| e.to_string())?,
                 );
@@ -1686,9 +1697,10 @@ impl ApplicationHandler for App {
                 // size and corrects the request, so no menu
                 // height is assumed here either.
                 if let Some(display) = self.displays.first() {
-                    let _ = w.request_inner_size(winit::dpi::PhysicalSize::new(
-                        display.width,
-                        display.height + status_bar_height(&w),
+                    let _ = w.request_inner_size(desired_display_size(
+                        &w,
+                        0,
+                        (display.width, display.height),
                     ));
                 }
                 let handle = w.window_handle().map_err(|e| e.to_string())?;
@@ -1921,20 +1933,13 @@ impl ApplicationHandler for App {
                     let display = self.displays.get(index);
                     window.set_visible(display.is_some());
                     if let Some(display) = display {
-                        let status = if index == 0 {
-                            status_bar_height(window)
-                        } else {
-                            0
-                        };
-                        let inner = window.inner_size();
-                        if inner.width != display.width || inner.height != display.height + status {
+                        let desired =
+                            desired_display_size(window, index, (display.width, display.height));
+                        if window.inner_size() != desired {
                             // Exact guest-plus-status size; the
                             // render thread feeds back any menu
                             // shrinkage it measures.
-                            let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(
-                                display.width,
-                                display.height + status,
-                            ));
+                            let _ = window.request_inner_size(desired);
                         }
                     }
                 }
